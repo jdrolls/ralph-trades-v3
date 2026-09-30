@@ -24,6 +24,7 @@ class Probe:
         self.ancestors = {}
         self.errors = []
         self.t = 10
+        self.proc = [{"pid": 44, "start_ticks": 4, "session": "2", "user_sid": "S-1-5-21"}]
 
     def inspect_path(self, path):
         result = {"exists": path in self.files, "ancestors": self.ancestors.get(path, []), "mtime": self.mtimes.get(path, 1)}
@@ -41,6 +42,7 @@ class Probe:
     def launch(self, executable, *, user_sid, session): self.actions.append(("launch", executable, user_sid, session))
     def now(self): return self.t
     def sleep(self, seconds): self.t += seconds
+    def input_hashes(self): return {"fills_sha": "b" * 64, "all_custom_sha": "c" * 64}
 
 
 class UI:
@@ -103,6 +105,7 @@ def test_compile_requires_one_action_each_and_detects_failure():
 def test_close_timeout_never_kills_and_verify_rejects_stale_process_or_receipt():
     p = Probe(); b, s = ready(p); ui = UI(); p.proc = [{"pid": 44, "start_ticks": 4}]
     with pytest.raises(DeployError): b.close(s, ui)
+    p.proc = [{"pid": 44, "start_ticks": 4, "session": "2", "user_sid": s["user_sid"]}]
     b.replace_source(s); p.mtimes[DLL] = 2; p.files[DLL] = (s["version"] + " RalphTickHeartbeatExporter HEARTBEAT_TICK heartbeat-config-").encode("utf-16")
     p.proc = [{"name": "NinjaTrader", "pid": 99, "start_ticks": 3, "user_sid": s["user_sid"], "session": s["session"]}]
     with pytest.raises(DeployError): b.verify(s)

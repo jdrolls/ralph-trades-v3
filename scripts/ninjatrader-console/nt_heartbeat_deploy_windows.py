@@ -11,6 +11,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import stat
 import time
 import uuid
 from dataclasses import dataclass
@@ -101,6 +103,110 @@ class WindowsProbe(Protocol):
     def sleep(self, seconds: float) -> None: ...
 
 
+class NativeWindowsProbe:
+    """Concrete Windows adapter; no shell or process termination capability."""
+    def __init__(self):
+        if os.name != "nt":
+            raise DeployError("native Windows probe unavailable on this host")
+        try:
+            import psutil  # type: ignore
+            self._psutil = psutil
+        except ImportError as exc:
+            raise DeployError("psutil is required for scoped process identity") from exc
+
+    def inspect_path(self, path: str) -> Mapping[str, Any]:
+        p = Path(path)
+        ancestors = []
+        cur = p
+        while True:
+            try:
+                st = cur.lstat()
+                attrs = getattr(st, "st_file_attributes", 0)
+                ancestors.append({"path": str(cur), "reparse": bool(attrs & 0x400), "symlink": cur.is_symlink()})
+            except FileNotFoundError:
+                pass
+            parent = cur.parent
+            if parent == cur: break
+            cur = parent
+        result: dict[str, Any] = {"exists": p.exists(), "ancestors": ancestors}
+        if p.exists(): result["mtime"] = p.stat().st_mtime
+        return result
+    def read_bytes(self, path: str) -> bytes: return Path(path).read_bytes()
+    def atomic_replace(self, source: str, target: str) -> None: os.replace(source, target)
+    def copy_file(self, source: str, target: str) -> None:
+        dst = Path(target)
+        if dst.exists(): raise DeployError("backup already exists")
+        with open(source, "rb") as src, open(dst, "xb") as out: shutil.copyfileobj(src, out)
+    def read_user_env(self, name: str) -> str | None:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ) as key:
+            try: return winreg.QueryValueEx(key, name)[0]
+            except FileNotFoundError: return None
+    def set_user_env(self, name: str, value: str) -> None:
+        import winreg
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
+    def write_receipt(self, path: str, receipt: Mapping[str, Any]) -> None: raise DeployError("receipts are read-only")
+    def identity(self) -> Mapping[str, Any]:
+        import ctypes
+        import ctypes.wintypes
+        import socket
+        name = socket.gethostname()
+        adv, kernel = ctypes.windll.advapi32, ctypes.windll.kernel32
+        token = ctypes.wintypes.HANDLE()
+        if not adv.OpenProcessToken(kernel.GetCurrentProcess(), 8, ctypes.byref(token)): raise DeployError("user token unavailable")
+        size = ctypes.wintypes.DWORD()
+        adv.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+        buf = ctypes.create_string_buffer(size.value)
+        if not adv.GetTokenInformation(token, 1, buf, size, ctypes.byref(size)): raise DeployError("user SID unavailable")
+        sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.wintypes.LPVOID))[0]
+        sid_text = ctypes.wintypes.LPWSTR()
+        if not adv.ConvertSidToStringSidW(sid_ptr, ctypes.byref(sid_text)): raise DeployError("SID conversion failed")
+        return {"machine_hostname": name, "user_sid": sid_text.value}
+    def processes(self) -> list[Mapping[str, Any]]:
+        rows = []
+        for p in self._psutil.process_iter(["pid", "name", "username", "create_time"]):
+            try:
+                rows.append({"pid": p.info["pid"], "name": p.info["name"], "user_sid": self._process_sid(p.info["pid"]),
+                             "session": str(self._session_id(p.info["pid"])),
+                             "start_ticks": int(p.info["create_time"])})
+            except (self._psutil.Error, OSError): continue
+        return rows
+    @staticmethod
+    def _session_id(pid: int) -> int:
+        import ctypes
+        import ctypes.wintypes
+        out = ctypes.wintypes.DWORD()
+        if not ctypes.windll.kernel32.ProcessIdToSessionId(pid, ctypes.byref(out)): raise DeployError("session unavailable")
+        return out.value
+    @staticmethod
+    def _process_sid(pid: int) -> str:
+        import ctypes
+        import ctypes.wintypes
+        k, a = ctypes.windll.kernel32, ctypes.windll.advapi32
+        handle = k.OpenProcess(0x0400, False, pid)
+        token = ctypes.wintypes.HANDLE()
+        if not handle or not a.OpenProcessToken(handle, 8, ctypes.byref(token)): raise DeployError("process SID unavailable")
+        size = ctypes.wintypes.DWORD(); a.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+        buf = ctypes.create_string_buffer(size.value)
+        if not a.GetTokenInformation(token, 1, buf, size, ctypes.byref(size)): raise DeployError("process SID unavailable")
+        sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.wintypes.LPVOID))[0]; text = ctypes.wintypes.LPWSTR()
+        if not a.ConvertSidToStringSidW(sid_ptr, ctypes.byref(text)): raise DeployError("process SID conversion failed")
+        return text.value
+    def launch(self, executable: str, *, user_sid: str, session: str) -> None:
+        raise DeployError("native launch requires reviewed attended launcher")
+    def now(self) -> float: return time.time()
+    def sleep(self, seconds: float) -> None: time.sleep(seconds)
+    def input_hashes(self) -> Mapping[str, str]:
+        root = Path(ACTIVE).parent
+        entries = []
+        for p in sorted(root.glob("*.cs"), key=lambda x: x.name.lower()):
+            if p.name == Path(ACTIVE).name: continue
+            entries.append(p.name.lower().encode() + b"\0" + _digest(p.read_bytes()).encode())
+        return {"fills_sha": _digest(Path(root / "RalphFillsExporter.cs").read_bytes()),
+                "all_custom_sha": _digest(b"\n".join(entries))}
+
+
 def _safe_tree(probe: WindowsProbe, path: str) -> None:
     """Reject reparse points anywhere in the target's ancestor chain."""
     info = probe.inspect_path(path)
@@ -124,7 +230,7 @@ def _input_hashes(probe: WindowsProbe, scope: Scope) -> None:
     """Pin the fills source and complete Custom tree when the adapter exposes them."""
     getter = getattr(probe, "input_hashes", None)
     if getter is None:
-        return
+        raise DeployError("compile input hash probe unavailable")
     values = getter()
     if not isinstance(values, Mapping) or values.get("fills_sha") != scope.fills_sha or values.get("all_custom_sha") != scope.all_custom_sha:
         raise DeployError("compile inputs changed or unavailable")
@@ -141,8 +247,24 @@ class Backend:
     def _require(self, scope: Scope) -> None:
         if self._scope is not None and scope != self._scope: raise DeployError("scope changed")
 
+    def _guard(self, scope: Scope, *, process: bool = True) -> None:
+        self._require(scope)
+        ident = getattr(self.p, "identity", None)
+        if ident is not None:
+            actual = ident()
+            if actual.get("machine_hostname") != scope.machine_hostname or actual.get("user_sid") != scope.user_sid:
+                raise DeployError("Windows host/user identity changed")
+        if not process: return
+        rows = self.p.processes()
+        owned = [x for x in rows if x.get("pid") == scope.pid and x.get("start_ticks") == scope.start_ticks]
+        if len(owned) != 1:
+            raise DeployError("scoped NinjaTrader process identity unavailable")
+        if owned[0].get("session") != scope.session or owned[0].get("user_sid") != scope.user_sid:
+            raise DeployError("NinjaTrader process identity changed")
+
     def preflight(self, scope: Mapping[str, Any]) -> Mapping[str, Any]:
         s = Scope.from_mapping(scope); self._scope = s
+        self._guard(s)
         for path in (STAGED, ACTIVE, DLL, BACKUP, EXE): _safe_tree(self.p, path)
         staged, staged_sha = _source(self.p, STAGED)
         active, active_sha = _source(self.p, ACTIVE)
@@ -155,7 +277,7 @@ class Backend:
                                  "fills_sha": s.fills_sha, "all_custom_sha": s.all_custom_sha})
 
     def backup(self, scope: Mapping[str, Any]) -> Mapping[str, Any]:
-        s = Scope.from_mapping(scope); self._require(s)
+        s = Scope.from_mapping(scope); self._guard(s)
         _, sha = _source(self.p, ACTIVE)
         if sha != s.old_source_sha: raise DeployError("active source changed before backup")
         target = BACKUP + "\\" + s.request_uuid + ".cs"
@@ -164,7 +286,7 @@ class Backend:
         return MappingProxyType({"path": target, "sha256": sha, "request_uuid": s.request_uuid})
 
     def migrate_auth(self, scope: Mapping[str, Any]) -> Mapping[str, Any]:
-        s = Scope.from_mapping(scope); self._require(s)
+        s = Scope.from_mapping(scope); self._guard(s)
         old, sha = _source(self.p, ACTIVE)
         if sha != s.old_source_sha: raise DeployError("source changed before credential migration")
         match = AUTH.search(old.decode("utf-8"))
@@ -179,7 +301,7 @@ class Backend:
         return MappingProxyType({"migrated": existing is None, "configured": True})
 
     def replace_source(self, scope: Mapping[str, Any]) -> Mapping[str, Any]:
-        s = Scope.from_mapping(scope); self._require(s)
+        s = Scope.from_mapping(scope); self._guard(s)
         staged, staged_sha = _source(self.p, STAGED)
         active, active_sha = _source(self.p, ACTIVE)
         if staged_sha != s.artifact_sha or active_sha != s.old_source_sha: raise DeployError("source pin changed")
@@ -190,7 +312,7 @@ class Backend:
         return MappingProxyType({"sha256": result})
 
     def compile(self, scope: Mapping[str, Any], session: Any) -> Mapping[str, Any]:
-        s = Scope.from_mapping(scope); self._require(s)
+        s = Scope.from_mapping(scope); self._guard(s)
         # Every individual UI action is one callback.  pywinauto is imported by
         # the supplied session/adapter only when this method is actually used.
         before = self.p.inspect_path(DLL).get("mtime")
@@ -215,7 +337,7 @@ class Backend:
         return MappingProxyType({"dll_sha256": _digest(dll), "mtime": self.p.inspect_path(DLL).get("mtime")})
 
     def close(self, scope: Mapping[str, Any], session: Any) -> Mapping[str, Any]:
-        s = Scope.from_mapping(scope); self._require(s)
+        s = Scope.from_mapping(scope); self._guard(s)
         if not session.action(lambda: session.ui_close_owned_window()): raise DeployError("graceful close failed")
         deadline = self.clock() + self.timeout
         while self.clock() < deadline:
@@ -225,11 +347,11 @@ class Backend:
         raise DeployError("old NinjaTrader process did not exit")
 
     def launch(self, scope: Mapping[str, Any]) -> Mapping[str, Any]:
-        s = Scope.from_mapping(scope); self._require(s); self.p.launch(EXE, user_sid=s.user_sid, session=s.session)
+        s = Scope.from_mapping(scope); self._guard(s, process=False); self.p.launch(EXE, user_sid=s.user_sid, session=s.session)
         return MappingProxyType({"launched": True})
 
     def verify(self, scope: Mapping[str, Any]) -> Mapping[str, Any]:
-        s = Scope.from_mapping(scope); self._require(s)
+        s = Scope.from_mapping(scope); self._guard(s, process=False)
         _, source_sha = _source(self.p, ACTIVE); dll = self.p.read_bytes(DLL)
         text = dll.decode("utf-16", "ignore") + dll.decode("utf-8", "ignore")
         if source_sha != s.artifact_sha or s.version not in text: raise DeployError("post-launch artifact mismatch")
@@ -257,9 +379,10 @@ class NativeNinjaTraderSession:
     Construction is safe on non-Windows hosts.  Import and window discovery
     happen only when an attended operation is actually requested.
     """
-    def __init__(self, pid: int):
-        self.pid = pid
+    def __init__(self, pid: int, session: str):
+        self.pid, self.session = pid, session
         self._window = None
+        self._control = None
 
     def _editor(self):
         if self._window is None:
@@ -270,21 +393,32 @@ class NativeNinjaTraderSession:
             self._window = matches[0]
         return self._window
 
+    def _control_center(self):
+        if self._control is None:
+            from pywinauto import Desktop
+            windows = Desktop(backend="uia").windows(process=self.pid, visible_only=True)
+            matches = [w for w in windows if w.window_text() == "NinjaTrader"]
+            if len(matches) != 1: raise DeployError("owned NinjaTrader Control Center not unique")
+            self._control = matches[0]
+        return self._control
+
     def ui_action(self, name: str) -> bool:
-        editor = self._editor()
         if name == "open_editor":
-            editor.child_window(title="New", control_type="MenuItem", found_index=0).invoke()
+            control = self._control_center()
+            control.child_window(title="New", control_type="MenuItem").invoke()
         elif name == "open_ninjascript_editor":
-            editor.child_window(title="NinjaScript Editor", control_type="MenuItem").invoke()
-        elif name == "focus_heartbeat_source":
-            editor.child_window(title_re=r".*RalphTickHeartbeatExporter\.cs.*", control_type="TabItem").select()
-        elif name == "compile_f5":
-            editor.child_window(title="Compile", control_type="MenuItem").invoke()
-        else: raise DeployError("unsupported UI action")
+            self._control_center().child_window(title="NinjaScript Editor", control_type="MenuItem").invoke()
+        else:
+            editor = self._editor()
+            if name == "focus_heartbeat_source":
+                editor.child_window(title_re=r".*RalphTickHeartbeatExporter\.cs.*", control_type="TabItem").select()
+            elif name == "compile_f5":
+                editor.child_window(title="Compile", control_type="MenuItem").invoke()
+            else: raise DeployError("unsupported UI action")
         return True
 
     def ui_close_owned_window(self) -> bool:
-        self._editor().child_window(title="Close", control_type="Button").invoke()
+        self._control_center().child_window(title="Close", control_type="Button").invoke()
         return True
 
 
