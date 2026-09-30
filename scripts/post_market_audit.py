@@ -2189,11 +2189,14 @@ def _permissible_gate_windows(log_info, strategy_id):
             log_info.get("graduation_disable_windows_by_strategy") or {}
         ).get(strategy_id, [])
     )
-    # DLL can recover intraday. A later durable lifecycle/operator stop must
-    # not turn an earlier one-shot DLL marker into an open-ended explanation.
-    if not windows and strategy_id in log_info.get("daily_loss_limit_strategy_ids", set()):
+    # DLL can recover intraday. Do not carry an earlier one-shot marker past
+    # another stop, but retain a new DLL hit after every other stop was released.
+    if strategy_id in log_info.get("daily_loss_limit_strategy_ids", set()):
         cutoff = _risk_gate_cutoff_for_reason(log_info, strategy_id, "daily_loss_limit")
-        if cutoff is not None:
+        if cutoff is not None and all(
+            end is not None and _ts_naive(cutoff) >= _ts_naive(end)
+            for _, _, end in windows
+        ):
             windows.append(("daily_loss_limit", cutoff, None))
     return windows
 

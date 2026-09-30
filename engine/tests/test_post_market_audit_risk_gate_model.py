@@ -441,6 +441,24 @@ def test_earlier_lifecycle_stop_still_filters_later_dll_entries(monkeypatch):
     assert "after 14:00:00Z" in note
 
 
+def test_dll_after_operator_reactivation_keeps_both_stop_windows():
+    log = {
+        "operator_disable_windows_by_strategy": {5: [(_dt("14:00"), _dt("15:00"))]},
+        "daily_loss_limit_strategy_ids": {5},
+        "risk_gate_cutoff_ts_by_strategy_reason": {5: {"daily_loss_limit": _dt("16:00")}},
+    }
+    entries = [_e("14:30"), _e("15:30"), _e("17:00")]
+
+    filtered, note = M.apply_risk_gate_to_bt_entries(entries, 5, log)
+    assert filtered == [entries[1]]
+    assert "suppressed 2 BT entries" in note
+    category, detail = M._permissible_stop_assessment(
+        (5, "mr", "ES.v.0"), [entries[0], entries[2]], [], log, 1
+    )
+    assert category == "D_RISK_GATE"
+    assert "independent permissible stop windows" in detail
+
+
 def test_earlier_lifecycle_stop_is_not_hidden_by_later_operator_disable(monkeypatch):
     """Both evidenced stops count; the earlier lifecycle cutoff explains the gap."""
     log = _parse_gate_logs(monkeypatch, """\
