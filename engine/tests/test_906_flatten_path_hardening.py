@@ -167,6 +167,9 @@ class _PendingHarness:
         self._is_cme_exit_send_safe = lambda **_kwargs: True
         self._notify_flatten_deadline_missed = self._record_deadline_page
         self.broker = "crosstrade"
+        async def _defer_closed(_strategy, _instrument, _source):
+            return True, None
+        self._defer_flat_confirmation_when_market_closed = _defer_closed
 
     async def _session_close_has_native_exit_evidence(self, strategy, base_symbol, attempt_started):
         return 100.0
@@ -193,7 +196,7 @@ class _PendingHarness:
         # Record the page attempt; do not touch real settings/telegram in the test.
         self.cross_close_pages.append((strategy.id, ct_instrument, source))
 
-    async def _record_deadline_page(self, strategy, ct_instrument, reason):
+    async def _record_deadline_page(self, strategy, ct_instrument, reason, **_kwargs):
         self.deadline_pages.append((strategy.id, ct_instrument, reason))
 
     async def _notify_post_session_flatten_stuck(self, strategy, ct_instrument, consecutive_failures):
@@ -243,23 +246,32 @@ def _pending(strategy, *, order_db_id=777, instrument="MES.v.0"):
     }
 
 
+def _book_exact_entry(harness, strategy):
+    """Model successful exact native attribution before a post-session close."""
+    harness.entry_recovery_calls = 0
+    def recover(_pending):
+        harness.entry_recovery_calls += 1
+        strategy.current_position = 2
+        return True
+    harness._try_nt_entry_only_recovery = recover
+
+
 # ---------------------------------------------------------------------------
 # P1 — post-session flatten return value is now load-bearing
 # ---------------------------------------------------------------------------
 
 
-def test_post_session_verified_flatten_keeps_pending_without_entry_identity(monkeypatch):
-    """A verified flatten proves flatness, not the accepted entry's identity."""
+def test_post_session_verified_flatten_resolves_exactly_attributed_entry(monkeypatch):
+    """Exact entry identity is booked before the verified flatten is resolved."""
     strategy = _Strategy(session=_Session(active=False))
     ct = _ScriptedCT([[_Pos()]], flatten_result=True)
     pending = _pending(strategy)
     harness = _PendingHarness(ct, pending)
+    _book_exact_entry(harness, strategy)
     _run_check(harness, monkeypatch)
 
     assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")]
-    assert pending in harness._pending_orders
-    assert harness.unconfirmed_entry_quarantines == [(56, "MES.v.0", 777)]
-    assert strategy.orphan_quarantined_at is not None
+    assert pending not in harness._pending_orders
 
 
 def test_post_session_flatten_false_keeps_pending(monkeypatch):
@@ -268,6 +280,7 @@ def test_post_session_flatten_false_keeps_pending(monkeypatch):
     ct = _ScriptedCT([[_Pos()]], flatten_result=False, repeat=True)
     pending = _pending(strategy)
     harness = _PendingHarness(ct, pending)
+    _book_exact_entry(harness, strategy)
     _run_check(harness, monkeypatch)
 
     assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")], "one unknown close attempt is permitted"
@@ -284,6 +297,7 @@ def test_post_session_flatten_raises_keeps_pending(monkeypatch):
     ct = _ScriptedCT([[_Pos()]], flatten_raises=True, repeat=True)
     pending = _pending(strategy)
     harness = _PendingHarness(ct, pending)
+    _book_exact_entry(harness, strategy)
     _run_check(harness, monkeypatch)
 
     assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")]
@@ -299,6 +313,7 @@ def test_post_session_unknown_flatten_sends_once_then_escalates(monkeypatch):
     ct = _ScriptedCT([[_Pos()]], flatten_result=False, repeat=True)
     pending = _pending(strategy)
     harness = _PendingHarness(ct, pending)
+    _book_exact_entry(harness, strategy)
 
     # Run n-1 failing ticks: pending stays, no page yet.
     for _ in range(n - 1):
@@ -316,10 +331,11 @@ def test_post_session_unknown_flatten_sends_once_then_escalates(monkeypatch):
     # A later strict broker-flat read resolves the pending entry without another send.
     ct._last_out = []
     _run_check(harness, monkeypatch)
-    assert pending in harness._pending_orders, "flatness alone does not resolve entry attribution"
-    assert harness.unconfirmed_entry_quarantines == [(56, "MES.v.0", 777)]
+    assert pending not in harness._pending_orders, "the exact entry source had already been booked"
+    assert harness.unconfirmed_entry_quarantines == []
     assert harness._post_session_flatten_failures.get(56) is None, "counter cleared on success"
     assert len(ct.flatten_calls) == 1
+    assert harness.entry_recovery_calls == 1, "unknown-close retries must not replay durable entry booking"
 
 
 def test_post_session_pre_send_veto_pages_without_quarantine_or_orphan_retry(monkeypatch):
@@ -327,6 +343,7 @@ def test_post_session_pre_send_veto_pages_without_quarantine_or_orphan_retry(mon
     ct = _ScriptedCT([[_Pos()]], flatten_result=True, repeat=True)
     pending = _pending(strategy)
     harness = _PendingHarness(ct, pending)
+    _book_exact_entry(harness, strategy)
     harness._is_cme_exit_send_safe = lambda **_kwargs: False
 
     _run_check(harness, monkeypatch)
@@ -348,6 +365,7 @@ def test_post_session_restart_quarantine_blocks_second_close(monkeypatch):
     ct = _ScriptedCT([[_Pos()]], flatten_result=False, repeat=True)
     pending = _pending(strategy)
     first = _PendingHarness(ct, pending)
+    _book_exact_entry(first, strategy)
     _run_check(first, monkeypatch)
     assert len(ct.flatten_calls) == 1
     assert strategy.orphan_quarantined_at is not None
@@ -374,7 +392,7 @@ def test_post_session_no_position_without_entry_identity_stays_quarantined(monke
 
 
 def test_late_post_session_exposure_can_be_safely_flattened_after_entry_quarantine(monkeypatch):
-    """Entry-attribution quarantine alone must not block the first needed close."""
+    """Entry quarantine transfers only after exact native entry booking."""
     strategy = _Strategy(session=_Session(active=False))
     ct = _ScriptedCT([[], [_Pos()]], flatten_result=True, repeat=True)
     pending = _pending(strategy)
@@ -390,18 +408,30 @@ def test_late_post_session_exposure_can_be_safely_flattened_after_entry_quaranti
     assert strategy.orphan_recovery_suppressed is False
 
     # If exposure appears later, the attribution quarantine can transfer into
-    # a close-intent latch and the normal verified flatten path gets one send.
+    # a close-intent latch only after the native source-order proof books qty.
+    _book_exact_entry(harness, strategy)
     _run_check(harness, monkeypatch)
     assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")]
+    assert pending not in harness._pending_orders
+
+
+def test_post_session_visible_exposure_without_exact_entry_never_sends_close(monkeypatch):
+    """Broker exposure with ledger qty zero cannot create an unprovable close."""
+    strategy = _Strategy(session=_Session(active=False), current_position=0)
+    ct = _ScriptedCT([[_Pos()]], flatten_result=True)
+    pending = _pending(strategy)
+    harness = _PendingHarness(ct, pending)
+
+    _run_check(harness, monkeypatch)
+
+    assert ct.flatten_calls == []
+    assert strategy.current_position == 0
     assert pending in harness._pending_orders
+    assert harness.unconfirmed_entry_quarantines == [(56, "MES.v.0", 777)]
+    assert harness.deadline_pages
     assert strategy.orphan_quarantined_at is not None
     assert strategy.orphan_recovery_suppressed is False
 
-    # A subsequent flat read still cannot clear pending without native entry
-    # identity, and it cannot cause a duplicate account-wide close.
-    _run_check(harness, monkeypatch)
-    assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")]
-    assert pending in harness._pending_orders
 
 
 def test_close_intent_can_atomically_transfer_entry_quarantine(monkeypatch):
@@ -504,6 +534,7 @@ def test_post_session_collision_skips_flatten_and_keeps_pending(monkeypatch):
     ct = _ScriptedCT([[_Pos()]], flatten_result=True)
     pending = _pending(strategy)
     harness = _PendingHarness(ct, pending, strategies=[strategy, sibling])
+    _book_exact_entry(harness, strategy)
     _run_check(harness, monkeypatch)
 
     assert ct.flatten_calls == [], (
@@ -520,12 +551,12 @@ def test_single_owner_does_not_trip_collision_guard(monkeypatch):
     ct = _ScriptedCT([[_Pos()]], flatten_result=True)
     pending = _pending(strategy)
     harness = _PendingHarness(ct, pending, strategies=[strategy])
+    _book_exact_entry(harness, strategy)
     _run_check(harness, monkeypatch)
 
     assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")], "single owner flattens normally"
     assert harness.cross_close_pages == [], "no page for a single-owner flatten"
-    assert pending in harness._pending_orders
-    assert harness.unconfirmed_entry_quarantines == [(56, "MES.v.0", 777)]
+    assert pending not in harness._pending_orders
 
 
 # ---------------------------------------------------------------------------

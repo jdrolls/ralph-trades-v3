@@ -6801,6 +6801,7 @@ class StrategyExecutor:
                     _overlap_task = asyncio.create_task(
                         self._sl_overlap_flatten_after_fill(
                             strategy, instrument, action, _since_ts,
+                            pending_order=self._pending_orders[-1],
                         )
                     )
                     self._sl_overlap_tasks.add(_overlap_task)
@@ -7350,6 +7351,8 @@ class StrategyExecutor:
         instrument: str,
         action: str,
         since_ts: datetime,
+        *,
+        pending_order: Optional[dict] = None,
     ) -> None:
         """#1854 Fix 1: market-flatten an SL-overlap entry once its fill lands.
 
@@ -7366,38 +7369,63 @@ class StrategyExecutor:
         primitive (split_part root equality over nt_executions — 200ms-class
         local DB reads, zero CT REST budget, and an SIL fill can never trigger
         an SI seat's flatten). ``since_ts`` is the PRE-SEND clock so a fill NT
-        stamped during the blocking webhook window is still visible. On timeout
-        the CT REST position is checked once (raise_on_degraded — a degraded
-        read pages, never reads as flat): a real position flattens, a genuinely
-        unfilled entry exits silently (the pre-dispatch quarantine gate owns
-        that case).
+        stamped during the blocking webhook window is still visible. The fill
+        only triggers flatten after the exact live-order entry has been booked:
+        until then neither a nearby native fill nor an account-wide CT position
+        supplies the durable quantity/basis needed for close verification. An
+        unresolved exposure is paged and left pending without a guessed close.
         """
         base_symbol = instrument.replace(".v.0", "")
         account = strategy.broker_account_name
         deadline_s = _SL_OVERLAP_FILL_WAIT_S
         waited_s = 0.0
         filled_price = 0.0
+        fill_seen = False
         booked = False
+
+        async def wait_for_exact_booking() -> bool:
+            """Keep overlap management armed until this exact pending entry resolves."""
+            if pending_order is None:
+                return int(getattr(strategy, "current_position", 0) or 0) != 0
+            while (
+                strategy.id in self._sl_overlap_flatten_pending
+                and getattr(self, "running", True)
+            ):
+                if int(getattr(strategy, "current_position", 0) or 0) != 0:
+                    return True
+                if pending_order not in self._pending_orders:
+                    # The exact fill booker removes the pending object only
+                    # after it claims the row; its synchronous DB writes and
+                    # runtime-position publish complete before the event loop
+                    # can schedule this waiter again. A resolved no-fill row
+                    # must not trigger an account-wide close.
+                    return int(getattr(strategy, "current_position", 0) or 0) != 0
+                await asyncio.sleep(_SL_OVERLAP_POLL_INTERVAL_S)
+            return int(getattr(strategy, "current_position", 0) or 0) != 0
+
         try:
-            # Loop shape (review round 2): LOOKUP FIRST, then sleep — a fill
-            # already in nt_executions flattens on the first tick, not +250ms.
+            # Check for an already-booked position first, then poll native fill
+            # evidence. A fill observation arms the wait; the exact source order
+            # still must be booked before the close can be verified.
             while waited_s < deadline_s:
                 if strategy.id not in self._sl_overlap_flatten_pending:
                     return  # superseded by another flatten owner
-                # #1854 review HARDEN-3: the fill may already be BOOKED by the
-                # fast-poll CT-REST fallback (Path 2) while the nt_executions
-                # webhook is lagged — an nt_executions-only wait would leave the
-                # (unbracketed!) booked position naked for the full window. A
-                # booked row means the fill is known: flatten NOW.
+                # #1854 review HARDEN-3: the exact source-order booker may have
+                # published a position while the NT event poll was waiting. A
+                # booked row means full quantity/basis identity is durable: close
+                # now; an unbound account-level observation is never enough.
                 if getattr(strategy, "current_position", 0) != 0:
                     booked = True
                     break
-                filled_price = await asyncio.to_thread(
-                    self._lookup_broker_fill_price_since_root,
-                    account, base_symbol, action, since_ts,
-                )
-                if filled_price > 0:
-                    break
+                if not fill_seen:
+                    filled_price = await asyncio.to_thread(
+                        self._lookup_broker_fill_price_since_root,
+                        account, base_symbol, action, since_ts,
+                    )
+                    fill_seen = filled_price > 0
+                    if fill_seen and getattr(strategy, "current_position", 0) != 0:
+                        booked = True
+                        break
                 await asyncio.sleep(_SL_OVERLAP_POLL_INTERVAL_S)
                 waited_s += _SL_OVERLAP_POLL_INTERVAL_S
             if filled_price <= 0 and not booked:
@@ -7415,6 +7443,7 @@ class StrategyExecutor:
                 # fail loud, not normalize to [] and read as "never filled"
                 # (#677/#832 fail-open class). raise_on_degraded funnels
                 # degraded reads into the escalation below.
+                ct_positions = []
                 try:
                     ct_positions = await self.ct_trader.get_positions(
                         account, raise_on_degraded=True,
@@ -7422,17 +7451,19 @@ class StrategyExecutor:
                 except Exception as e:  # noqa: BLE001
                     log.error(
                         "sl_overlap_flatten_timeout_positions_error: strategy_id=%d "
-                        "instrument=%s error=%s — cannot confirm flat on an "
-                        "UNBRACKETED send; paging naked-bracket remediation (fail-safe)",
-                        strategy.id, instrument, str(e),
+                        "instrument=%s error_type=%s — no close sent; waiting for exact entry booking",
+                        strategy.id, instrument, type(e).__name__,
                     )
-                    self._handle_naked_bracket(
+                    await self._notify_naked_bracket(
                         strategy, instrument,
-                        reason="sl_overlap flatten timeout: CT REST position query failed on an unbracketed entry (#1854)",
-                        confirmed_naked=True,
+                        "SL-overlap entry outcome is unresolved; CT positions are unavailable and no closeposition was sent",
+                        False,
+                        "NOT SENT — verify broker exposure and entry identity manually",
+                        force_safety_page=True,
                     )
-                    self._sl_overlap_flatten_pending.discard(strategy.id)
-                    return
+                    booked = await wait_for_exact_booking()
+                    if not booked:
+                        return
                 has_position = any(
                     _ct_position_matches_symbol(p, base_symbol)
                     for p in ct_positions
@@ -7459,13 +7490,71 @@ class StrategyExecutor:
                         "quarantine gate owns the unresolved send",
                         strategy.id, instrument, waited_s,
                     )
-                    return
-                log.error(
-                    "sl_overlap_flatten_timeout_position_found: strategy_id=%d "
-                    "instrument=%s — fill missed by nt_executions but CT REST "
-                    "shows a position; flattening (fail-safe, issue #1854)",
-                    strategy.id, instrument,
-                )
+                    booked = await wait_for_exact_booking()
+                    if not booked:
+                        return
+                    log.error(
+                        "sl_overlap_flatten_late_entry_booking: strategy_id=%d "
+                        "instrument=%s — exact pending order booked after initial wait",
+                        strategy.id, instrument,
+                    )
+                else:
+                    log.error(
+                        "sl_overlap_flatten_timeout_position_found: strategy_id=%d "
+                        "instrument=%s — fill missed by nt_executions but CT REST "
+                        "shows a position; waiting for exact entry booking (issue #1854)",
+                        strategy.id, instrument,
+                    )
+
+            # A temporal NT fill or a CT position snapshot is enough to page,
+            # but not enough to authorize closeposition. The strict close proof
+            # needs the booked strategy quantity to validate the native exit;
+            # without the exact source-order booking it returns None and could
+            # strand an already-sent close behind a permanent suppression latch.
+            # Never guess quantity or entry basis from the account-wide CT view.
+            if not booked and int(getattr(strategy, "current_position", 0) or 0) == 0:
+                exposure_seen = False
+                try:
+                    ct_positions = await self.ct_trader.get_positions(
+                        account, raise_on_degraded=True,
+                    )
+                    exposure_seen = any(
+                        _ct_position_matches_symbol(p, base_symbol)
+                        for p in ct_positions
+                        if getattr(p, "net_pos", 0) != 0
+                    )
+                except Exception as e:  # noqa: BLE001 — a degraded read is not flat
+                    log.error(
+                        "sl_overlap_flatten_unbooked_position_read_error: strategy_id=%d "
+                        "instrument=%s error_type=%s — no close sent; paging exposure",
+                        strategy.id, instrument, type(e).__name__,
+                    )
+                # The exact source-order booker may have committed while CT was
+                # answering. Only that durable booking authorizes a close.
+                booked = int(getattr(strategy, "current_position", 0) or 0) != 0
+                if not booked:
+                    reason = (
+                        "SL-overlap entry has broker/native exposure but its exact source-order "
+                        "position is not booked; no closeposition sent"
+                    )
+                    log.critical(
+                        "sl_overlap_flatten_waiting_for_exact_entry_booking: strategy_id=%d "
+                        "instrument=%s fill_seen=%s broker_exposure=%s — no close sent",
+                        strategy.id, instrument, fill_seen, exposure_seen,
+                    )
+                    await self._notify_naked_bracket(
+                        strategy, instrument, reason, exposure_seen,
+                        "NOT SENT — exact entry identity/quantity is not booked; verify exposure manually",
+                        force_safety_page=True,
+                    )
+                    booked = await wait_for_exact_booking()
+                    if not booked:
+                        return
+                    log.error(
+                        "sl_overlap_flatten_late_entry_booking: strategy_id=%d "
+                        "instrument=%s — exact pending order booked after exposure page",
+                        strategy.id, instrument,
+                    )
 
             ok = False
             self._flatten_pending.add(strategy.id)
@@ -7478,7 +7567,10 @@ class StrategyExecutor:
                     "fill_price=%.4f booked=%s — SL-equivalent exit (issue #1854)",
                     strategy.id, instrument, filled_price, booked,
                 )
-                ok = await self._flatten_with_verify(strategy, instrument)
+                ok = await self._flatten_with_verify(
+                    strategy, instrument,
+                    allow_unconfirmed_entry_quarantine=True,
+                )
                 # Re-stamp: on a timeout/booked fast-path the live_positions row
                 # may only have been created during the wait (first-writer-wins
                 # keeps whichever stamp landed first; this catches the late row).
@@ -7569,24 +7661,41 @@ class StrategyExecutor:
             raise
         except Exception as e:  # noqa: BLE001
             # #1854 review round-2 HIGH-2: this is a BACKGROUND task — a crash
-            # here cannot break dispatch, but it CAN abandon an unbracketed seat
-            # (the #1337 poll is suppressed for this send). Escalate exactly
-            # like the in-loop failure paths.
+            # here cannot break dispatch. If exact booking has not published a
+            # signed position, page and keep the exact pending row under this
+            # watcher; never hand an account-level exposure to auto-flatten.
             log.error(
-                "sl_overlap_flatten_watcher_error: strategy_id=%d instrument=%s error=%s "
-                "— paging naked-bracket remediation (fail-safe)",
-                strategy.id, instrument, str(e),
+                "sl_overlap_flatten_watcher_error: strategy_id=%d instrument=%s error_type=%s",
+                strategy.id, instrument, type(e).__name__,
             )
-            if strategy.id in self._sl_overlap_flatten_pending:
+            if int(getattr(strategy, "current_position", 0) or 0) == 0:
+                try:
+                    await self._notify_naked_bracket(
+                        strategy, instrument,
+                        "SL-overlap entry is not exactly booked after a watcher error; no closeposition sent",
+                        False,
+                        "NOT SENT — verify broker exposure and entry identity manually",
+                        force_safety_page=True,
+                    )
+                    booked = await wait_for_exact_booking()
+                    if booked:
+                        await self._sl_overlap_flatten_after_fill(
+                            strategy, instrument, action, since_ts,
+                        )
+                except Exception as page_error:  # noqa: BLE001 — preserve the safety latch
+                    log.critical(
+                        "sl_overlap_unbooked_page_failed: strategy_id=%d instrument=%s error_type=%s",
+                        strategy.id, instrument, type(page_error).__name__,
+                    )
+            elif strategy.id in self._sl_overlap_flatten_pending:
                 try:
                     self._handle_naked_bracket(
                         strategy, instrument,
-                        reason=f"sl_overlap flatten-after-fill task crashed: {e} — entry was dispatched without a protective stop (#1854)",
+                        reason="sl_overlap flatten-after-fill task crashed after exact entry booking (#1854)",
                         confirmed_naked=True,
                     )
                 except Exception:  # noqa: BLE001 — scheduling must never mask the log
                     pass
-                self._sl_overlap_flatten_pending.discard(strategy.id)
         finally:
             self._sl_overlap_flatten_pending.discard(strategy.id)
 
@@ -18229,9 +18338,10 @@ class StrategyExecutor:
             instrument = pending.get("instrument", strategy.instrument_id)
             base_symbol = instrument.replace(".v.0", "")
 
-            # V4.1.13: Session gate — if session has ended, don't create post-session positions.
-            # Orders placed near close may still be pending when the session window closes;
-            # we must not let fill detection silently open new DB positions outside RTH.
+            # V4.1.13: Session gate — a post-session broker position may need a
+            # protective close, but only after exact native entry identity and
+            # quantity are booked. Orders placed near close can remain pending
+            # after the session window closes.
             if strategy.session and not strategy.session.is_active():
                 # Check CT to see if a real position actually opened (requires flatten)
                 try:
@@ -18247,18 +18357,13 @@ class StrategyExecutor:
                     )
                 except Exception as e:
                     # #846: fail-CLOSED. A degraded/failed read must NOT discard
-                    # the pending order as "no position" — a position that opened
-                    # at the session boundary during a degraded read would be left
-                    # un-flattened outside RTH, and (no DB position is created) it
-                    # is invisible to the db_pos!=0 reconcile path — only the
-                    # db_pos==0/nt_pos!=0 orphan-flatten branch could later recover
-                    # it. Treat "cannot confirm flat" as "position may exist" →
-                    # flatten. A flatten of a genuinely-flat account is a harmless
-                    # no-op at the broker.
+                    # the pending order as "no position". Treat it as possible
+                    # exposure so exact source-order attribution can be attempted;
+                    # without that proof no closeposition is safe to send.
                     log.warning(
                         "post_session_ct_check_degraded: strategy_id=%d instrument=%s "
-                        "error=%s — cannot confirm flat, flattening fail-closed",
-                        strategy.id, instrument, str(e),
+                        "error_type=%s — cannot confirm flat; require exact entry proof before close",
+                        strategy.id, instrument, type(e).__name__,
                     )
                     post_session_ct_pos = True
 
@@ -18266,6 +18371,55 @@ class StrategyExecutor:
                     pending.get("_unconfirmed_entry_quarantined", False)
                     and not getattr(strategy, "orphan_recovery_suppressed", False)
                 )
+                recovered_entry = bool(pending.get("_nt_entry_recovered"))
+                if post_session_ct_pos and int(getattr(strategy, "current_position", 0) or 0) == 0:
+                    if pending.get("_nt_entry_recovered"):
+                        log.critical(
+                            "post_session_entry_already_recovered_no_repeat_close: strategy_id=%d "
+                            "live_order_id=%s instrument=%s — prior exact booking is already resolved/flat; "
+                            "retaining pending without another account-wide close",
+                            strategy.id, pending.get("order_db_id"), instrument,
+                        )
+                        continue
+                    # A broker-side exposure without a signed strategy quantity
+                    # cannot be sent through closeposition: strict native exit
+                    # proof requires that quantity, and an unbooked close can
+                    # become an unreleasable suppression latch. Try the exact
+                    # source-order/native identity path first. If unavailable,
+                    # keep this order pending and page without a broker write.
+                    recovered_entry = self._try_nt_entry_only_recovery(pending)
+                    if recovered_entry and int(getattr(strategy, "current_position", 0) or 0) != 0:
+                        # The marker is scoped to this pending receipt. It prevents
+                        # a later broker-flat/unknown-close tick from replaying the
+                        # same durable entry receipt and recreating a position.
+                        pending["_nt_entry_recovered"] = True
+                    else:
+                        recovered_entry = False
+                    if not recovered_entry:
+                        if not pending.get("_unconfirmed_entry_quarantined"):
+                            if self._quarantine_unconfirmed_entry(
+                                strategy, instrument, pending.get("order_db_id", 0),
+                            ):
+                                pending["_unconfirmed_entry_quarantined"] = True
+                        log.critical(
+                            "post_session_unbooked_entry_no_close: strategy_id=%d "
+                            "live_order_id=%s instrument=%s — exact native entry unavailable; "
+                            "broker exposure left pending and no closeposition sent",
+                            strategy.id, pending.get("order_db_id"), instrument,
+                        )
+                        try:
+                            await self._notify_flatten_deadline_missed(
+                                strategy, strategy.live_instrument_id or strategy.instrument_id,
+                                "broker exposure is visible after session close, but exact source-order "
+                                "entry identity/quantity is not booked; no closeposition was sent",
+                                alert_class="entry_identity_unresolved",
+                            )
+                        except Exception as _page_error:  # noqa: BLE001 — pending state remains authoritative
+                            log.error(
+                                "post_session_unbooked_entry_page_failed: strategy_id=%d error_type=%s",
+                                strategy.id, type(_page_error).__name__,
+                            )
+                        continue
                 if post_session_ct_pos:
                     ct_instrument = strategy.live_instrument_id or strategy.instrument_id
                     # #906 (P2): CrossTrade `closeposition` is scoped by
@@ -18389,7 +18543,12 @@ class StrategyExecutor:
                 # receipt. Require the exact native entry before resolving the
                 # pending order; a proven entry is then closed by the normal
                 # position-anchored native exit resolver below.
-                recovered_entry = self._try_nt_entry_only_recovery(pending)
+                if not recovered_entry and not pending.get("_nt_entry_recovered"):
+                    recovered_entry = self._try_nt_entry_only_recovery(pending)
+                    if recovered_entry and int(getattr(strategy, "current_position", 0) or 0) != 0:
+                        pending["_nt_entry_recovered"] = True
+                    else:
+                        recovered_entry = False
                 if recovered_entry:
                     log.info(
                         "post_session_entry_identity_recovered: strategy_id=%d "
