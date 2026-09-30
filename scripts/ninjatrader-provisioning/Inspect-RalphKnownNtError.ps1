@@ -48,11 +48,26 @@ public static class RalphKnownErrorNative {
 }
 '@
  function HwndValue([IntPtr]$handle) { return [long]([uint32]($handle.ToInt64() -band 0xFFFFFFFFL)) }
+ function RuntimeIdKey($element) {
+   $runtimeId=$element.GetRuntimeId()
+   if (-not $runtimeId -or $runtimeId.Length -lt 1 -or $runtimeId.Length -gt 32) { throw 'runtime_id_unavailable' }
+   $parts=New-Object 'System.Collections.Generic.List[string]'
+   foreach ($part in $runtimeId) { $parts.Add(([int]$part).ToString([Globalization.CultureInfo]::InvariantCulture)) }
+   return [string]::Join('.', [string[]]$parts.ToArray())
+ }
  function Fixed-WindowKind([string]$title) {
    if ($title -ceq 'ApexCopierv10.7.3' -or $title -ceq 'Apex Copier v10.7.3') { return 'apex_copier_v10_7_3' }
    if ($title -ceq 'Control Center') { return 'control_center' }
    if ($title -ceq 'Error') { return 'error' }
    return 'other'
+ }
+ function Fixed-TitleForm([string]$title, [string]$kind) {
+   if ($kind -eq 'apex_copier_v10_7_3') {
+     if ($title -ceq 'ApexCopierv10.7.3') { return 'compact' }
+     if ($title -ceq 'Apex Copier v10.7.3') { return 'spaced' }
+   }
+   if ($kind -eq 'control_center') { return 'control_center' }
+   return 'none'
  }
  [uint32]$passedPid=0
  [void][RalphKnownErrorNative]::GetWindowThreadProcessId([IntPtr]$WindowHandle,[ref]$passedPid)
@@ -75,8 +90,8 @@ public static class RalphKnownErrorNative {
  $passedRecord=$null; $apexRecords=New-Object 'System.Collections.Generic.List[object]'
  $controlRecords=New-Object 'System.Collections.Generic.List[object]'
  foreach ($hwnd in $nativeWindows) {
-   [uint32]$pid=0; [void][RalphKnownErrorNative]::GetWindowThreadProcessId($hwnd,[ref]$pid)
-   if ($pid -ne $ExpectedProcessId -or -not [RalphKnownErrorNative]::IsWindowVisible($hwnd)) { throw 'window_inventory_changed' }
+   [uint32]$windowProcessId=0; [void][RalphKnownErrorNative]::GetWindowThreadProcessId($hwnd,[ref]$windowProcessId)
+   if ($windowProcessId -ne $ExpectedProcessId -or -not [RalphKnownErrorNative]::IsWindowVisible($hwnd)) { throw 'window_inventory_changed' }
    $element=$null; $title=''; $metadataAvailable=$false
    try {
      $element=[System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
@@ -146,6 +161,8 @@ public static class RalphKnownErrorNative {
      $okProbe='unavailable'
      try {
        $queue=New-Object 'System.Collections.Generic.Queue[object]'; $queue.Enqueue($record.element)
+       $seenRuntimeIds=@{}; $rootRuntimeKey=RuntimeIdKey $record.element
+       $seenRuntimeIds[$rootRuntimeKey]=$true
        $parts=New-Object 'System.Collections.Generic.List[string]'; $okCount=0; $nodes=0
        while ($queue.Count -gt 0) {
          if ($nodes -ge 256 -or $queue.Count -gt 256) { throw 'control_bound' }
@@ -160,8 +177,17 @@ public static class RalphKnownErrorNative {
              [string]$node.Current.Name -ceq 'OK') {
            $okCount++; if ([bool]$node.Current.IsEnabled) { $okEnabled=$true }
          }
-         $child=$walker.GetFirstChild($node)
-         while ($child) { $queue.Enqueue($child); $child=$walker.GetNextSibling($child) }
+         $child=$walker.GetFirstChild($node); $siblingCount=0
+         while ($child) {
+           $siblingCount++
+           if ($siblingCount -gt 256 -or ($nodes + $queue.Count + 1) -gt 256) { throw 'control_bound' }
+           if ($child.Current.ProcessId -ne $ExpectedProcessId) { throw 'foreign_control' }
+           $runtimeKey=RuntimeIdKey $child
+           if ($seenRuntimeIds.ContainsKey($runtimeKey)) { throw 'repeated_runtime_id' }
+           $seenRuntimeIds[$runtimeKey]=$true
+           $queue.Enqueue($child)
+           $child=$walker.GetNextSibling($child)
+         }
        }
        if ($okCount -gt 32) { throw 'button_bound' }
        $message=[string]::Join("`r`n",[string[]]$parts.ToArray())
@@ -209,6 +235,7 @@ public static class RalphKnownErrorNative {
    scope_root_kind=$scopeKind; scope_root_verified=$scopeVerified; root_is_verified=$passedIsScope
    scope_root_hwnd=if($scopeVerified){HwndValue $scopeRecord.hwnd}else{$null}
    scope_root_title_kind=if($scopeVerified){$scopeKind}else{$scopeKind}
+   scope_root_title_form=if($scopeVerified){Fixed-TitleForm $scopeRecord.title $scopeKind}elseif($scopeKind -eq 'ambiguous'){'ambiguous'}else{'none'}
    root_enabled=[bool][RalphKnownErrorNative]::IsWindowEnabled([IntPtr]$WindowHandle)
    window_count=$outputWindows.Count; windows=@($outputWindows.ToArray())
    captured_at=(Get-Date).ToUniversalTime().ToString('o')

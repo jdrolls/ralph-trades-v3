@@ -239,17 +239,20 @@ It recognizes only the two reviewed Apex root titles and `Control Center` as
 fixed scope-root candidates. The supplied HWND may itself be the Error window;
 that produces an unsupported caller-root status while a separately resolved
 unique Apex root is still reported when present. It never treats the supplied
-HWND as authority to dismiss or acknowledge a window.
+HWND as authority to dismiss or acknowledge a window. The root metadata reports
+the two reviewed Apex title forms as fixed `compact` or `spaced` enums.
 
 For exact `Error` titles, the observer reads a bounded UI Automation tree and
 reports only fixed classification/availability booleans and ephemeral
 per-capture HMAC tokens. The accepted known-message form is the exact
 administrators-only order text, optionally followed by the exact `affected
 Order: Buy 2 Market` line. It does not emit account names, message text,
-window/class identifiers, or child HWNDs. It does not invoke `OK`, select,
-focus, scroll, set values, or dismiss windows. The output and recorded result
+window/class identifiers, or child HWNDs. Traversal is limited to 256 nodes
+with unique runtime IDs and bounded sibling enumeration. It does not invoke
+`OK`, select, focus, scroll, set values, or dismiss windows. The output and recorded result
 are always `authoritative=false` and `complete=false`; an unsupported root or
 unproven modal remains diagnostic evidence, not a safe acknowledgement.
+This observer does not establish acknowledgement eligibility.
 
 The observer itself does not read the recorder signing key. UI tokens use a
 fresh random key for that capture; the recorder alone signs the saved artifact.

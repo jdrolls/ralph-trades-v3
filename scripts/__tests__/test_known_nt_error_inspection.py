@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 import sys
 
 import pytest
@@ -32,7 +33,7 @@ def _window(kind, **changes):
 
 
 def _observation(windows=None, *, passed_kind='error', passed_scope=False,
-                 scope_kind='apex_copier_v10_7_3', scope_verified=True):
+                 scope_kind='apex_copier_v10_7_3', scope_verified=True, title_form=None):
     windows = list(windows if windows is not None else [])
     if not windows:
         apex = _window('apex_copier_v10_7_3', is_scope_root=scope_verified)
@@ -47,6 +48,10 @@ def _observation(windows=None, *, passed_kind='error', passed_scope=False,
         root_status = 'ambiguous'
     passed = next(w for w in windows if w['is_passed_window'])
     root = next((w for w in windows if w['is_scope_root']), None)
+    if title_form is None:
+        title_form = ('compact' if scope_kind == 'apex_copier_v10_7_3' else
+                      'control_center' if scope_kind == 'control_center' else
+                      'ambiguous' if scope_kind == 'ambiguous' else 'none')
     return {
         'version': 1, 'status': 'bounded_read_only_inspection', 'authoritative': False,
         'complete': False, 'process_id': IDENTITY[0], 'session_id': IDENTITY[1],
@@ -56,6 +61,7 @@ def _observation(windows=None, *, passed_kind='error', passed_scope=False,
         'root_is_verified': passed_scope,
         'scope_root_hwnd': 456 if scope_verified else None,
         'scope_root_title_kind': scope_kind,
+        'scope_root_title_form': title_form,
         'root_enabled': passed['window_enabled'], 'window_count': len(windows),
         'windows': windows, 'captured_at': datetime.now(timezone.utc).isoformat(),
     }
@@ -112,6 +118,17 @@ def test_apex_bootstrap_can_be_verified_without_suppressing_error_candidate():
     assert parsed['root_is_verified'] and parsed['windows'][1]['owner_chain_proven']
 
 
+@pytest.mark.parametrize(('title', 'form'), [
+    ('ApexCopierv10.7.3', 'compact'),
+    ('Apex Copier v10.7.3', 'spaced'),
+])
+def test_resolved_apex_root_emits_only_fixed_exact_title_form(title, form):
+    assert title in {'ApexCopierv10.7.3', 'Apex Copier v10.7.3'}
+    value = _observation(title_form=form)
+    parsed = observer.validate(json.dumps(value).encode(), *IDENTITY)
+    assert parsed['scope_root_title_form'] == form
+
+
 def test_unproven_nonmodal_error_candidate_is_preserved_as_diagnostic():
     value = _observation([_window('apex_copier_v10_7_3', is_scope_root=True),
                           _error(is_passed_window=True, modal_status='nonmodal', owner_chain_proven=False)])
@@ -134,6 +151,7 @@ def test_unsupported_root_without_resolved_scope_still_reports_all_visible_candi
     lambda v: v.update(complete=True),
     lambda v: v.update(root_is_verified=True),
     lambda v: v.update(scope_root_hwnd='456'),
+    lambda v: v.update(scope_root_title_form='Apex Copier v10.7.3'),
     lambda v: v['windows'][0].update(window_token='raw title'),
     lambda v: v['windows'][1].update(account_token=None),
     lambda v: v['windows'][1].update(is_visible=False),
@@ -219,11 +237,20 @@ def test_fixed_powershell_observer_is_read_only_and_resolves_known_roots():
     assert "($title -ceq 'Error')" in source
     assert "-ceq 'OK'" in source
     assert 'scope_root_hwnd' in source and 'scope_root_title_kind' in source
+    assert 'scope_root_title_form' in source
     assert 'known_administrators_only_order_error' in source
     assert "affected Order: Buy 2 Market" in source
     assert 'MainWindowHandle' not in source
     assert 'evidence-hmac.key' not in source
     assert 'RandomNumberGenerator' in source and 'app-ui-unknown-v1:' in source
+    assert re.search(r'(?im)^\s*\[uint32\]\$pid\s*=', source) is None
+    assert '[uint32]$windowProcessId=0' in source
+    assert 'RuntimeIdKey' in source and 'repeated_runtime_id' in source
+    assert '$nodes + $queue.Count + 1' in source
+    assert '$queue.Enqueue($child)' in source
+    before_enqueue = source.split('$queue.Enqueue($child)', 1)[0].rsplit('$child=$walker.GetFirstChild($node)', 1)[-1]
+    assert 'repeated_runtime_id' in before_enqueue and 'control_bound' in before_enqueue
+    assert '$siblingCount -gt 256' in before_enqueue
 
 
 def test_collector_cli_has_only_fixed_numeric_identity_arguments(monkeypatch, capsys):

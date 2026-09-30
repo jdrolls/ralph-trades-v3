@@ -20,6 +20,7 @@ SCOPE_KINDS = {"apex_copier_v10_7_3", "control_center", "none", "ambiguous"}
 ROOT_STATUSES = {"verified", "unsupported", "ambiguous"}
 MODAL_STATUSES = {"modal", "nonmodal", "unavailable"}
 BUTTON_STATUSES = {"inspected", "not_applicable", "unavailable"}
+TITLE_FORMS = {"compact", "spaced", "control_center", "none", "ambiguous"}
 KNOWN_MESSAGE = re.compile(
     r"^(?P<account>[A-Za-z0-9][A-Za-z0-9_-]{0,63}), "
     r"Order can be placed by administrators only"
@@ -89,6 +90,7 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
     required = {"version", "status", "authoritative", "complete", "process_id", "session_id",
                 "process_start_ticks", "window_handle", "root_kind", "root_status", "scope_root_kind",
                 "scope_root_verified", "root_is_verified", "scope_root_hwnd", "scope_root_title_kind",
+                "scope_root_title_form",
                 "root_enabled", "window_count", "windows", "captured_at"}
     if (type(value) is not dict or set(value) != required or type(value["version"]) is not int or value["version"] != 1
             or value["status"] != "bounded_read_only_inspection" or value["authoritative"] is not False
@@ -98,6 +100,8 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
             or not isinstance(value["root_kind"], str) or value["root_kind"] not in WINDOW_KINDS
             or not isinstance(value["root_status"], str) or value["root_status"] not in ROOT_STATUSES
             or not isinstance(value["scope_root_kind"], str) or value["scope_root_kind"] not in SCOPE_KINDS
+            or not isinstance(value["scope_root_title_form"], str)
+            or value["scope_root_title_form"] not in TITLE_FORMS
             or type(value["scope_root_verified"]) is not bool
             or type(value["root_is_verified"]) is not bool
             or value["root_is_verified"] != (value["root_status"] == "verified")
@@ -107,6 +111,12 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
             or (value["scope_root_hwnd"] is not None and
                 (type(value["scope_root_hwnd"]) is not int or not 0 < value["scope_root_hwnd"] <= 0xFFFFFFFF))
             or (value["scope_root_title_kind"] != value["scope_root_kind"])
+            or (value["scope_root_verified"] and value["scope_root_kind"] == "apex_copier_v10_7_3"
+                and value["scope_root_title_form"] not in {"compact", "spaced"})
+            or (value["scope_root_verified"] and value["scope_root_kind"] == "control_center"
+                and value["scope_root_title_form"] != "control_center")
+            or (not value["scope_root_verified"] and value["scope_root_title_form"] not in {"none", "ambiguous"})
+            or (value["scope_root_kind"] == "ambiguous" and value["scope_root_title_form"] != "ambiguous")
             or type(value["root_enabled"]) is not bool
             or type(value["window_count"]) is not int or not 1 <= value["window_count"] <= 256
             or type(value["windows"]) is not list or len(value["windows"]) != value["window_count"]):
