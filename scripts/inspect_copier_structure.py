@@ -50,6 +50,7 @@ class PassiveInspectionError(ValueError):
             'total_time_bound', 'native_step_timeout', 'native_step_unavailable',
             'native_step_refused', 'native_step_schema',
             'observation_output_bound',
+            'selected_content_unsupported',
         }:
             code = 'child_failure'
         self.code = code

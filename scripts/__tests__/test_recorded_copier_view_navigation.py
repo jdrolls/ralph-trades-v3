@@ -47,7 +47,8 @@ def _item(index, selected, copier=True):
 
 class Bridge:
     def __init__(self, timeout_target=None, mutate=None, timeout_visible=False,
-                 timeout_operation='select', unclassified_ids=()):
+                 timeout_operation='select', unclassified_ids=(), materialize_on_select=True,
+                 unsupported_ids=()):
         self.current = '1,2'
         self.items = [_item(1, True), _item(3, False), _item(5, False)]
         self.calls = []
@@ -55,6 +56,8 @@ class Bridge:
         self.timeout_visible = timeout_visible
         self.timeout_operation = timeout_operation
         self.unclassified_ids = set(unclassified_ids)
+        self.materialize_on_select = materialize_on_select
+        self.unsupported_ids = set(unsupported_ids)
         self.mutate = mutate
         self.did_timeout = False
         self.snapshot_count = 0
@@ -77,6 +80,12 @@ class Bridge:
                 raise nav.NavigationError('native_step_timeout')
         if operation == 'select':
             self.current = target
+            if self.materialize_on_select and target in self.unclassified_ids and target not in self.unsupported_ids:
+                self.unclassified_ids.remove(target)
+                for item in self.items:
+                    if item['runtime_id'] == target:
+                        item['copier'] = True
+                        item['classification'] = 'proven_copier'
         if operation == 'inspect':
             pass
         items = []
@@ -179,7 +188,7 @@ def test_inspect_timeout_is_sticky_and_suppresses_restoration():
     assert observations[-1]['restore_outcome'] == 'unresolved'
 
 
-def test_tab_inventory_reports_unclassified_children_as_skipped_without_selecting_them():
+def test_all_tabitems_are_inventoried_and_realized_content_is_reclassified_after_selection():
     session = Session()
     bridge = Bridge(unclassified_ids={'3,4', '5,6'})
     # Add further TabItems to model the fresh host inventory while their views remain unrealized.
@@ -187,15 +196,43 @@ def test_tab_inventory_reports_unclassified_children_as_skipped_without_selectin
     bridge.unclassified_ids.update(item['runtime_id'] for item in bridge.items[1:])
     observations = []
     visited = nav.navigate(session, IDENTITY, observations, bridge)
-    assert len(visited) == 1
+    assert len(visited) == 8
     assert bridge.current == '1,2'
-    assert not any(operation == 'select' for operation, _ in bridge.calls)
+    assert sum(operation == 'select' for operation, _ in bridge.calls) == 8
     assert observations[-1]['tab_inventory_count'] == 8
-    assert observations[-1]['proven_copier_tab_count'] == 1
-    assert observations[-1]['skipped_unclassified_tab_count'] == 7
+    assert observations[-1]['proven_copier_tab_count'] == 8
+    assert observations[-1]['skipped_unclassified_tab_count'] == 0
     assert session._session['view_navigation_tab_inventory_count'] == 8
-    assert session._session['view_navigation_proven_copier_tab_count'] == 1
-    assert session._session['view_navigation_skipped_unclassified_tab_count'] == 7
+    assert session._session['view_navigation_proven_copier_tab_count'] == 8
+    assert session._session['view_navigation_skipped_unclassified_tab_count'] == 0
+
+
+def test_non_copier_sibling_stops_scan_and_restores_only_while_custody_is_valid():
+    session = Session()
+    bridge = Bridge(unclassified_ids={'3,4'}, materialize_on_select=False,
+                    unsupported_ids={'3,4'})
+    observations = []
+    with pytest.raises(nav.recorder.inspector.PassiveInspectionError, match='selected_content_unsupported'):
+        nav.navigate(session, IDENTITY, observations, bridge)
+    assert bridge.calls[-1] == ('select', '1,2')
+    assert bridge.current == '1,2'
+    assert [op for op, _ in bridge.calls].count('select') == 2
+    assert observations[-1]['restore_outcome'] == 'restored'
+    assert observations[-1]['skipped_unclassified_tab_count'] == 2
+
+
+def test_non_copier_sibling_is_not_restored_after_custody_loss():
+    session = Session()
+    bridge = Bridge(unclassified_ids={'3,4'}, materialize_on_select=False,
+                    unsupported_ids={'3,4'})
+    session.fail_after_select = True
+    observations = []
+    with pytest.raises(nav.recorder.inspector.PassiveInspectionError):
+        nav.navigate(session, IDENTITY, observations, bridge)
+    assert bridge.current == '3,4'
+    assert [op for op, _ in bridge.calls].count('select') == 1
+    assert observations[-1]['restore_outcome'] != 'restored'
+    assert session._session['view_navigation_complete'] is False
 
 
 def test_windows_bridge_checks_enabled_root_and_owned_modal_before_each_select():
@@ -207,6 +244,9 @@ def test_windows_bridge_checks_enabled_root_and_owned_modal_before_each_select()
     assert '$liveRoot.Current.IsEnabled' in before
     assert '[System.Windows.Automation.WindowPattern]::Pattern' in before
     assert 'owned_modal_window' in before
+    assert "Current.Name -cne 'ApexCopierv10.7.3'" in source
+    assert 'Assert-UnderPinnedRoot $parent' in source
+    assert 'parent_missing_or_ambiguous' in source
     assert source.rindex('Assert-SelectionAllowed', 0, select) < select
     assert 'CloseMainWindow' not in source and '.Close()' not in source and 'SendKeys' not in source
 
@@ -266,7 +306,8 @@ def test_power_shell_bridge_contains_no_value_mutators_or_generic_dispatch():
                       'mouse_event', 'SendKeys', 'SetCursorPos', 'Start-Process', 'Invoke-Expression'):
         assert forbidden not in source
     assert '.Select()' in source
-    assert '$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$tabCondition)' not in source
+    assert 'if ($ParentRuntimeId) {' in source
+    assert '$root.Current.Name -cne \'ApexCopierv10.7.3\'' in source
     assert '$parent.FindAll([System.Windows.Automation.TreeScope]::Children,$tabCondition)' in source
     assert 'ExpectedMembershipDigest' in source
     assert "$instrumentText -ceq 'ES 12-26' -or $instrumentText -ceq 'ES DEC26'" in source

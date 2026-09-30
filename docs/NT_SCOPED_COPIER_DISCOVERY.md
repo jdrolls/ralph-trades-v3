@@ -133,17 +133,22 @@ mirrored-fill proof must be recorded separately from this read-only observation.
 ## Recorded view-navigation collector (#1617)
 
 `collect_recorded_copier_view_navigation.py` is the narrow view-only exception
-described in `NT_SHARED_CONSOLE.md`. It inventories `TabItem` children only
-within the uniquely selected copier tab's fixed parent group. It inspects the
-selected item and navigates only to sibling items whose copier identity is
-structurally proven; an unselected item's unrealized content is `unclassified`,
-not evidence that it is or is not a copier. The report includes total,
-proven-copier, and skipped-unclassified counts. The collector does not select
-unclassified tabs, create tabs, call buttons, scroll, or write account,
-instrument, filter, ratio, cross-trade, or armed values. With the current
-8-item inventory where only the selected view exposes `ApexCopierTab`, it can
-inspect that one proven view and reports the other seven as skipped; the result
-remains diagnostic-only and incomplete.
+described in `NT_SHARED_CONSOLE.md`. It requires the exact native window title
+`ApexCopierv10.7.3` and pins the unique parent of the initially selected,
+structurally proven `ApexCopierTab` to the same native root. It inventories all
+bounded `TabItem` children under that parent. An unselected item's unrealized
+content is `unclassified`; its label is never used to infer content identity.
+Each sibling may be selected only as a view-only probe. The bridge waits up to
+two seconds for exactly one owned `ApexCopierTab` under that selected item,
+then reclassifies it. If the content is not proven, navigation stops and it
+attempts to restore the original view only while recorder, capture, lease,
+root, membership, and modal checks remain valid. The report counts inventory,
+views proven at any point, and views not successfully inspected. With the
+current eight-item inventory, all eight remain diagnostic-only observations;
+unrealized or unsupported items are reported as skipped rather than guessed.
+The collector does not create tabs, call buttons, scroll, or write account,
+instrument, filter, ratio, cross-trade, or armed values. Its result remains
+diagnostic-only and incomplete.
 
 The invocation still requires a fresh preflight of NinjaTrader PID, session,
 UTC start ticks, and root HWND from the active Administrator console. Do not
@@ -183,9 +188,10 @@ Before each selection (including restoration), the native bridge verifies the
 current process/session/start/HWND, the same root and copier-tab parent runtime
 IDs, bounded current membership, unique target membership, an enabled root
 window, and no same-process modal window. A refusal does not dismiss the modal.
-It selects one existing, structurally proven copier tab through one recorded
-`session.action(...)`, then confirms the unique selected runtime identity. The
-membership digest pins stable TabItem runtime IDs only; realized content
+It selects one existing TabItem under the pinned parent through one recorded
+`session.action(...)`, then confirms the unique selected runtime identity and
+requires selected content to resolve to exactly one owned `ApexCopierTab`.
+The membership digest pins stable TabItem runtime IDs only; realized content
 classification may change without pretending the inventory changed. Each
 native step has a six-second deadline, the whole walk has a 180-second budget,
 and the selected parent is limited to 128 tab items.

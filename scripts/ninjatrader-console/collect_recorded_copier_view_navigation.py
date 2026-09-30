@@ -107,7 +107,7 @@ def _fixed_snapshot(value, identity, parent=None):
         ids.append(item['runtime_id'])
         if item['selected']:
             selected.append(item)
-    if len(set(ids)) != len(ids) or len(selected) != 1 or not selected[0]['copier']:
+    if len(set(ids)) != len(ids) or len(selected) != 1:
         raise NavigationError('snapshot_selection')
     if value['selected_runtime_id'] != selected[0]['runtime_id']:
         raise NavigationError('snapshot_selection')
@@ -164,11 +164,16 @@ def navigate(session, identity, observations=None, bridge=None):
         raise recorder.inspector.PassiveInspectionError('initial_snapshot_failed') from None
     original = first['selected_runtime_id']
     parent = first['parent_runtime_id']
-    members = [item for item in first['members'] if item['copier']]
-    skipped = [item for item in first['members'] if item['classification'] == 'unclassified']
+    if not next(item for item in first['members'] if item['selected'])['copier']:
+        raise recorder.inspector.PassiveInspectionError('initial_snapshot_failed')
+    # Inventory every TabItem under the pinned native Tab parent. Unselected
+    # tabs often have no realized content yet, so their label is never used as
+    # evidence that they are or are not copier tabs.
+    members = list(first['members'])
     if not members or len(members) > MAX_TABS:
         raise NavigationError('copier_membership')
     visited = []
+    proven_ids = {item['runtime_id'] for item in members if item['copier']}
     current = original
     unresolved = False
     failure = None
@@ -181,6 +186,7 @@ def navigate(session, identity, observations=None, bridge=None):
                 raise NavigationError('membership_changed')
             if fresh['selected_runtime_id'] != current:
                 raise NavigationError('selection_changed')
+            selected = fresh
             if target != current:
                 try:
                     # A single fixed native call contains one Select and its immediate verification.
@@ -215,6 +221,11 @@ def navigate(session, identity, observations=None, bridge=None):
                         unresolved = True
                         raise NavigationError('action_timeout_unresolved') from None
                 current = target
+            current_item = next(item for item in selected['members']
+                                if item['runtime_id'] == target)
+            if not current_item['copier']:
+                raise NavigationError('selected_content_unsupported')
+            proven_ids.add(target)
             result = _fixed_snapshot(action('inspect', parent=parent,
                                   target=target, membership=fresh['membership_digest']), identity, parent)
             if not _same_membership(first, result) or result['selected_runtime_id'] != target:
@@ -282,13 +293,13 @@ def navigate(session, identity, observations=None, bridge=None):
             observations.append({'restore_outcome': restore_outcome,
                                  'visited_tab_digests': [item['tab_digest'] for item in visited],
                                  'tab_inventory_count': len(first['members']),
-                                 'proven_copier_tab_count': len(members),
-                                 'skipped_unclassified_tab_count': len(skipped)})
+                                 'proven_copier_tab_count': len(proven_ids),
+                                 'skipped_unclassified_tab_count': len(first['members']) - len({item['tab_digest'] for item in visited})})
             session._session['view_navigation_visited_tab_digests'] = [item['tab_digest'] for item in visited]
             session._session['view_navigation_restore_outcome'] = restore_outcome
             session._session['view_navigation_tab_inventory_count'] = len(first['members'])
-            session._session['view_navigation_proven_copier_tab_count'] = len(members)
-            session._session['view_navigation_skipped_unclassified_tab_count'] = len(skipped)
+            session._session['view_navigation_proven_copier_tab_count'] = len(proven_ids)
+            session._session['view_navigation_skipped_unclassified_tab_count'] = len(first['members']) - len({item['tab_digest'] for item in visited})
             session._session['view_navigation_select_state'] = (
                 'unknown_after_timeout' if timeout_dispatched else 'resolved'
             )
