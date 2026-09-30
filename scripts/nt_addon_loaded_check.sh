@@ -122,7 +122,7 @@ build_probe_script() {
   cat <<PS
 \$ErrorActionPreference='Stop'
 function Epoch(\$t) { [int64]((\$t.ToUniversalTime() - [datetime]'1970-01-01').TotalSeconds) }
-\$cs  = "\$env:USERPROFILE\Documents\NinjaTrader 8\bin\Custom\AddOns\$REMOTE_CS_NAME"
+\$cs  = Join-Path "\$env:USERPROFILE" 'Documents\NinjaTrader 8\bin\Custom\AddOns\\${REMOTE_CS_NAME}'
 \$dll = "\$env:USERPROFILE\Documents\NinjaTrader 8\bin\Custom\NinjaTrader.Custom.dll"
 Write-Output "PROBE|v1"
 Write-Output ("CS_PATH|" + \$cs)
