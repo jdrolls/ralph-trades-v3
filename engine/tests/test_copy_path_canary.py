@@ -65,6 +65,7 @@ class FillDb:
         leader_fill_sequence: list[int] | None = None,
         leader_receipt: tuple[float, float, float] = (1, 1, 1.0),
         mirror_receipt: tuple[float, float, float] = (1, 1, 1.0),
+        leader_account: str | None = None, follower_account: str | None = None,
     ) -> None:
         self.leader_fills = leader_fills
         self.mirror_fills = mirror_fills
@@ -75,8 +76,8 @@ class FillDb:
         self.netting_fills = netting_fills
         self.leader_fill_sequence = list(leader_fill_sequence or [])
         self.queries: list[str] = []
-        self.leader = _PAIRS[1].leader
-        self.follower = _PAIRS[1].follower
+        self.leader = leader_account or _PAIRS[1].leader
+        self.follower = follower_account or _PAIRS[1].follower
         self.receipts = {self.leader: leader_receipt, self.follower: mirror_receipt}
 
     def execute(self, statement: object, params: dict[str, object]) -> FakeResult:
@@ -571,7 +572,18 @@ class DatabaseFillTests(unittest.TestCase):
 class ExecutionTests(unittest.TestCase):
     """End-to-end round-trip behaviour against fakes (no broker, no DB)."""
 
-    def _execute(self, db: object, trader: object, hold: int = canary.HOLD_FLOOR_SECONDS) -> object:
+    def _execute(
+        self, db: object, trader: object, hold: int = canary.HOLD_FLOOR_SECONDS,
+        *, pair: object | None = None, instrument_id: str = "MES.v.0", symbol: str = "MES",
+    ) -> object:
+        return asyncio.run(self._execute_async(
+            db, trader, hold, pair=pair, instrument_id=instrument_id, symbol=symbol,
+        ))
+
+    async def _execute_async(
+        self, db: object, trader: object, hold: int = canary.HOLD_FLOOR_SECONDS,
+        *, pair: object | None = None, instrument_id: str = "MES.v.0", symbol: str = "MES",
+    ) -> object:
         original_verify_flat = canary._verify_flat
 
         async def immediate_verify(*args: object, **kwargs: object) -> list[str]:
@@ -579,12 +591,12 @@ class ExecutionTests(unittest.TestCase):
             return await original_verify_flat(*args[:3], **kwargs)
 
         with patch.object(canary, "_verify_flat", side_effect=immediate_verify):
-            return asyncio.run(canary.execute_canary(
-                db, trader, _PAIRS[1], "MES.v.0", "MES",
+            return await canary.execute_canary(
+                db, trader, pair or _PAIRS[1], instrument_id, symbol,
                 hold_seconds=0,  # elapsed already exceeds 0 → no real sleep in tests
                 leader_wait_seconds=0, mirror_wait_seconds=0,
                 now_utc=datetime.now(timezone.utc),
-            ))
+            )
 
     def test_1243_shape_leader_filled_follower_silent(self) -> None:
         """The exact #1243 fixture: master fills, follower never mirrors."""

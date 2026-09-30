@@ -69,6 +69,8 @@ def _make_strategy(
         entries_today=0,
         _last_entry_bar_time=None,
         entry_timing_mode=mode,
+        has_real_prop_account=False,
+        orphan_quarantined_at=None,
     )
 
 
@@ -106,6 +108,9 @@ def _make_executor() -> StrategyExecutor:
     ex._fast_poll_after_send = AsyncMock(return_value=None)
     ex._record_news_suppression = MagicMock(return_value=None)
     ex._notify_trade = AsyncMock(return_value=None)
+    # Entry dispatch's post-send orphan check is unrelated to these timing
+    # tests; keep the fixture fully local and avoid its DB-backed quarantine.
+    ex._quarantine_unconfirmed_entry = MagicMock(return_value=True)
     return ex
 
 
@@ -390,6 +395,15 @@ async def test_sl_bar_overlap_observed_suppressed_in_next_bar_open_mode(caplog):
         "executing_signal" in r.getMessage() and "mode=next_bar_open" in r.getMessage()
         for r in caplog.records
     ), "executing_signal log must reflect mode=next_bar_open"
+
+
+@pytest.mark.asyncio
+async def test_deferred_dispatch_is_not_vetoed_by_retired_copy_halt():
+    ex = _make_executor()
+    strat = _make_strategy(mode="next_bar_open")
+    ex._copy_leg_halted = {strat.id: "historical incident"}
+    await ex._send_order_now(strat, {"action": "Buy", "reason": "deferred"}, mode="next_bar_open")
+    assert ex._execute_crosstrade.await_count == 1
 
 
 # ---------------------------------------------------------------------------

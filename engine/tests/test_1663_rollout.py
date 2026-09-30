@@ -8,7 +8,7 @@ from src.live.copy_episode import CopyEpisodeTracker, CopyRoute, CopyRouteKey
 from src.live.executor import StrategyExecutor
 
 
-def test_scoped_activation_enforces_halt_and_preserves_other_sources(monkeypatch):
+def test_historical_route_halt_is_not_current_entry_permission(monkeypatch):
     settings = SimpleNamespace(
         ralph_copy_episode_route_halt_enabled=False,
         ralph_copy_episode_route_halt_source_allowlist=" SimCT-Bulenox-1 ",
@@ -26,9 +26,7 @@ def test_scoped_activation_enforces_halt_and_preserves_other_sources(monkeypatch
         follower_accounts=[key.follower_account],
     )
 
-    assert executor._copy_episode_entry_permitted(strategy, key.canonical_contract) == (
-        False, "copy_episode_route_halted",
-    )
+    assert executor._copy_episode_entry_permitted(strategy, key.canonical_contract) == (True, None)
     assert executor._copy_episode_entry_permitted(strategy, "MES.v.0") == (True, None)
     # A similarly named source is not a match; its topology is not subject to
     # the staged one-to-one gate when global containment remains disabled.
@@ -36,7 +34,7 @@ def test_scoped_activation_enforces_halt_and_preserves_other_sources(monkeypatch
     assert executor._copy_episode_entry_permitted(unrelated, key.canonical_contract) == (True, None)
 
 
-def test_scoped_activation_fails_closed_when_halt_store_cannot_be_read(monkeypatch):
+def test_hydration_failure_does_not_block_entry(monkeypatch):
     settings = SimpleNamespace(
         ralph_copy_episode_route_halt_enabled=False,
         ralph_copy_episode_route_halt_source_allowlist="SimCT-Bulenox-1",
@@ -47,9 +45,7 @@ def test_scoped_activation_fails_closed_when_halt_store_cannot_be_read(monkeypat
     strategy = SimpleNamespace(
         broker_account_name="SimCT-Bulenox-1", follower_accounts=["BX-M103090070163"],
     )
-    assert executor._copy_episode_entry_permitted(strategy, "MYM.v.0") == (
-        False, "copy_episode_halt_state_unavailable",
-    )
+    assert executor._copy_episode_entry_permitted(strategy, "MYM.v.0") == (True, None)
 
 
 @pytest.mark.parametrize("initial_follower", [0, -1])
@@ -59,10 +55,10 @@ def test_opposite_follower_never_proves_original_entry(initial_follower):
     start = datetime(2026, 9, 2, 14, tzinfo=timezone.utc)
     for seconds, source, follower in [(0, 1, initial_follower), (10, 1, -1), (20, 0, 0), (26, 0, 0)]:
         episode = tracker.observe(route, source_position=source, follower_position=follower,
-                                  observed_at=start + timedelta(seconds=seconds), halt_enabled=True)
+                                  observed_at=start + timedelta(seconds=seconds), halt_enabled=False)
     assert episode.follower_entry_at is None
     assert episode.state == "follower_missed_roundtrip"
-    assert tracker.is_halted(route)
+    assert not tracker.is_halted(route)
 
 
 def test_early_exit_keeps_first_order_identity_after_later_reversal():
@@ -75,11 +71,11 @@ def test_early_exit_keeps_first_order_identity_after_later_reversal():
     ]:
         episode = tracker.observe(route, source_position=source, follower_position=follower,
                                   observed_at=start + timedelta(seconds=seconds),
-                                  follower_order_id=order, halt_enabled=True)
+                                  follower_order_id=order, halt_enabled=False)
     assert episode.state == "follower_early_exit"
     assert episode.follower_exit_at == start + timedelta(seconds=10)
     assert episode.follower_exit_id == "early-exit"
-    assert tracker.is_halted(route)
+    assert not tracker.is_halted(route)
 
 
 def test_observed_reversal_is_not_excused_by_short_exit_lag():
@@ -88,10 +84,10 @@ def test_observed_reversal_is_not_excused_by_short_exit_lag():
     start = datetime(2026, 9, 2, 14, tzinfo=timezone.utc)
     for seconds, source, follower in [(0, 1, 1), (10, 1, -1), (12, 0, 0)]:
         episode = tracker.observe(route, source_position=source, follower_position=follower,
-                                  observed_at=start + timedelta(seconds=seconds), halt_enabled=True)
+                                  observed_at=start + timedelta(seconds=seconds), halt_enabled=False)
     assert episode.state == "follower_early_exit"
     assert episode.causal_classification == "follower_exited_while_source_open_then_reversed"
-    assert tracker.is_halted(route)
+    assert not tracker.is_halted(route)
 
 
 def test_normal_copy_preserves_supplied_exit_identity():
