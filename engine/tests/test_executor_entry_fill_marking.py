@@ -45,7 +45,10 @@ def _resolver_executor(broker_price, mark):
     ex = _executor()
     ex.md_feed = MagicMock()
     ex.md_feed.get_bars.return_value = _FakeBars(mark)
-    ex._lookup_broker_entry_fill_price = lambda *a, **k: broker_price
+    ex._lookup_bound_entry_fills = lambda *a, **k: (
+        {"status": "matched", "price": broker_price}
+        if broker_price > 0 else {"status": "unmatched"}
+    )
     ex._record_rejection_event = MagicMock()
     return ex
 
@@ -60,13 +63,15 @@ def test_gold_replay_broker_present_ct_diverges_books_broker_and_audits():
         account="SimCT-Apex3",
         action="Buy",
         placed_at=datetime.utcnow(),
+        order_db_id=321,
+        expected_quantity=1,
     )
 
     assert out == (4480.0, "broker")
     ex._record_rejection_event.assert_called_once()
 
 
-def test_nt_absent_suspect_ct_books_ct_suspect_and_audits():
+def test_nt_identity_missing_does_not_book_ct_basis():
     ex = _resolver_executor(broker_price=0.0, mark=4505.0)
 
     out = ex._resolve_entry_fill_price(
@@ -76,13 +81,15 @@ def test_nt_absent_suspect_ct_books_ct_suspect_and_audits():
         account="SimCT-Apex3",
         action="Buy",
         placed_at=datetime.utcnow(),
+        order_db_id=321,
+        expected_quantity=1,
     )
 
-    assert out == (4480.0, "ct_suspect")
-    ex._record_rejection_event.assert_called_once()
+    assert out == (0.0, "native_identity_unresolved")
+    ex._record_rejection_event.assert_not_called()
 
 
-def test_nt_absent_clean_ct_books_ct_without_audit():
+def test_nt_identity_missing_does_not_book_clean_ct_price():
     ex = _resolver_executor(broker_price=0.0, mark=4505.0)
 
     out = ex._resolve_entry_fill_price(
@@ -92,9 +99,11 @@ def test_nt_absent_clean_ct_books_ct_without_audit():
         account="SimCT-Apex3",
         action="Buy",
         placed_at=datetime.utcnow(),
+        order_db_id=321,
+        expected_quantity=1,
     )
 
-    assert out == (4505.2, "ct")
+    assert out == (0.0, "native_identity_unresolved")
     ex._record_rejection_event.assert_not_called()
 
 
@@ -113,8 +122,7 @@ def test_basis_correct_pnl_has_no_opening_phantom_loss():
     assert legacy_fallback == 2500.0
 
 
-def test_late_fill_resolver_books_price_old_validator_would_have_rejected():
-    """Pins #459: a real CT-confirmed position is booked, not left pending."""
+def test_late_fill_without_native_identity_stays_unbooked():
     ex = _resolver_executor(broker_price=0.0, mark=4505.0)
 
     out = ex._resolve_entry_fill_price(
@@ -124,18 +132,20 @@ def test_late_fill_resolver_books_price_old_validator_would_have_rejected():
         account="SimCT-Apex3",
         action="Buy",
         placed_at=datetime.utcnow(),
+        order_db_id=321,
+        expected_quantity=1,
     )
 
-    assert out == (4480.0, "ct_suspect")
-    ex._record_rejection_event.assert_called_once()
+    assert out == (0.0, "native_identity_unresolved")
+    ex._record_rejection_event.assert_not_called()
 
 
-def test_faithful_mode_invariant_resolver_always_returns_bookable_tuple():
+def test_resolver_only_returns_bookable_tuple_with_exact_native_evidence():
     cases = [
         {"broker": 4480.0, "mark": 4505.0, "ct": 4505.0, "source": "broker"},
-        {"broker": 0.0, "mark": 4505.0, "ct": 4505.2, "source": "ct"},
-        {"broker": 0.0, "mark": 4505.0, "ct": 4480.0, "source": "ct_suspect"},
-        {"broker": 0.0, "mark": None, "ct": 4480.0, "source": "ct"},
+        {"broker": 0.0, "mark": 4505.0, "ct": 4505.2, "source": "native_identity_unresolved"},
+        {"broker": 0.0, "mark": 4505.0, "ct": 4480.0, "source": "native_identity_unresolved"},
+        {"broker": 0.0, "mark": None, "ct": 4480.0, "source": "native_identity_unresolved"},
     ]
 
     for case in cases:
@@ -147,11 +157,13 @@ def test_faithful_mode_invariant_resolver_always_returns_bookable_tuple():
             account="SimCT-Apex3",
             action="Buy",
             placed_at=datetime.utcnow(),
+            order_db_id=321,
+            expected_quantity=1,
         )
 
         assert isinstance(out, tuple)
         assert len(out) == 2
         price, source = out
         assert isinstance(price, float)
-        assert source in {"broker", "ct", "ct_suspect"}
+        assert source in {"broker", "native_identity_unresolved"}
         assert source == case["source"]

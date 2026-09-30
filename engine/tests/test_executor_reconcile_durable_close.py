@@ -9,6 +9,25 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+_STUB_MODULE_NAMES = (
+    "src.database.connection", "src.database.models", "src.tradovate.auth",
+    "src.tradovate.client", "src.tradovate.contracts", "src.tradovate.data",
+    "src.tradovate.trading", "src.tradovate.ibkr_feed", "src.crosstrade.auth",
+    "src.crosstrade.client", "src.crosstrade.trading", "src.config",
+    "src.utils", "src.utils.trading_calendar",
+)
+_PREEXISTING_STUB_MODULES = {
+    name: sys.modules.get(name) for name in _STUB_MODULE_NAMES
+}
+_MISSING_CONFIG_ATTR = object()
+_PREEXISTING_CONFIG_MODULE = _PREEXISTING_STUB_MODULES["src.config"]
+_PREEXISTING_MINI_INSTRUMENT_MAP = (
+    _PREEXISTING_CONFIG_MODULE.__dict__.get(
+        "MINI_INSTRUMENT_MAP", _MISSING_CONFIG_ATTR,
+    )
+    if _PREEXISTING_CONFIG_MODULE is not None else _MISSING_CONFIG_ATTR
+)
+
 # Keep this focused regression fully hermetic: the executor's production module
 # imports broker/feed integrations at import time, but this test drives only its
 # private reconciliation and close methods through stubs.
@@ -26,6 +45,24 @@ sys.modules.setdefault("src.utils", _utils_stub)
 _calendar_stub = MagicMock()
 _calendar_stub.CBOT_GRAIN_ROOTS = set()
 sys.modules.setdefault("src.utils.trading_calendar", _calendar_stub)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _restore_import_stubs_after_module():
+    """Keep these hermetic imports local; don't poison later test modules."""
+    yield
+    if _PREEXISTING_CONFIG_MODULE is not None:
+        if _PREEXISTING_MINI_INSTRUMENT_MAP is _MISSING_CONFIG_ATTR:
+            _PREEXISTING_CONFIG_MODULE.__dict__.pop("MINI_INSTRUMENT_MAP", None)
+        else:
+            _PREEXISTING_CONFIG_MODULE.__dict__["MINI_INSTRUMENT_MAP"] = (
+                _PREEXISTING_MINI_INSTRUMENT_MAP
+            )
+    for name, previous in _PREEXISTING_STUB_MODULES.items():
+        if previous is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
 
 from src.live import executor as ex_mod
 from src.live.executor import StrategyExecutor, _EXIT_KIND_FLATTEN

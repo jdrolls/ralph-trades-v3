@@ -1,23 +1,8 @@
-"""Issue #352 — NT-execution recovery must tolerate broker-clock skew.
-
-Root cause (diagnosed against 30 days of live dora data): both
-`_try_nt_execution_recovery` and `_try_nt_entry_only_recovery` searched
-`nt_executions` with `nt_time >= placed_at`. But `placed_at` is
-`datetime.utcnow()` captured AFTER the order is dispatched, while
-`nt_executions.nt_time` is the BROKER fill clock — which is routinely a
-fraction of a second to (observed) ~50s EARLIER than placed_at. The tight
-lower bound excluded the very fill the recovery looked for, so the order was
-discarded despite a real, reconciler-matched NT fill. This was the dominant
-residual cause of same-winner forward-test fill divergence after PR #368/#372.
-
-These tests pin the fix: the recovery query's lower bound is now
-`placed_at - NT_RECOVERY_ENTRY_LOOKBACK_SECONDS`, and a fill whose nt_time
-precedes placed_at is recovered rather than discarded.
-"""
+"""Recovery books entry basis only from exact reconciler-linked native fills."""
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -25,25 +10,7 @@ import pytest
 
 pytest.importorskip("ib_async")
 
-from src.live import executor as executor_mod  # noqa: E402
-from src.live.executor import (  # noqa: E402
-    NT_RECOVERY_ENTRY_LOOKBACK_SECONDS,
-    StrategyExecutor,
-)
-
-
-# Worst observed skew was -50.3s; the lookback must comfortably exceed it.
-def test_lookback_constant_covers_observed_skew():
-    assert NT_RECOVERY_ENTRY_LOOKBACK_SECONDS >= 60, (
-        "lookback must exceed the worst measured broker-clock skew (-50.3s) "
-        "with margin"
-    )
-
-
-def _as_utc(dt: datetime) -> datetime:
-    """Coerce a naive datetime to UTC-aware (mirrors Postgres treating a naive
-    bound param as UTC when comparing against a `timestamptz` column)."""
-    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+from src.live.executor import StrategyExecutor  # noqa: E402
 
 
 def _make_strategy() -> SimpleNamespace:
@@ -73,112 +40,109 @@ def _make_executor() -> StrategyExecutor:
     return ex
 
 
-class _CapturingDB:
-    """Mock DB context manager that records the bound params of execute()
-    and returns a configured entry row only when the query window would
-    actually include the fill's nt_time."""
-
-    def __init__(self, fill_nt_time: datetime, fill_price: float):
-        self.fill_nt_time = fill_nt_time
-        self.fill_price = fill_price
-        self.captured_params: dict | None = None
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
-
-    def execute(self, _stmt, params):
-        self.captured_params = params
-        # Postgres compares the naive (UTC) bound params against the tz-aware
-        # nt_time column by treating the naive literal as UTC. Emulate that
-        # coercion so the test exercises the REAL window predicate.
-        start_t = _as_utc(params["start_t"])
-        end_t = _as_utc(params["end_t"])
-        # Faithfully emulate the SQL window predicate so the test exercises
-        # the REAL bound, not a stubbed always-return row.
-        if start_t <= self.fill_nt_time <= end_t:
-            row = SimpleNamespace(
-                id=999,
-                price=self.fill_price,
-                quantity=1,
-                nt_time=self.fill_nt_time,
-            )
-        else:
-            row = None
-        return SimpleNamespace(fetchone=lambda: row)
-
-
-def test_entry_only_recovery_recovers_fill_before_placed_at(monkeypatch):
-    """A real fill whose broker nt_time precedes placed_at by ~30s is now
-    recovered (was discarded before the fix)."""
+def test_entry_only_recovery_books_exact_link_even_when_broker_clock_precedes_dispatch():
     placed_at = datetime(2026, 5, 29, 13, 31, 30, 186147)
-    # Broker clock 30s behind placed_at — inside the 90s lookback, outside the
-    # old `nt_time >= placed_at` bound.
-    fill_nt_time = (placed_at - timedelta(seconds=30)).replace(
-        tzinfo=timezone.utc
-    )
-    db = _CapturingDB(fill_nt_time, fill_price=4524.7)
-    monkeypatch.setattr(executor_mod, "get_db", lambda: db)
-
     ex = _make_executor()
+    native_time = datetime.fromisoformat("2026-05-29T07:31:00-06:00")
+    ex._lookup_bound_entry_fills = MagicMock(return_value={
+        "status": "matched", "price": 4524.7,
+        "nt_time": native_time,
+        "native_order_id": "NT-ENTRY-3106", "quantity": 1,
+    })
     recovered = ex._try_nt_entry_only_recovery(_make_pending(placed_at))
 
     assert recovered is True
-    # Bound must have been widened by exactly the lookback constant.
-    expected_start = placed_at - timedelta(
-        seconds=NT_RECOVERY_ENTRY_LOOKBACK_SECONDS
+    ex._lookup_bound_entry_fills.assert_called_once_with(
+        3106, "SimRalph-10", "GC", "Sell", 1, 42,
     )
-    assert db.captured_params["start_t"] == expected_start
-    assert db.captured_params["side"] == "Short"
-    ex._create_position.assert_called_once()
+    native_timestamp = "2026-05-29T07:31:00-06:00"
+    ex._update_order_fill.assert_called_once_with(
+        3106, fill_price=4524.7, quantity=1, fill_timestamp=native_timestamp,
+    )
+    ex._record_fill.assert_called_once_with(3106, 4524.7, 1, native_timestamp)
+    ex._create_position.assert_called_once_with(
+        _make_strategy(), _make_pending(placed_at), 4524.7, native_timestamp,
+    )
 
 
-def test_old_bound_would_have_missed_fill_before_placed_at(monkeypatch):
-    """Regression guard: with the pre-fix bound (start_t == placed_at), the
-    same fill is excluded — proving the lookback is load-bearing."""
+def test_create_position_persists_native_timestamp_as_naive_utc(monkeypatch):
+    native_time = "2026-05-29T07:31:00-06:00"
+    strategy = _make_strategy()
+    strategy.contract_symbol = "GC DEC26"
+    strategy.current_position = 0
+    strategy.orphan_quarantined_at = None
+    strategy.orphan_recovery_suppressed = False
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    ex.md_feed = SimpleNamespace(get_bars=lambda *_args, **_kwargs: None)
+    ex.strategies = [strategy]
+
+    db = MagicMock()
+    seat = MagicMock()
+    seat.fetchone.return_value = (True,)
+    existing = MagicMock()
+    existing.fetchone.return_value = None
+    db.execute.side_effect = [MagicMock(), seat, existing, MagicMock(), MagicMock()]
+    cm = MagicMock()
+    cm.__enter__.return_value = db
+    cm.__exit__.return_value = False
+    monkeypatch.setattr("src.live.executor.get_db", lambda: cm)
+
+    ex._create_position(
+        strategy,
+        {"quantity": 1, "action": "Buy"},
+        4524.7,
+        native_time,
+    )
+
+    insert = next(call for call in db.execute.call_args_list if "INSERT INTO live_positions" in str(call.args[0]))
+    params = insert.args[1]
+    assert params["opened_at"] == datetime(2026, 5, 29, 13, 31, tzinfo=timezone.utc).replace(tzinfo=None)
+
+
+def test_record_fill_persists_native_timestamp_as_naive_utc(monkeypatch):
+    db = MagicMock()
+    cm = MagicMock()
+    cm.__enter__.return_value = db
+    cm.__exit__.return_value = False
+    monkeypatch.setattr("src.live.executor.get_db", lambda: cm)
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+
+    ex._record_fill(3106, 4524.7, 1, "2026-05-29T07:31:00-06:00")
+
+    params = db.execute.call_args.args[1]
+    assert params["filled_at"] == datetime(2026, 5, 29, 13, 31)
+
+
+def test_record_fill_rejects_invalid_provided_timestamp(monkeypatch):
+    db = MagicMock()
+    cm = MagicMock()
+    cm.__enter__.return_value = db
+    cm.__exit__.return_value = False
+    monkeypatch.setattr("src.live.executor.get_db", lambda: cm)
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+
+    with pytest.raises(ValueError, match="invalid native fill timestamp"):
+        ex._record_fill(3106, 4524.7, 1, "not-a-time")
+
+    db.execute.assert_not_called()
+
+
+def test_entry_only_recovery_defers_when_exact_order_identity_is_missing():
     placed_at = datetime(2026, 5, 29, 13, 31, 30, 186147)
-    fill_nt_time = (placed_at - timedelta(seconds=30)).replace(
-        tzinfo=timezone.utc
-    )
-
-    # Emulate the OLD behavior: window starts at placed_at, not placed_at-90s.
-    class _OldBoundDB(_CapturingDB):
-        def execute(self, _stmt, params):
-            self.captured_params = params
-            if placed_at.replace(tzinfo=timezone.utc) <= self.fill_nt_time <= _as_utc(params["end_t"]):
-                row = SimpleNamespace(
-                    id=999, price=self.fill_price, quantity=1,
-                    nt_time=self.fill_nt_time,
-                )
-            else:
-                row = None
-            return SimpleNamespace(fetchone=lambda: row)
-
-    db = _OldBoundDB(fill_nt_time, fill_price=4524.7)
-    monkeypatch.setattr(executor_mod, "get_db", lambda: db)
-
     ex = _make_executor()
+    ex._lookup_bound_entry_fills = MagicMock(return_value={"status": "unmatched"})
     recovered = ex._try_nt_entry_only_recovery(_make_pending(placed_at))
 
-    # Under the old bound this fill is missed → discard would fire.
     assert recovered is False
+    ex._create_position.assert_not_called()
 
 
-def test_no_fill_in_window_still_discards(monkeypatch):
-    """V4.1.16 phantom-position guard preserved: when nt_executions has NO
-    matching entry (genuine 'CT acked, NT refused'), recovery returns False
-    and the caller's discard path takes over — even with the widened window."""
+def test_entry_only_recovery_defers_on_incomplete_native_quantity():
     placed_at = datetime(2026, 5, 29, 13, 31, 30, 186147)
-    # Fill is OUTSIDE even the widened lookback (e.g. 5 minutes earlier).
-    fill_nt_time = (placed_at - timedelta(seconds=300)).replace(
-        tzinfo=timezone.utc
-    )
-    db = _CapturingDB(fill_nt_time, fill_price=4524.7)
-    monkeypatch.setattr(executor_mod, "get_db", lambda: db)
-
     ex = _make_executor()
+    ex._lookup_bound_entry_fills = MagicMock(return_value={
+        "status": "incomplete_quantity", "quantity": 1,
+    })
     recovered = ex._try_nt_entry_only_recovery(_make_pending(placed_at))
 
     assert recovered is False

@@ -15,6 +15,7 @@ this file pins the Python control-flow the executor change relies on.
 
 import sys
 import logging
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -79,7 +80,9 @@ class _FakeDB:
             row = None if self.is_enabled is None else (self.is_enabled,)
             return _FakeResult(row)
         if "FROM live_positions" in sql:
-            return _FakeResult((1,) if self.existing_position else None)
+            return _FakeResult(
+                SimpleNamespace(id=1, quantity=1) if self.existing_position else None
+            )
         return _FakeResult(None)  # pg_advisory_xact_lock / the INSERT
 
     def __enter__(self):
@@ -101,6 +104,7 @@ def _executor():
     ex.md_feed = MagicMock()
     ex.md_feed.get_bars.return_value = _FakeBars(None)  # no .v.0 mark -> entry_v0_mark NULL
     ex._strategy_names = {}
+    ex.strategies = []
     ex._notify_grandfather_race = MagicMock()
     return ex
 
@@ -190,3 +194,17 @@ def test_position_insert_snapshots_effective_account():
     insert = [(s, p) for s, p in fake.statements if "INSERT INTO live_positions" in s]
     assert len(insert) == 1
     assert insert[0][1]["effective_account"] == "SimCT-Apex-3"
+
+
+def test_position_opened_at_uses_exact_native_fill_time_in_utc():
+    ex = _executor()
+    fake = _FakeDB(is_enabled=True, existing_position=False)
+    native_time = datetime(2026, 9, 30, 18, 45, 12, 345678, tzinfo=timezone.utc)
+    with patch("src.live.executor.get_db", return_value=fake), \
+            patch("asyncio.ensure_future"):
+        ex._create_position(
+            _strategy(), _order(), 4480.0, native_time.isoformat(),
+        )
+    insert = [(s, p) for s, p in fake.statements if "INSERT INTO live_positions" in s]
+    assert len(insert) == 1
+    assert insert[0][1]["opened_at"] == datetime(2026, 9, 30, 18, 45, 12, 345678)

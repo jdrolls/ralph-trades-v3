@@ -64,7 +64,8 @@ def _patched_db(fetchone_return):
 
 def _patched_closure_proof_db(
     fill_rows, order_events, lifetime_rows=None, live_order_rows=None,
-    bypass_event_order_time=False,
+    bypass_event_order_time=False, linked_entry_rows=None,
+    native_entry_cluster_rows=None, position_rows=None,
 ):
     """Return proof rows while honoring the SQL identity/time predicates."""
     db = MagicMock()
@@ -91,9 +92,10 @@ def _patched_closure_proof_db(
                     row_order_id = getattr(row, "id", None)
                 if (
                     not (bypass_event_order_time and "FROM nt_order_events" in sql)
-                    and params.get("order_id") is not None
+                    and "FROM live_positions" not in sql
+                    and (params.get("native_order_id") is not None or params.get("order_id") is not None)
                     and str(row_order_id or "").strip() != str(
-                    params["order_id"]
+                    params.get("native_order_id", params.get("order_id"))
                     ).strip()
                 ):
                     continue
@@ -121,10 +123,16 @@ def _patched_closure_proof_db(
                 kept.append(row)
             return kept
 
-        if "FROM nt_order_events" in sql:
+        if "FROM nt_executions ne" in sql:
+            result.fetchall.return_value = list(linked_entry_rows or [])
+        elif "SELECT matched_order_id, quantity, nt_time, instrument, side, account" in sql:
+            result.fetchall.return_value = list(native_entry_cluster_rows or [])
+        elif "FROM nt_order_events" in sql:
             result.fetchall.return_value = scoped(order_events)
         elif "FROM live_orders" in sql:
             result.fetchall.return_value = scoped(live_order_rows or [])
+        elif "FROM live_positions" in sql:
+            result.fetchall.return_value = scoped(position_rows or [])
         elif "SELECT nt_time, instrument, side, price, quantity, order_id" in sql:
             result.fetchall.return_value = scoped(
                 fill_rows if lifetime_rows is None else lifetime_rows
@@ -586,6 +594,190 @@ def test_market_closure_proof_accepts_sell_via_unique_filled_live_order_link():
     assert "LOWER(COALESCE(NULLIF(BTRIM(lo.effective_account), '')" in order_sql
     assert "COALESCE(sa.broker_account_name, sa.name)" in order_sql
     assert "lo.created_at >= :start_t AND lo.created_at <= :end_t" in order_sql
+
+
+def test_split_native_entry_with_exact_live_order_link_can_close_and_book_pnl():
+    """A split entry closes only when its complete source order is identity-bound."""
+    from datetime import datetime, timezone, timedelta
+
+    ex = _executor()
+    opened_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    first_entry_time = opened_at + timedelta(milliseconds=250)
+    second_entry_time = opened_at + timedelta(seconds=3, milliseconds=250)
+    exit_time = opened_at + timedelta(seconds=4)
+    entry_rows = [
+        SimpleNamespace(
+            price=100.0, quantity=1, nt_time=first_entry_time, side="Long",
+            instrument="GC DEC26", order_id="native-entry-split", account="SimCT-Apex3",
+            matched_position_id=None, matched_order_id=24458,
+        ),
+        SimpleNamespace(
+            price=101.0, quantity=1, nt_time=second_entry_time, side="Long",
+            instrument="GC DEC26", order_id="native-entry-split", account="SimCT-Apex3",
+            matched_position_id=None, matched_order_id=24458,
+        ),
+    ]
+    exit_fill = SimpleNamespace(
+        price=103.25, quantity=2, nt_time=exit_time, side="Short",
+        instrument="GC DEC26", order_id="native-close-split", account="SimCT-Apex3",
+    )
+    close_event = SimpleNamespace(
+        order_id="native-close-split", order_action="Sell", quantity=2,
+        nt_time=exit_time, instrument="GC DEC26", account="SimCT-Apex3",
+    )
+    entry_event = SimpleNamespace(
+        order_id="native-entry-split", order_action="Buy", quantity=2,
+        nt_time=first_entry_time, instrument="GC DEC26", account="SimCT-Apex3",
+    )
+    linked_entry_rows = [
+        SimpleNamespace(
+            native_order_id="native-entry-split", price=row.price, quantity=row.quantity,
+            nt_time=row.nt_time, execution_account=row.account,
+            execution_instrument=row.instrument, execution_side=row.side,
+            live_strategy_id=365, effective_account="SimCT-Apex3",
+            broker_account="SimCT-Apex3", contract_symbol="GC DEC26", action="Buy",
+            order_quantity=2, order_created_at=opened_at.replace(tzinfo=None),
+        )
+        for row in entry_rows
+    ]
+    native_entry_cluster_rows = [
+        SimpleNamespace(
+            matched_order_id=24458, quantity=row.quantity, nt_time=row.nt_time,
+            instrument=row.instrument, side=row.side, account=row.account,
+        )
+        for row in entry_rows
+    ]
+    def lookup(lifetime_rows, events=None):
+        cm, _ = _patched_closure_proof_db(
+            [exit_fill], [close_event, entry_event] if events is None else events,
+            lifetime_rows=lifetime_rows,
+            linked_entry_rows=linked_entry_rows,
+            native_entry_cluster_rows=native_entry_cluster_rows,
+        )
+        with patch("src.live.executor.get_db", return_value=cm):
+            return ex._lookup_broker_exit_fill_price(
+                "SimCT-Apex3", "GC", 2, not_before=opened_at,
+                max_lookback_seconds=None, expected_entry_price=100.5,
+                expected_strategy_id=365,
+            )
+
+    bound_evidence = []
+    original_binder = ex._lookup_bound_entry_fills
+
+    def capture_bound_evidence(*args):
+        evidence = original_binder(*args)
+        bound_evidence.append(evidence)
+        return evidence
+
+    with patch.object(ex, "_lookup_bound_entry_fills", side_effect=capture_bound_evidence) as bind:
+        exit_price = lookup([*entry_rows, exit_fill])
+    bind.assert_called_once_with(24458, "SimCT-Apex3", "GC", "Buy", 2, 365)
+    assert bound_evidence[0]["status"] == "matched", bound_evidence
+
+    assert exit_price == 103.25
+    # Identical duplicate Filled deliveries are still non-unique lifecycle
+    # evidence and must not authorize a native exit or P&L booking.
+    assert lookup(
+        [*entry_rows, exit_fill],
+        events=[close_event, entry_event, entry_event],
+    ) == 0.0
+    # A same-contract extra entry from a different native/source order makes
+    # the durable position ambiguous, even when the exact split order itself
+    # has enough quantity to compose the exit.
+    contaminated = SimpleNamespace(
+        price=99.5, quantity=1, nt_time=opened_at + timedelta(seconds=2),
+        side="Long", instrument="GC DEC26", order_id="native-manual-entry",
+        account="SimCT-Apex3", matched_order_id=24459,
+    )
+    with patch.object(ex, "_lookup_bound_entry_fills", wraps=ex._lookup_bound_entry_fills) as bind:
+        assert lookup([*entry_rows, contaminated, exit_fill]) == 0.0
+    bind.assert_not_called()
+    # The normal durable-close path consumes that proven native exit price.
+    strategy = _gold_strategy()
+    strategy.current_position = 2
+    db = MagicMock()
+    db.execute.return_value.fetchone.return_value = SimpleNamespace(
+        id=777, quantity=2, avg_entry_price=100.5, opened_at=opened_at,
+    )
+    db.execute.return_value.rowcount = 1
+    close_cm = MagicMock()
+    close_cm.__enter__.return_value = db
+    close_cm.__exit__.return_value = False
+    with patch("src.live.executor.get_db", return_value=close_cm), \
+         patch.object(ex, "_resolve_exit_fill_price", return_value=(exit_price, "broker")), \
+         patch.object(ex, "_save_strategy_state"):
+        ex._close_position(strategy, 99.0)
+
+    update = next(
+        call for call in db.execute.call_args_list
+        if "rpnl" in (call.args[1] if len(call.args) > 1 else {})
+    )
+    assert update.args[1]["rpnl"] == pytest.approx(550.0)
+    assert strategy.total_pnl == pytest.approx(550.0)
+
+
+def test_bound_short_entry_rejects_opposite_long_position_and_saved_bracket_id():
+    """A Sell native fill overlapping a long is not safe short-entry evidence."""
+    from datetime import datetime, timezone, timedelta
+
+    ex = _executor()
+    native_time = datetime.now(timezone.utc)
+    native_id = "native-sell-reverse"
+    linked_entry = SimpleNamespace(
+        native_order_id=native_id, price=100.0, quantity=1,
+        nt_time=native_time, execution_account="SimCT-Apex3",
+        execution_instrument="GC DEC26", execution_side="Short",
+        matched_position_id=None, live_strategy_id=365,
+        effective_account="SimCT-Apex3", broker_account="SimCT-Apex3",
+        contract_symbol="GC DEC26", action="Sell", order_quantity=1,
+        order_created_at=native_time.replace(tzinfo=None),
+    )
+    native_cluster = SimpleNamespace(
+        matched_order_id=24459, quantity=1, nt_time=native_time,
+        instrument="GC DEC26", side="Short", account="SimCT-Apex3",
+    )
+    event = SimpleNamespace(
+        order_id=native_id, order_action="Sell", quantity=1,
+        nt_time=native_time, instrument="GC DEC26", account="SimCT-Apex3",
+    )
+
+    def bind(position):
+        cm, _ = _patched_closure_proof_db(
+            [], [event], linked_entry_rows=[linked_entry],
+            native_entry_cluster_rows=[native_cluster],
+            position_rows=[position],
+        )
+        with patch("src.live.executor.get_db", return_value=cm):
+            return ex._lookup_bound_entry_fills(
+                24459, "SimCT-Apex3", "GC", "Sell", 1, 365,
+            )
+
+    overlapping_long = SimpleNamespace(
+        quantity=1, opened_at=native_time.replace(tzinfo=None) - timedelta(seconds=30),
+        closed_at=None, contract_symbol="GC.v.0", effective_account="SimCT-Apex3",
+        stop_order_id="old-stop", take_profit_order_id="old-target",
+    )
+    assert bind(overlapping_long)["status"] == "opposite_position_entry_conflict"
+
+    # A saved stop/take-profit ID is direct liquidation identity even if its
+    # position has since closed; a polluted matched_order_id cannot override it.
+    old_bracketed_long = SimpleNamespace(
+        quantity=1, opened_at=native_time.replace(tzinfo=None) - timedelta(minutes=5),
+        closed_at=native_time.replace(tzinfo=None) - timedelta(minutes=1),
+        contract_symbol="GC.v.0", effective_account="SimCT-Apex3",
+        stop_order_id=native_id, take_profit_order_id="old-target",
+    )
+    assert bind(old_bracketed_long)["status"] == "opposite_position_entry_conflict"
+
+    linked_entry.matched_position_id = 801
+    cm, _ = _patched_closure_proof_db(
+        [], [event], linked_entry_rows=[linked_entry],
+        native_entry_cluster_rows=[native_cluster],
+    )
+    with patch("src.live.executor.get_db", return_value=cm):
+        assert ex._lookup_bound_entry_fills(
+            24459, "SimCT-Apex3", "GC", "Sell", 1, 365,
+        )["status"] == "live_order_identity_mismatch"
 
 
 @pytest.mark.parametrize("candidate_rows", [

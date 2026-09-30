@@ -143,6 +143,7 @@ class _PendingHarness:
         self.cross_close_pages: list[tuple[int, str, str]] = []
         self.stuck_pages: list[tuple[int, str, int]] = []
         self.quarantines: list[tuple[int, str, bool]] = []
+        self.unconfirmed_entry_quarantines: list[tuple[int, str, int]] = []
         self.deadline_pages: list[tuple[int, str, str]] = []
         # Bind the REAL guard (it reads only self.strategies) so the production
         # collision logic is under test, not a reimplementation.
@@ -151,9 +152,15 @@ class _PendingHarness:
         )
         # The post-session path uses the production strict send+verify chokepoint.
         self._flatten_with_verify = ex_mod.StrategyExecutor._flatten_with_verify.__get__(self, type(self))
+        self._clear_verified_close_intent_if_no_open_ledger = (
+            ex_mod.StrategyExecutor._clear_verified_close_intent_if_no_open_ledger.__get__(
+                self, type(self),
+            )
+        )
         self._quarantine_failed_flatten = ex_mod.StrategyExecutor._quarantine_failed_flatten.__get__(
             self, type(self),
         )
+        self._quarantine_unconfirmed_entry = self._record_unconfirmed_entry_quarantine
         self._is_cme_market_open = lambda **_kwargs: True
         # Workflow integration adds the stronger pre-close send-safety guard.
         # Keep this harness permissive so these tests isolate retry semantics.
@@ -172,6 +179,12 @@ class _PendingHarness:
 
     def _mark_order_discarded(self, order_db_id):
         self.discarded_ids.append(order_db_id)
+
+    def _record_unconfirmed_entry_quarantine(self, strategy, instrument, order_db_id):
+        if strategy.orphan_quarantined_at is None:
+            strategy.orphan_quarantined_at = datetime.utcnow()
+        self.unconfirmed_entry_quarantines.append((strategy.id, instrument, order_db_id))
+        return True
 
     async def _update_position_prices(self):
         return None
@@ -192,16 +205,19 @@ class _PendingHarness:
             strategy.orphan_recovery_suppressed = True
         self.quarantines.append((strategy.id, ct_instrument, suppress_recovery))
 
-    def _claim_ambiguous_close_intent(self, strategy, instrument):
-        if strategy.orphan_recovery_suppressed or strategy.orphan_quarantined_at is not None:
+    def _claim_ambiguous_close_intent(
+        self, strategy, instrument, *, allow_unconfirmed_entry_quarantine=False,
+    ):
+        if strategy.orphan_recovery_suppressed or (
+            strategy.orphan_quarantined_at is not None
+            and not allow_unconfirmed_entry_quarantine
+        ):
             return False
         strategy.orphan_recovery_suppressed = True
-        strategy.orphan_quarantined_at = datetime.utcnow()
-        return True
-
-    def _clear_close_intent_if_no_open_ledger(self, strategy):
-        strategy.orphan_recovery_suppressed = False
-        strategy.orphan_quarantined_at = None
+        strategy._session_close_recovery_suppressed = True
+        if strategy.orphan_quarantined_at is None:
+            strategy.orphan_quarantined_at = datetime.utcnow()
+        strategy._close_intent_claimed_at = strategy.orphan_quarantined_at
         return True
 
 
@@ -209,6 +225,9 @@ def _run_check(harness, monkeypatch):
     async def _no_sleep(_s):
         return None
     monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(
+        ex_mod, "get_db_bounded", lambda **_kwargs: _ScriptedDB(rowcount=1),
+    )
     check = ex_mod.StrategyExecutor._check_fills_crosstrade.__get__(harness, type(harness))
     asyncio.run(check())
 
@@ -229,8 +248,8 @@ def _pending(strategy, *, order_db_id=777, instrument="MES.v.0"):
 # ---------------------------------------------------------------------------
 
 
-def test_post_session_flatten_success_resolves(monkeypatch):
-    """flatten_position returns True → order resolved (genuine path preserved)."""
+def test_post_session_verified_flatten_keeps_pending_without_entry_identity(monkeypatch):
+    """A verified flatten proves flatness, not the accepted entry's identity."""
     strategy = _Strategy(session=_Session(active=False))
     ct = _ScriptedCT([[_Pos()]], flatten_result=True)
     pending = _pending(strategy)
@@ -238,7 +257,9 @@ def test_post_session_flatten_success_resolves(monkeypatch):
     _run_check(harness, monkeypatch)
 
     assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")]
-    assert pending not in harness._pending_orders, "a successful flatten must resolve the order"
+    assert pending in harness._pending_orders
+    assert harness.unconfirmed_entry_quarantines == [(56, "MES.v.0", 777)]
+    assert strategy.orphan_quarantined_at is not None
 
 
 def test_post_session_flatten_false_keeps_pending(monkeypatch):
@@ -295,7 +316,8 @@ def test_post_session_unknown_flatten_sends_once_then_escalates(monkeypatch):
     # A later strict broker-flat read resolves the pending entry without another send.
     ct._last_out = []
     _run_check(harness, monkeypatch)
-    assert pending not in harness._pending_orders, "a successful flatten resolves the order"
+    assert pending in harness._pending_orders, "flatness alone does not resolve entry attribution"
+    assert harness.unconfirmed_entry_quarantines == [(56, "MES.v.0", 777)]
     assert harness._post_session_flatten_failures.get(56) is None, "counter cleared on success"
     assert len(ct.flatten_calls) == 1
 
@@ -337,9 +359,8 @@ def test_post_session_restart_quarantine_blocks_second_close(monkeypatch):
     assert pending in restarted._pending_orders
 
 
-def test_post_session_no_position_still_resolves(monkeypatch):
-    """No CT position (genuinely flat) → discard path preserved: no flatten, order
-    resolved. The bool gate must not alter the no-position branch."""
+def test_post_session_no_position_without_entry_identity_stays_quarantined(monkeypatch):
+    """A clean CT-flat snapshot cannot resolve the accepted webhook identity."""
     strategy = _Strategy(session=_Session(active=False))
     ct = _ScriptedCT([[]])  # valid-empty → post_session_ct_pos False
     pending = _pending(strategy)
@@ -347,7 +368,127 @@ def test_post_session_no_position_still_resolves(monkeypatch):
     _run_check(harness, monkeypatch)
 
     assert ct.flatten_calls == [], "no position → no flatten"
-    assert pending not in harness._pending_orders, "no-position path still resolves the order"
+    assert pending in harness._pending_orders
+    assert harness.unconfirmed_entry_quarantines == [(56, "MES.v.0", 777)]
+    assert strategy.orphan_quarantined_at is not None
+
+
+def test_late_post_session_exposure_can_be_safely_flattened_after_entry_quarantine(monkeypatch):
+    """Entry-attribution quarantine alone must not block the first needed close."""
+    strategy = _Strategy(session=_Session(active=False))
+    ct = _ScriptedCT([[], [_Pos()]], flatten_result=True, repeat=True)
+    pending = _pending(strategy)
+    harness = _PendingHarness(ct, pending)
+
+    # The initial clean-flat snapshot cannot prove whether the accepted entry
+    # exists. It stays pending under entry-attribution quarantine.
+    _run_check(harness, monkeypatch)
+    assert ct.flatten_calls == []
+    assert pending in harness._pending_orders
+    assert pending["_unconfirmed_entry_quarantined"] is True
+    assert strategy.orphan_quarantined_at is not None
+    assert strategy.orphan_recovery_suppressed is False
+
+    # If exposure appears later, the attribution quarantine can transfer into
+    # a close-intent latch and the normal verified flatten path gets one send.
+    _run_check(harness, monkeypatch)
+    assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")]
+    assert pending in harness._pending_orders
+    assert strategy.orphan_quarantined_at is not None
+    assert strategy.orphan_recovery_suppressed is False
+
+    # A subsequent flat read still cannot clear pending without native entry
+    # identity, and it cannot cause a duplicate account-wide close.
+    _run_check(harness, monkeypatch)
+    assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")]
+    assert pending in harness._pending_orders
+
+
+def test_close_intent_can_atomically_transfer_entry_quarantine(monkeypatch):
+    strategy = _Strategy(current_position=0)
+    strategy.orphan_quarantined_at = datetime.utcnow()
+    db = _ScriptedDB(rowcount=1)
+    monkeypatch.setattr(ex_mod, "get_db_bounded", lambda **_kwargs: db)
+    executor = ex_mod.StrategyExecutor.__new__(ex_mod.StrategyExecutor)
+
+    assert executor._claim_ambiguous_close_intent(
+        strategy, "MES.v.0", allow_unconfirmed_entry_quarantine=True,
+    ) is True
+    assert strategy.orphan_recovery_suppressed is True
+    assert strategy._close_intent_claimed_at == strategy.orphan_quarantined_at
+    assert db.params["id"] == strategy.id
+    assert db.params["expected_quarantined_at"] == strategy.orphan_quarantined_at
+    assert db.params["expected_position"] == 0
+    assert "orphan_quarantined_at = :expected_quarantined_at" in db.sql
+    assert "orphan_recovery_suppressed = FALSE" in db.sql
+
+
+class _ScriptedDB:
+    def __init__(self, rowcount):
+        self.rowcount = rowcount
+        self.sql = ""
+        self.params = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def execute(self, statement, params):
+        self.sql = str(statement)
+        self.params = params
+        return type("Result", (), {"rowcount": self.rowcount})()
+
+
+def test_verified_zero_ledger_close_releases_only_matching_claim(monkeypatch):
+    strategy = _Strategy(current_position=0)
+    claim = datetime.utcnow()
+    strategy.orphan_quarantined_at = claim
+    strategy.orphan_recovery_suppressed = True
+    strategy._session_close_recovery_suppressed = True
+    strategy._close_intent_claimed_at = claim
+    strategy._close_intent_verified_claimed_at = claim
+    strategy._session_close_verified_exit_price = 104.25
+    db = _ScriptedDB(rowcount=1)
+    monkeypatch.setattr(ex_mod, "get_db_bounded", lambda **_kwargs: db)
+    executor = ex_mod.StrategyExecutor.__new__(ex_mod.StrategyExecutor)
+
+    assert executor._clear_verified_close_intent_if_no_open_ledger(strategy) is True
+    assert db.params == {"id": strategy.id, "claimed_at": claim}
+    assert "orphan_quarantined_at = :claimed_at" in db.sql
+    assert "orphan_recovery_suppressed = TRUE" in db.sql
+    assert "ls.current_position = 0" in db.sql
+    assert "NOT EXISTS" in db.sql and "lp.closed_at IS NULL" in db.sql
+    assert strategy.orphan_quarantined_at is None
+    assert strategy.orphan_recovery_suppressed is False
+    assert not hasattr(strategy, "_session_close_recovery_suppressed")
+    assert not hasattr(strategy, "_close_intent_claimed_at")
+    assert strategy._close_intent_verified_claimed_at is None
+    assert strategy._session_close_verified_exit_price is None
+
+
+def test_verified_zero_ledger_close_cas_miss_consumes_proof_and_keeps_latch(monkeypatch):
+    strategy = _Strategy(current_position=0)
+    claim = datetime.utcnow()
+    strategy.orphan_quarantined_at = claim
+    strategy.orphan_recovery_suppressed = True
+    strategy._session_close_recovery_suppressed = True
+    strategy._close_intent_claimed_at = claim
+    strategy._close_intent_verified_claimed_at = claim
+    strategy._session_close_verified_exit_price = 104.25
+    db = _ScriptedDB(rowcount=0)
+    monkeypatch.setattr(ex_mod, "get_db_bounded", lambda **_kwargs: db)
+    executor = ex_mod.StrategyExecutor.__new__(ex_mod.StrategyExecutor)
+
+    assert executor._clear_verified_close_intent_if_no_open_ledger(strategy) is False
+    assert strategy.orphan_quarantined_at == claim
+    assert strategy.orphan_recovery_suppressed is True
+    assert strategy._session_close_recovery_suppressed is True
+    assert strategy._close_intent_verified_claimed_at is None
+    assert strategy._session_close_verified_exit_price is None
+    assert executor._clear_verified_close_intent_if_no_open_ledger(strategy) is False
+    assert db.params == {"id": strategy.id, "claimed_at": claim}
 
 
 # ---------------------------------------------------------------------------
@@ -383,7 +524,8 @@ def test_single_owner_does_not_trip_collision_guard(monkeypatch):
 
     assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")], "single owner flattens normally"
     assert harness.cross_close_pages == [], "no page for a single-owner flatten"
-    assert pending not in harness._pending_orders
+    assert pending in harness._pending_orders
+    assert harness.unconfirmed_entry_quarantines == [(56, "MES.v.0", 777)]
 
 
 # ---------------------------------------------------------------------------

@@ -533,29 +533,6 @@ _SESSION_FLATTEN_CALENDAR_RETRY_SECONDS = 5.0
 # heartbeat loop logs+pages recovery_loop_stalled once it exceeds this age.
 _RECOVERY_STALL_WARN_SECONDS = 600
 
-# Issue #352: lower-bound grace for the NT-execution recovery entry search.
-#
-# Both `_try_nt_execution_recovery` and `_try_nt_entry_only_recovery` search
-# `nt_executions` for the entry fill belonging to a pending order that hit the
-# 60s discard threshold. The naive bound `nt_time >= placed_at` is WRONG:
-# `placed_at` is `datetime.utcnow()` captured AFTER the order is dispatched,
-# while `nt_executions.nt_time` is the BROKER's fill clock — which is routinely
-# a fraction of a second to (observed) up to ~50s EARLIER than placed_at.
-# Measured over 30 days of Discarded-with-matching-NT-fill orders, the skew
-# `nt_time - created_at` ranged -50.3s .. +0.14s (avg -0.7s). With the tight
-# lower bound, the recovery query excluded the very fill it was looking for,
-# returned False, and the order was discarded despite a real, reconciler-
-# matched NT fill — the dominant residual cause behind same-winner forward-test
-# fill divergence (issue #352, persisting after PR #368/#372).
-#
-# 90s comfortably covers the worst observed -50.3s skew with margin. A 7-day
-# collision probe confirmed every Discarded order matched EXACTLY ONE candidate
-# entry fill in [created_at - 90s, created_at + 120s] on the same
-# account+instrument+side (max_positions=1 prevents overlapping same-side
-# entries), so widening the lower bound cannot pull in a foreign order's fill.
-NT_RECOVERY_ENTRY_LOOKBACK_SECONDS = 90
-
-
 # #476: a real prop-firm balance older than this is treated as STALE for the
 # max_drawdown breaker — the balance-update timer fires Mon–Fri 13:30 + 20:05 UTC, so
 # the longest normal gap is Fri 20:05 → Mon 13:30 (~65h); a holiday-Monday pushes that
@@ -12884,15 +12861,24 @@ class StrategyExecutor:
             await asyncio.sleep(_SESSION_FLATTEN_MONITOR_INTERVAL_SECONDS)
 
     def _claim_ambiguous_close_intent(
-        self, strategy: LiveStrategy, instrument: str,
+        self, strategy: LiveStrategy, instrument: str, *,
+        allow_unconfirmed_entry_quarantine: bool = False,
     ) -> bool:
         """Commit a no-recovery latch before any account-wide closeposition send."""
         from sqlalchemy import text
 
+        transfer_entry_quarantine = bool(
+            allow_unconfirmed_entry_quarantine
+            and getattr(strategy, "orphan_quarantined_at", None) is not None
+            and not getattr(strategy, "orphan_recovery_suppressed", False)
+        )
         if (
             getattr(strategy, "orphan_recovery_suppressed", False)
             or getattr(strategy, "_session_close_recovery_suppressed", False)
-            or getattr(strategy, "orphan_quarantined_at", None) is not None
+            or (
+                getattr(strategy, "orphan_quarantined_at", None) is not None
+                and not transfer_entry_quarantine
+            )
         ):
             log.critical(
                 "close_intent_already_claimed_no_resend: strategy_id=%d instrument=%s",
@@ -12908,20 +12894,35 @@ class StrategyExecutor:
                 statement_timeout=PRE_SEND_STATEMENT_TIMEOUT,
                 lock_timeout=PRE_SEND_LOCK_TIMEOUT,
             ) as db:
-                result = db.execute(
-                    text("""
-                        UPDATE live_strategies
-                        SET orphan_quarantined_at = COALESCE(orphan_quarantined_at, :ts),
-                            orphan_recovery_suppressed = TRUE,
-                            updated_at = NOW()
-                        WHERE id = :id
-                          AND orphan_quarantined_at IS NULL
-                          AND orphan_recovery_suppressed = FALSE
-                          AND current_position = :expected_position
-                    """),
-                    {"id": strategy.id, "ts": now,
-                     "expected_position": int(strategy.current_position)},
-                )
+                if transfer_entry_quarantine:
+                    result = db.execute(
+                        text("""
+                            UPDATE live_strategies
+                            SET orphan_recovery_suppressed = TRUE, updated_at = NOW()
+                            WHERE id = :id
+                              AND orphan_quarantined_at = :expected_quarantined_at
+                              AND orphan_recovery_suppressed = FALSE
+                              AND current_position = :expected_position
+                        """),
+                        {"id": strategy.id,
+                         "expected_quarantined_at": strategy.orphan_quarantined_at,
+                         "expected_position": int(strategy.current_position)},
+                    )
+                else:
+                    result = db.execute(
+                        text("""
+                            UPDATE live_strategies
+                            SET orphan_quarantined_at = COALESCE(orphan_quarantined_at, :ts),
+                                orphan_recovery_suppressed = TRUE,
+                                updated_at = NOW()
+                            WHERE id = :id
+                              AND orphan_quarantined_at IS NULL
+                              AND orphan_recovery_suppressed = FALSE
+                              AND current_position = :expected_position
+                        """),
+                        {"id": strategy.id, "ts": now,
+                         "expected_position": int(strategy.current_position)},
+                    )
             if getattr(result, "rowcount", 0) != 1:
                 log.critical(
                     "close_intent_claim_not_confirmed: strategy_id=%d instrument=%s",
@@ -12944,7 +12945,12 @@ class StrategyExecutor:
             )
             return False
         strategy.orphan_quarantined_at = strategy.orphan_quarantined_at or now
-        strategy._close_intent_claimed_at = now
+        # For a transferred entry quarantine, the existing timestamp is the
+        # database CAS token. Keep the runtime token identical to the persisted
+        # value so the later verified close can clear this exact claim.
+        strategy._close_intent_claimed_at = (
+            strategy.orphan_quarantined_at if transfer_entry_quarantine else now
+        )
         return True
 
     def _release_unexecuted_close_intent(self, strategy: LiveStrategy) -> bool:
@@ -13050,9 +13056,90 @@ class StrategyExecutor:
             delattr(strategy, "_session_close_recovery_suppressed")
         return True
 
+    def _clear_verified_close_intent_if_no_open_ledger(
+        self, strategy: LiveStrategy,
+    ) -> bool:
+        """Release a zero-position close latch only from its one-call fill proof.
+
+        This path handles a verified broker close for an unbooked pending entry:
+        there is no open ledger row to close, but a durable close claim still
+        needs to be released. Consume the native proof before any DB work so a
+        failed read/CAS cannot authorize a later, unrelated clear.
+        """
+        from sqlalchemy import text
+
+        claimed_at = getattr(strategy, "_close_intent_claimed_at", None)
+        verified_claim = getattr(strategy, "_close_intent_verified_claimed_at", None)
+        verified_price = getattr(strategy, "_session_close_verified_exit_price", None)
+        strategy._close_intent_verified_claimed_at = None
+        strategy._session_close_verified_exit_price = None
+        try:
+            valid_price = (
+                verified_price is not None
+                and math.isfinite(float(verified_price))
+                and float(verified_price) > 0
+            )
+        except (TypeError, ValueError):
+            valid_price = False
+        if (
+            claimed_at is None or verified_claim != claimed_at or not valid_price
+            or int(getattr(strategy, "current_position", 0) or 0) != 0
+            or not getattr(strategy, "orphan_recovery_suppressed", False)
+            or not getattr(strategy, "_session_close_recovery_suppressed", False)
+        ):
+            log.critical(
+                "verified_close_intent_release_missing_proof: strategy_id=%d",
+                strategy.id,
+            )
+            return False
+
+        try:
+            with get_db_bounded(
+                statement_timeout=PRE_SEND_STATEMENT_TIMEOUT,
+                lock_timeout=PRE_SEND_LOCK_TIMEOUT,
+            ) as db:
+                result = db.execute(
+                    text("""
+                        UPDATE live_strategies ls
+                        SET orphan_quarantined_at = NULL,
+                            orphan_recovery_suppressed = FALSE,
+                            updated_at = NOW()
+                        WHERE ls.id = :id
+                          AND ls.current_position = 0
+                          AND ls.orphan_quarantined_at = :claimed_at
+                          AND ls.orphan_recovery_suppressed = TRUE
+                          AND NOT EXISTS (
+                              SELECT 1 FROM live_positions lp
+                              WHERE lp.live_strategy_id = ls.id AND lp.closed_at IS NULL
+                          )
+                    """),
+                    {"id": strategy.id, "claimed_at": claimed_at},
+                )
+            if getattr(result, "rowcount", None) != 1:
+                log.critical(
+                    "verified_close_intent_release_not_confirmed: strategy_id=%d",
+                    strategy.id,
+                )
+                return False
+        except Exception as exc:  # noqa: BLE001 — failed CAS keeps the safety latch
+            log.critical(
+                "verified_close_intent_release_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+            return False
+
+        strategy.orphan_quarantined_at = None
+        strategy.orphan_recovery_suppressed = False
+        if hasattr(strategy, "_session_close_recovery_suppressed"):
+            delattr(strategy, "_session_close_recovery_suppressed")
+        if hasattr(strategy, "_close_intent_claimed_at"):
+            delattr(strategy, "_close_intent_claimed_at")
+        return True
+
     async def _flatten_with_verify(
         self, strategy: LiveStrategy, ct_instrument: str, retries: int = 3, sleep_s: float = 3.0,
         *, require_exit_evidence: bool = False,
+        allow_unconfirmed_entry_quarantine: bool = False,
     ) -> bool:
         """V4.1.16: Flatten + verify the broker actually closed the position.
 
@@ -13099,7 +13186,16 @@ class StrategyExecutor:
                     alert_class="calendar_unavailable" if send_status is None else "deadline",
                 )
                 return False
-            if not self._claim_ambiguous_close_intent(strategy, ct_instrument):
+            if allow_unconfirmed_entry_quarantine:
+                close_intent_claimed = self._claim_ambiguous_close_intent(
+                    strategy, ct_instrument,
+                    allow_unconfirmed_entry_quarantine=True,
+                )
+            else:
+                close_intent_claimed = self._claim_ambiguous_close_intent(
+                    strategy, ct_instrument,
+                )
+            if not close_intent_claimed:
                 log.critical(
                     "flatten_send_blocked_intent_not_durable: strategy_id=%d account=%s instrument=%s",
                     strategy.id, strategy.broker_account_name, ct_instrument,
@@ -13259,7 +13355,7 @@ class StrategyExecutor:
                         strategy, "_close_intent_claimed_at", None,
                     )
                     if not strategy.current_position:
-                        self._clear_close_intent_if_no_open_ledger(strategy)
+                        self._clear_verified_close_intent_if_no_open_ledger(strategy)
                     log_flatten_attempt(
                         strategy_id=strategy.id,
                         instrument=ct_instrument,
@@ -16171,230 +16267,341 @@ class StrategyExecutor:
 
     def _lookup_broker_fill_time(
         self, account: str, base_symbol: str, action: str, placed_at,
+        order_db_id: Optional[int] = None, expected_quantity: Optional[int] = None,
+        expected_strategy_id: Optional[int] = None,
     ) -> str:
-        """Issue #409 (Tier 1): return the BROKER's real fill timestamp for this
-        entry, as an ISO string, or "" if no matching execution is found.
+        """Return the timestamp of native fills linked to this exact live order.
 
-        CrossTrade fill detection is poll-based, so `_update_order_fill` otherwise
-        stamps `filled_at = NOW()` at the moment the poll *notices* the fill —
-        inflating the measured `created_at → filled_at` round-trip by the poll
-        lag (~3s), not broker execution time. NinjaTrader pushes the real fill to
-        `nt_executions` (`nt_time`) in ~ms via the ralph-nt-webhook channel. When a
-        matching entry execution exists we stamp its broker time; otherwise the
-        caller falls back to NOW() (current behavior), so this can only improve
-        fidelity, never block a fill.
-
-        Match = account + base instrument + entry side within a window around
-        placed_at. `nt_time` is the BROKER clock and routinely precedes placed_at
-        (the order is dispatched before the fill stamp propagates back), so the
-        lower bound is backed off 120s. `max_positions=1` means at most one matching
-        entry fill exists in the window, so this cannot grab a foreign order's fill.
-        Reusing the exact match shape of `_try_nt_execution_recovery`.
+        Account, instrument, side and quantity validate the link. Attribution is
+        the reconciler's ``matched_order_id`` FK, never a nearby same-side trip.
         """
-        from datetime import timedelta
+        if not account or action not in ("Buy", "Sell") or not order_db_id or not expected_quantity:
+            return ""
+        evidence = self._lookup_bound_entry_fills(
+            order_db_id, account, base_symbol, action, expected_quantity,
+            expected_strategy_id,
+        )
+        nt_time = evidence.get("nt_time") if evidence.get("status") == "matched" else None
+        return nt_time.isoformat() if nt_time is not None else ""
+
+    def _lookup_bound_entry_fills(
+        self, order_db_id: Optional[int], account: str, base_symbol: str,
+        action: str, expected_quantity: Optional[int],
+        expected_strategy_id: Optional[int] = None,
+    ) -> dict:
+        """Validate linked native entry fills and assemble their weighted price.
+
+        Split fills are accepted only when they share one nonempty native order
+        ID and their quantities sum to the submitted live order quantity. The
+        reconciler must also have persisted a matching native Filled lifecycle
+        event. Missing or ambiguous evidence returns a status with no bookable
+        price; time proximity by itself never establishes ownership.
+        """
         from sqlalchemy import text
 
-        if not account or not action:
-            return ""
-        entry_side = "Long" if action == "Buy" else "Short"
+        def _utc_naive(value):
+            if value is None:
+                return None
+            if value.tzinfo is not None:
+                return value.astimezone(timezone.utc).replace(tzinfo=None)
+            return value
+
         try:
-            start_t = placed_at - timedelta(seconds=120)
-            end_t = placed_at + timedelta(seconds=120)
+            requested_quantity = float(expected_quantity)
+        except (TypeError, ValueError):
+            requested_quantity = 0.0
+        if (
+            not order_db_id or not account or action not in ("Buy", "Sell")
+            or not math.isfinite(requested_quantity) or requested_quantity <= 0
+            or not requested_quantity.is_integer()
+        ):
+            return {"status": "missing_identity"}
+        requested_quantity = int(requested_quantity)
+        root = instrument_root(base_symbol)
+        if not root:
+            return {"status": "missing_identity"}
+        params = {"order_id": int(order_db_id), "strategy_id": expected_strategy_id}
+        try:
             with get_db() as db:
-                row = db.execute(
-                    text("""
-                        SELECT nt_time
-                        FROM nt_executions
-                        WHERE LOWER(account) = LOWER(:account)
-                          AND instrument LIKE :instr_like
-                          AND side = :side
-                          AND nt_time >= :start_t
-                          AND nt_time <= :end_t
-                        ORDER BY nt_time ASC
-                        LIMIT 1
-                    """),
-                    {
-                        "account": account,
-                        "instr_like": base_symbol + "%",
-                        "side": entry_side,
-                        "start_t": start_t,
-                        "end_t": end_t,
-                    },
-                ).fetchone()
-            if row and row.nt_time is not None:
-                return row.nt_time.isoformat()
-        except Exception as e:  # noqa: BLE001 — fill-time lookup must never break fill handling
-            log.debug(
-                "broker_fill_time_lookup_error: account=%s instr=%s error=%s",
-                account, base_symbol, str(e),
+                rows = db.execute(text("""
+                    SELECT ne.order_id AS native_order_id, ne.price, ne.quantity,
+                           ne.nt_time, ne.account AS execution_account,
+                           ne.instrument AS execution_instrument, ne.side AS execution_side,
+                           ne.matched_position_id,
+                           lo.live_strategy_id, lo.effective_account,
+                           COALESCE(NULLIF(BTRIM(sa.broker_account_name), ''), sa.name) AS broker_account,
+                           lo.contract_symbol, lo.action, lo.quantity AS order_quantity,
+                           lo.created_at AS order_created_at
+                      FROM nt_executions ne
+                      JOIN live_orders lo ON lo.id = ne.matched_order_id
+                      JOIN live_strategies ls ON ls.id = lo.live_strategy_id
+                      JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+                     WHERE lo.id = :order_id
+                       AND (:strategy_id IS NULL OR lo.live_strategy_id = :strategy_id)
+                     ORDER BY ne.nt_time ASC, ne.id ASC
+                """), params).fetchall()
+            if not rows:
+                return {"status": "unmatched"}
+            normalized_account = account.strip().casefold()
+            native_ids = {str(row.native_order_id or "").strip() for row in rows}
+            native_instruments = {
+                str(row.execution_instrument or "").strip().upper() for row in rows
+            }
+            if "" in native_ids or "0" in native_ids or len(native_ids) != 1:
+                return {"status": "ambiguous_native_order", "count": len(rows)}
+            if "" in native_instruments or len(native_instruments) != 1:
+                return {"status": "ambiguous_native_instrument", "count": len(rows)}
+            if any(
+                str(row.effective_account or "").strip().casefold() != normalized_account
+                or str(row.execution_account or "").strip().casefold() != normalized_account
+                or (expected_strategy_id is not None
+                    and int(row.live_strategy_id) != int(expected_strategy_id))
+                or not instrument_matches(row.contract_symbol or "", base_symbol)
+                or instrument_root(row.execution_instrument or "") != root
+                or str(row.execution_side or "").strip()
+                    != ("Long" if action == "Buy" else "Short")
+                or str(row.action or "").strip() != action
+                or getattr(row, "matched_position_id", None) is not None
+                or int(row.order_quantity) != requested_quantity
+                or row.nt_time is None
+                or abs((_utc_naive(row.order_created_at)
+                        - _utc_naive(row.nt_time)).total_seconds()) > 120
+                or not math.isfinite(float(row.price)) or float(row.price) <= 0
+                for row in rows
+            ):
+                return {"status": "live_order_identity_mismatch", "count": len(rows)}
+            if any(
+                row.quantity is None or not math.isfinite(float(row.quantity))
+                or not float(row.quantity).is_integer() or int(row.quantity) <= 0
+                for row in rows
+            ):
+                return {"status": "invalid_fill_quantity", "count": len(rows)}
+            total_quantity = sum(int(row.quantity) for row in rows)
+            if total_quantity != requested_quantity:
+                return {
+                    "status": "incomplete_quantity", "count": len(rows),
+                    "quantity": total_quantity,
+                }
+            total_value = sum(float(row.price) * int(row.quantity) for row in rows)
+            normalized_times = [
+                value.replace(tzinfo=timezone.utc) if value.tzinfo is None
+                else value.astimezone(timezone.utc)
+                for value in (row.nt_time for row in rows)
+            ]
+            min_time = min(normalized_times)
+            max_time = max(normalized_times)
+            # `Sell` can be either a short entry or liquidation of a long
+            # position. The reconciler FK alone cannot disambiguate those when
+            # a pending reverse order is present. Reject an entry candidate if
+            # account/root native activity overlaps an opposite signed durable
+            # position, or if this native ID is already a saved closing bracket
+            # ID for that position. The bracket-ID check intentionally ignores
+            # close time; the temporal check uses the native fill interval.
+            position_candidate_rows = []
+            candidate_native_id = next(iter(native_ids))
+            with get_db() as db:
+                position_candidate_rows = db.execute(text("""
+                    SELECT quantity, opened_at, closed_at, contract_symbol,
+                           effective_account, stop_order_id, take_profit_order_id
+                      FROM live_positions
+                     WHERE LOWER(BTRIM(COALESCE(effective_account, ''))) IN (:account, '')
+                       AND split_part(split_part(UPPER(BTRIM(contract_symbol)), '.', 1), ' ', 1) = :root
+                       AND (
+                           opened_at <= :latest_native_time + INTERVAL '120 seconds'
+                           OR stop_order_id = :native_order_id
+                           OR take_profit_order_id = :native_order_id
+                       )
+                """), {
+                    "account": normalized_account,
+                    "root": root.upper(),
+                    "native_order_id": candidate_native_id,
+                    "latest_native_time": max_time.replace(tzinfo=None),
+                }).fetchall()
+            entry_sign = 1 if action == "Buy" else -1
+            for position in position_candidate_rows:
+                position_account = str(
+                    getattr(position, "effective_account", None) or ""
+                ).strip().casefold()
+                position_root = instrument_root(
+                    getattr(position, "contract_symbol", None) or ""
+                )
+                if position_root != root or (
+                    position_account and position_account != normalized_account
+                ):
+                    continue
+                try:
+                    position_quantity = int(position.quantity)
+                except (AttributeError, TypeError, ValueError):
+                    return {"status": "opposite_position_identity_unknown", "count": len(rows)}
+                closes_this_side = (
+                    candidate_native_id in {
+                        str(getattr(position, "stop_order_id", None) or "").strip(),
+                        str(getattr(position, "take_profit_order_id", None) or "").strip(),
+                    }
+                    and position_quantity * entry_sign < 0
+                )
+                try:
+                    position_opened = _utc_naive(position.opened_at)
+                    position_closed = _utc_naive(position.closed_at)
+                except AttributeError:
+                    return {"status": "opposite_position_identity_unknown", "count": len(rows)}
+                overlaps_native_entry = (
+                    position_quantity * entry_sign < 0
+                    and position_opened is not None
+                    and position_opened <= _utc_naive(max_time) + timedelta(seconds=120)
+                    and (position_closed is None or position_closed >= _utc_naive(min_time))
+                )
+                if closes_this_side or overlaps_native_entry:
+                    return {"status": "opposite_position_entry_conflict", "count": len(rows)}
+            with get_db() as db:
+                native_cluster = db.execute(text("""
+                    SELECT matched_order_id, quantity, nt_time, instrument, side, account
+                      FROM nt_executions
+                     WHERE order_id = :native_order_id
+                       AND LOWER(BTRIM(account)) = :account
+                     ORDER BY nt_time ASC, id ASC
+                """), {
+                    "native_order_id": next(iter(native_ids)),
+                    "account": normalized_account,
+                }).fetchall()
+                invalid_cluster_quantity = any(
+                    row.quantity is None or not math.isfinite(float(row.quantity))
+                    or not float(row.quantity).is_integer() or int(row.quantity) <= 0
+                    for row in native_cluster
+                )
+                cluster_qty = (
+                    sum(int(row.quantity) for row in native_cluster)
+                    if not invalid_cluster_quantity else -1
+                )
+                if (
+                    not native_cluster
+                    or invalid_cluster_quantity
+                    or any(row.matched_order_id != int(order_db_id) for row in native_cluster)
+                    or any(
+                        instrument_root(row.instrument or "") != root
+                        or str(row.instrument or "").strip().upper()
+                            != next(iter(native_instruments))
+                        or str(row.side or "").strip()
+                            != ("Long" if action == "Buy" else "Short")
+                        or str(row.account or "").strip().casefold() != normalized_account
+                        or row.nt_time is None
+                        or abs((_utc_naive(row.nt_time)
+                                - _utc_naive(rows[0].order_created_at)).total_seconds()) > 120
+                        for row in native_cluster
+                    )
+                    or cluster_qty != requested_quantity
+                ):
+                    return {"status": "native_cluster_ambiguous", "count": len(native_cluster)}
+                lifecycle = db.execute(text("""
+                    SELECT order_id, order_action, quantity, nt_time, instrument, account
+                      FROM nt_order_events
+                     WHERE order_id = :native_order_id
+                       AND LOWER(BTRIM(account)) = :account
+                       AND LOWER(BTRIM(order_state)) IN ('filled', 'fill')
+                     ORDER BY nt_time ASC
+                """), {
+                    "native_order_id": next(iter(native_ids)),
+                    "account": normalized_account,
+                }).fetchall()
+            expected_event_actions = {
+                action.replace("_", "").replace(" ", "").strip().casefold(),
+                ("SellShort" if action == "Sell" else action)
+                    .replace("_", "").replace(" ", "").strip().casefold(),
+            }
+            lifecycle_signatures = set()
+            invalid_lifecycle = False
+            for event in lifecycle:
+                event_action = str(event.order_action or "").replace("_", "").replace(" ", "").strip().casefold()
+                event_time = event.nt_time
+                try:
+                    event_quantity = float(event.quantity)
+                except (TypeError, ValueError):
+                    event_quantity = 0.0
+                if event_time is not None:
+                    event_time = (
+                        event_time.replace(tzinfo=timezone.utc)
+                        if event_time.tzinfo is None
+                        else event_time.astimezone(timezone.utc)
+                    )
+                if (
+                    str(event.order_id or "").strip() != next(iter(native_ids))
+                    or str(event.order_id or "").strip() in ("", "0")
+                    or str(event.account or "").strip().casefold() != normalized_account
+                    or event_action not in expected_event_actions
+                    or not math.isfinite(event_quantity)
+                    or not event_quantity.is_integer()
+                    or int(event_quantity) != requested_quantity
+                    or instrument_root(event.instrument or "") != root
+                    or str(event.instrument or "").strip().upper()
+                        != next(iter(native_instruments))
+                    or event_time is None
+                    or event_time < min_time - timedelta(seconds=120)
+                    or event_time > max_time + timedelta(seconds=120)
+                ):
+                    invalid_lifecycle = True
+                    break
+                lifecycle_signatures.add((
+                    event_action, int(event_quantity),
+                    str(event.instrument or "").strip().upper(),
+                    str(event.account or "").strip().casefold(), event_time,
+                ))
+            # Even byte-for-byte duplicate Filled rows are not a unique proof:
+            # they can be retries or reused native IDs. Reconciliation must
+            # provide exactly one durable Filled lifecycle event for this order.
+            if invalid_lifecycle or len(lifecycle) != 1 or len(lifecycle_signatures) != 1:
+                return {"status": "native_lifecycle_unverified", "count": len(rows)}
+            return {
+                "status": "matched", "price": total_value / total_quantity,
+                "nt_time": min_time,
+                "quantity": total_quantity, "native_order_id": next(iter(native_ids)),
+            }
+        except Exception as e:  # noqa: BLE001 — fail closed on evidence read errors
+            log.warning(
+                "broker_entry_identity_read_failed: live_order_id=%s error_type=%s",
+                order_db_id, type(e).__name__,
             )
-        return ""
+            return {"status": "read_error"}
 
     def _lookup_broker_entry_fill_price(
         self, account: str, base_symbol: str, action: str, placed_at,
+        order_db_id: Optional[int] = None, expected_quantity: Optional[int] = None,
+        expected_strategy_id: Optional[int] = None,
     ) -> float:
         """Issue #461: return the BROKER's REAL traded-contract entry fill price
         (``nt_executions.price``) for this entry, or 0.0 if none/error.
 
-        The entry-side sibling of #454's ``_lookup_broker_exit_fill_price``. The
-        live executor marks gold against the ``.v.0`` continuous (~4505) while the
-        real NinjaTrader-traded contract fills ~24pts lower (~4480); CrossTrade's
-        REST ``/positions`` avg_price and the IBKR ``.v.0`` mark are in different
-        reference frames. NinjaTrader pushes the real traded-contract fill to
-        ``nt_executions`` (``price``) in ~ms. When a matching entry execution
-        exists we prefer its real fill price; otherwise the caller falls back to
-        the CT price (current behavior), so this can only improve fidelity, never
-        block a fill.
-
-        Match shape is identical to ``_lookup_broker_fill_time``: account + base
-        instrument + entry side within ``placed_at`` +/- 120s.
-
-        #570 (M4, Forge): a single logical entry can split into multiple partial
-        fills at different prices. The prior ``ORDER BY nt_time ASC LIMIT 1`` took
-        only the FIRST partial, mis-stating the effective entry for a multi-fill
-        entry. Return the QUANTITY-WEIGHTED average ``SUM(price*quantity)/
-        SUM(quantity)`` across the partials — but ANCHORED to the earliest matching
-        fill's ``order_id`` (Forge CRITICAL-A): aggregating the whole ``placed_at
-        +/- 120s`` window UNANCHORED would blend a prior/next same-side trip's fill
-        into the booked entry (this result feeds ``_resolve_entry_fill_price`` ->
-        realized P&L AND the stale-fill detector, so contamination corrupts the
-        money path). ``nt_executions.order_id`` is 100% populated and partials of
-        one entry share it, so the order_id anchor captures exactly this entry's
-        partials and excludes other trips. Equals the single price for a one-fill
-        entry (strict superset of the old behaviour); falls back to the single
-        earliest fill if ``order_id`` is NULL, and to ``AVG(price)`` if quantities
-        are all NULL/0. Fail-safe: any error returns 0.0, logged at debug.
+        The CT position average is account/instrument aggregate data and cannot
+        safely identify a fast same-side trip. Return a price only when the
+        exact live-order FK, one native order ID, full quantity, account/root/
+        side, and native Filled lifecycle all agree. Split fills are weighted;
+        missing or ambiguous identity returns 0.0 so callers retain the pending
+        order and do not book a CT basis.
         """
-        from datetime import timedelta
-        from sqlalchemy import text
-
-        if not account or not action:
-            return 0.0
-        entry_side = "Long" if action == "Buy" else "Short"
-        try:
-            start_t = placed_at - timedelta(seconds=120)
-            end_t = placed_at + timedelta(seconds=120)
-            params = {
-                "account": account,
-                "instr_like": base_symbol + "%",
-                "side": entry_side,
-                "start_t": start_t,
-                "end_t": end_t,
-            }
-            with get_db() as db:
-                # 1) Earliest matching fill -> anchor order_id for THIS entry.
-                first = db.execute(
-                    text("""
-                        SELECT order_id, price
-                        FROM nt_executions
-                        WHERE LOWER(account) = LOWER(:account)
-                          AND instrument LIKE :instr_like
-                          AND side = :side
-                          AND nt_time >= :start_t
-                          AND nt_time <= :end_t
-                          AND price IS NOT NULL
-                        ORDER BY nt_time ASC
-                        LIMIT 1
-                    """),
-                    params,
-                ).fetchone()
-                if first is None or first.price is None:
-                    return 0.0
-                # No order_id to anchor a partial cluster -> single earliest fill
-                # (exactly the old LIMIT 1 behaviour; never contaminate).
-                if first.order_id is None:
-                    return float(first.price)
-                # 2) Quantity-weighted average over ONLY this order's partials.
-                agg = db.execute(
-                    text("""
-                        SELECT
-                          SUM(price * COALESCE(quantity, 0)) AS pq,
-                          SUM(COALESCE(quantity, 0))         AS q,
-                          AVG(price)                         AS avg_price,
-                          COUNT(*)                           AS n
-                        FROM nt_executions
-                        WHERE LOWER(account) = LOWER(:account)
-                          AND instrument LIKE :instr_like
-                          AND side = :side
-                          AND order_id = :order_id
-                          AND nt_time >= :start_t
-                          AND nt_time <= :end_t
-                          AND price IS NOT NULL
-                    """),
-                    {**params, "order_id": first.order_id},
-                ).fetchone()
-            if agg is None or not agg.n:
-                return float(first.price)
-            # Quantity-weighted average when quantities are present and positive;
-            # otherwise fall back to the simple price average, then the single fill,
-            # so a NULL/0-quantity row never discards a real price.
-            if agg.q is not None and float(agg.q) > 0 and agg.pq is not None:
-                return float(agg.pq) / float(agg.q)
-            if agg.avg_price is not None:
-                return float(agg.avg_price)
-            return float(first.price)
-        except Exception as e:  # noqa: BLE001 — entry-fill-price lookup must never break fill handling
-            log.debug(
-                "broker_entry_fill_price_lookup_error: account=%s instr=%s error=%s",
-                account, base_symbol, str(e),
-            )
-        return 0.0
+        evidence = self._lookup_bound_entry_fills(
+            order_db_id, account, base_symbol, action, expected_quantity,
+            expected_strategy_id,
+        )
+        return float(evidence["price"]) if evidence.get("status") == "matched" else 0.0
 
     def _lookup_broker_fill_price_since(
         self, account: str, base_symbol: str, action: str, since_ts,
+        order_db_id: Optional[int] = None, expected_quantity: Optional[int] = None,
+        expected_strategy_id: Optional[int] = None,
     ) -> float:
-        """#654 detection helper: forward-only variant of ``_lookup_broker_entry_fill_price``.
+        """#654 detection helper bound to one live order's native fill set.
 
-        The existing helper uses a ±120 s window so it can match fills from
-        *before* ``since_ts`` — correct when refining price from an already-
-        confirmed CT REST position, but a false-positive source when used as a
-        detection trigger.  A fast-close/fast-reopen cycle within 120 s would
-        return the *prior* entry fill, phantom-detecting a fill before the
-        broker executes the new order.
-
-        This variant starts the window at ``since_ts`` (no backward extension),
-        ensuring only fills AFTER order placement can trigger detection.
+        The timestamp remains available to callers for telemetry only. Fill
+        detection requires the exact reconciler link and complete native order
+        quantity, so a prior trip cannot trigger the poll.
 
         Called via ``asyncio.to_thread`` from ``_fast_poll_after_send`` so the
         sync ``get_db()`` call does not block the event loop.
         """
-        from datetime import timedelta
-        from sqlalchemy import text
-
-        if not account or not action:
-            return 0.0
-        entry_side = "Long" if action == "Buy" else "Short"
-        try:
-            end_t = since_ts + timedelta(seconds=120)
-            with get_db() as db:
-                row = db.execute(
-                    text("""
-                        SELECT price
-                        FROM nt_executions
-                        WHERE LOWER(account) = LOWER(:account)
-                          AND instrument LIKE :instr_like
-                          AND side = :side
-                          AND nt_time >= :since_ts
-                          AND nt_time <= :end_t
-                        ORDER BY nt_time ASC
-                        LIMIT 1
-                    """),
-                    {
-                        "account": account,
-                        "instr_like": base_symbol + "%",
-                        "side": entry_side,
-                        "since_ts": since_ts,
-                        "end_t": end_t,
-                    },
-                ).fetchone()
-            if row and row.price is not None:
-                return float(row.price)
-        except Exception as e:  # noqa: BLE001 — detection helper must never break fill handling
-            log.debug(
-                "broker_fill_price_since_lookup_error: account=%s instr=%s error=%s",
-                account, base_symbol, str(e),
-            )
-        return 0.0
+        evidence = self._lookup_bound_entry_fills(
+            order_db_id, account, base_symbol, action, expected_quantity,
+            expected_strategy_id,
+        )
+        return float(evidence["price"]) if evidence.get("status") == "matched" else 0.0
 
     def _lookup_broker_fill_price_since_root(
         self, account: str, base_symbol: str, action: str, since_ts,
@@ -16453,31 +16660,25 @@ class StrategyExecutor:
 
     def _resolve_entry_fill_price(
         self, strategy: "LiveStrategy", ct_price: float, instrument: str,
-        account: str, action: str, placed_at,
+        account: str, action: str, placed_at, order_db_id: Optional[int] = None,
+        expected_quantity: Optional[int] = None,
     ) -> tuple[float, str]:
-        """Issue #461 (fix #1+#3): resolve the entry price to BOOK, preferring the
-        real traded-contract fill over the CrossTrade ``avg_price`` / ``.v.0`` mark.
+        """Resolve the entry basis from the exact native order fill set.
 
-        Returns ``(price_to_book, source)`` with ``source`` one of
-        ``"broker"`` | ``"ct"`` | ``"ct_suspect"``. This method NEVER returns a
-        signal to leave the order pending — a detected CT fill is a REAL broker
-        position and MUST be booked + exit-managed by Ralph (#461 fix #3
-        invariant; supersedes #453's leave-pending-on-price-quality semantics).
-        Under ``RALPH_LIVE_BACKTEST_FAITHFUL`` this is automatically observe-only
-        because no path here can block a fill.
-
-        Resolution order:
-          1. If NinjaTrader has the real traded-contract entry fill
-             (``_lookup_broker_entry_fill_price`` > 0) -> BOOK that price. Log an
-             observe-only divergence line + audit row if it materially diverges
-             from the CT price (gold's ~24pt frame offset).
-          2. Otherwise -> BOOK the CT price. If the CT price deviates from the
-             ``.v.0`` mark beyond the band, tag it ``"ct_suspect"`` and emit an
-             observe-only audit row (the old reject-and-leave-pending path is
-             gone — we book and watch).
+        A CrossTrade position confirms exposure but its account-level average
+        cannot safely identify this submitted trip. Until linked native fills
+        compose the submitted quantity, return zero so the caller keeps the
+        order pending and reports the unresolved attribution.
         """
         base_symbol = instrument.replace(".v.0", "").replace(" ", "").split(" ")[0]
-        broker = self._lookup_broker_entry_fill_price(account, base_symbol, action, placed_at)
+        evidence = self._lookup_bound_entry_fills(
+            order_db_id, account, base_symbol, action, expected_quantity,
+            getattr(strategy, "id", None),
+        )
+        broker = (
+            float(evidence["price"])
+            if evidence.get("status") == "matched" else 0.0
+        )
 
         # Band: 2 * sl_ticks * tick_size, else 0.5% of the reference price.
         sl_ticks = int(strategy.parameters.get("sl_ticks", 0) or 0)
@@ -16500,42 +16701,17 @@ class StrategyExecutor:
                 )
             return (broker, "broker")
 
-        # No broker corroboration yet — fall back to the CT price, but flag a
-        # suspect deviation from the .v.0 mark for observability (observe-only;
-        # we BOOK regardless).
-        try:
-            bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
-        except Exception as e:  # noqa: BLE001 — never let marking break dispatch
-            log.warning(
-                "entry_fill_resolve_no_mark: strategy_id=%d instrument=%s error=%s "
-                "— booking CT price unvalidated (#461)",
-                strategy.id, instrument, str(e), exc_info=True,
-            )
-            return (float(ct_price), "ct")
-        if bars is None or bars.empty:
-            return (float(ct_price), "ct")
-        mark = float(bars.iloc[-1]["Close"])
-        if mark <= 0:
-            return (float(ct_price), "ct")
-        band = 2.0 * sl_ticks * strategy.tick_size if sl_ticks > 0 else 0.005 * mark
-        deviation = abs(float(ct_price) - mark)
-        if deviation > band:
-            log.warning(
-                "entry_fill_suspect_no_broker_corroboration: strategy_id=%d instrument=%s "
-                "ct=%.4f mark=%.4f deviation=%.4f band=%.4f — booking CT price "
-                "(observe-and-proceed, #461)",
-                strategy.id, instrument, float(ct_price), mark, deviation, band,
-            )
-            self._record_rejection_event(
-                event_type="entry_fill_suspect_no_broker",
-                strategy_id=strategy.id,
-                sim_account=account,
-                instrument=instrument,
-                reason=f"ct={ct_price:.4f} mark={mark:.4f} deviation={deviation:.4f} band={band:.4f}",
-                action_taken="booked_ct_price_observe_only",
-            )
-            return (float(ct_price), "ct_suspect")
-        return (float(ct_price), "ct")
+        # A CT position confirms broker exposure, but its aggregate basis does not
+        # identify this submitted trip. Keep the entry pending until native fills
+        # are linked to this exact live_orders row; broker-side brackets remain
+        # active and all exit handling paths stay available.
+        log.warning(
+            "entry_fill_identity_unresolved: strategy_id=%d live_order_id=%s "
+            "instrument=%s reason=%s — keeping entry pending",
+            strategy.id, order_db_id, instrument, evidence.get("status", "missing_identity"),
+        )
+        return (0.0, "native_identity_unresolved")
+
 
     async def _notify_suspect_fill_booked(
         self, strategy: "LiveStrategy", instrument: str, price: float,
@@ -16670,17 +16846,36 @@ class StrategyExecutor:
                 {"id": order_db_id},
             )
 
-    def _record_fill(self, order_db_id: int, price: float, quantity: int) -> None:
-        """Record a fill in the live_fills table."""
+    def _record_fill(
+        self, order_db_id: int, price: float, quantity: int,
+        fill_timestamp: Optional[str] = None,
+    ) -> None:
+        """Record a fill, using native execution time when identity is proven."""
         from sqlalchemy import text
+
+        filled_at = None
+        if fill_timestamp:
+            try:
+                filled_at = datetime.fromisoformat(fill_timestamp)
+                if filled_at.tzinfo is not None:
+                    filled_at = filled_at.astimezone(timezone.utc).replace(tzinfo=None)
+            except (TypeError, ValueError) as exc:
+                log.error(
+                    "native_fill_timestamp_invalid: live_order_id=%s error_type=%s",
+                    order_db_id, type(exc).__name__,
+                )
+                raise ValueError("invalid native fill timestamp") from exc
 
         with get_db() as db:
             db.execute(
                 text("""
                     INSERT INTO live_fills (live_order_id, quantity, price, filled_at)
-                    VALUES (:oid, :qty, :price, NOW())
+                    VALUES (:oid, :qty, :price, COALESCE(:filled_at, NOW()))
                 """),
-                {"oid": order_db_id, "qty": quantity, "price": price},
+                {
+                    "oid": order_db_id, "qty": quantity, "price": price,
+                    "filled_at": filled_at,
+                },
             )
 
     def _record_fill_detection_metrics(
@@ -16739,7 +16934,10 @@ class StrategyExecutor:
                 strategy_id, order_db_id, detect_method, str(e), exc_info=True,
             )
 
-    def _create_position(self, strategy: LiveStrategy, order_info: dict, fill_price: float) -> None:
+    def _create_position(
+        self, strategy: LiveStrategy, order_info: dict, fill_price: float,
+        fill_timestamp: Optional[str] = None,
+    ) -> None:
         """Create a live_positions record for an opened position.
 
         Checks for existing open position to avoid duplicates.
@@ -16780,6 +16978,18 @@ class StrategyExecutor:
         quantity = order_info["quantity"]
         if order_info["action"] == "Sell":
             quantity = -quantity
+
+        # Native execution time is authoritative for CrossTrade entries. The
+        # timestamp is normalized to naive UTC because live_positions.opened_at
+        # is TIMESTAMP WITHOUT TIME ZONE; legacy brokers keep the NOW() default.
+        opened_at = None
+        if fill_timestamp:
+            try:
+                opened_at = datetime.fromisoformat(fill_timestamp)
+                if opened_at.tzinfo is not None:
+                    opened_at = opened_at.astimezone(timezone.utc).replace(tzinfo=None)
+            except (TypeError, ValueError):
+                opened_at = None
 
         # #461: snapshot the .v.0 mark at entry so unrealized P&L can be computed
         # in a single (.v.0) reference frame later — the entry price booked below
@@ -16832,7 +17042,8 @@ class StrategyExecutor:
                         INSERT INTO live_positions
                         (live_strategy_id, contract_symbol, quantity, avg_entry_price,
                          entry_v0_mark, opened_at, effective_account)
-                        VALUES (:sid, :sym, :qty, :price, :ev0, NOW(), :effective_account)
+                        VALUES (:sid, :sym, :qty, :price, :ev0,
+                                COALESCE(:opened_at, NOW()), :effective_account)
                     """),
                     {
                         "sid": strategy.id,
@@ -16840,6 +17051,7 @@ class StrategyExecutor:
                         "qty": quantity,
                         "price": fill_price,
                         "ev0": entry_v0_mark,
+                        "opened_at": opened_at,
                         "effective_account": strategy.broker_account_name or None,
                     },
                 )
@@ -17308,6 +17520,7 @@ class StrategyExecutor:
                     db_fill_price = await asyncio.to_thread(
                         self._lookup_broker_fill_price_since,
                         account, base_symbol, action, pending["placed_at"],
+                        pending.get("order_db_id"), pending.get("quantity"), strategy.id,
                     )
                     if db_fill_price <= 0:
                         continue
@@ -17315,7 +17528,10 @@ class StrategyExecutor:
                     # DB detected the fill — claim + book immediately.
                     book_price, fill_source = self._resolve_entry_fill_price(
                         strategy, db_fill_price, instrument, account, action, pending["placed_at"],
+                        pending.get("order_db_id"), pending.get("quantity"),
                     )
+                    if book_price <= 0:
+                        continue
                     try:
                         self._pending_orders.remove(pending)
                     except ValueError:
@@ -17347,13 +17563,24 @@ class StrategyExecutor:
                     try:
                         _bft = self._lookup_broker_fill_time(
                             account, base_symbol, action, pending["placed_at"],
+                            pending.get("order_db_id"), pending.get("quantity"), strategy.id,
                         )
+                        if not _bft:
+                            log.warning(
+                                "fast_poll_entry_time_unresolved: strategy_id=%d live_order_id=%s — retaining pending",
+                                strategy.id, pending.get("order_db_id"),
+                            )
+                            if pending not in self._pending_orders:
+                                self._pending_orders.append(pending)
+                            return
                         self._update_order_fill(
                             pending["order_db_id"], fill_price=book_price,
                             quantity=pending["quantity"], fill_timestamp=_bft,
                         )
-                        self._record_fill(pending["order_db_id"], book_price, pending["quantity"])
-                        self._create_position(strategy, pending, book_price)
+                        self._record_fill(
+                            pending["order_db_id"], book_price, pending["quantity"], _bft,
+                        )
+                        self._create_position(strategy, pending, book_price, _bft)
                         await self._try_save_bracket_order_ids(strategy, account)
                         self._consecutive_failures[strategy.id] = 0
                         if fill_source == "ct_suspect":
@@ -17402,7 +17629,10 @@ class StrategyExecutor:
             # #461: resolve to BOOK — prefer the real traded-contract fill price.
             book_price, fill_source = self._resolve_entry_fill_price(
                 strategy, fill_price, instrument, account, action, pending["placed_at"],
+                pending.get("order_db_id"), pending.get("quantity"),
             )
+            if book_price <= 0:
+                continue
             # Claim before DB writes so the regular poll skips it.
             try:
                 self._pending_orders.remove(pending)
@@ -17435,13 +17665,24 @@ class StrategyExecutor:
             try:
                 _bft = self._lookup_broker_fill_time(
                     account, base_symbol, action, pending["placed_at"],
+                    pending.get("order_db_id"), pending.get("quantity"), strategy.id,
                 )
+                if not _bft:
+                    log.warning(
+                        "fast_poll_entry_time_unresolved: strategy_id=%d live_order_id=%s — retaining pending",
+                        strategy.id, pending.get("order_db_id"),
+                    )
+                    if pending not in self._pending_orders:
+                        self._pending_orders.append(pending)
+                    return
                 self._update_order_fill(
                     pending["order_db_id"], fill_price=book_price, quantity=pending["quantity"],
                     fill_timestamp=_bft,
                 )
-                self._record_fill(pending["order_db_id"], book_price, pending["quantity"])
-                self._create_position(strategy, pending, book_price)
+                self._record_fill(
+                    pending["order_db_id"], book_price, pending["quantity"], _bft,
+                )
+                self._create_position(strategy, pending, book_price, _bft)
                 # V4.1.19: Best-effort bracket order ID capture (issue #100 RC2)
                 await self._try_save_bracket_order_ids(strategy, account)
                 self._consecutive_failures[strategy.id] = 0
@@ -17852,182 +18093,28 @@ class StrategyExecutor:
             await self._handle_follower_divergences(strategy, divergences)
 
     def _try_nt_execution_recovery(self, pending: dict) -> bool:
-        """V4.1.18: NT-execution-backed fill recovery for fast-SL race misses.
+        """Defer speculative round-trip reconstruction to normal exit handling.
 
-        When a pending order hits the 60s discard threshold and CT still shows
-        no open position, the fill may have happened and closed (entry+SL in
-        <5s) before any fast-poll tick could observe it. This method checks
-        nt_executions for a matching entry fill AND a subsequent exit fill.
-        If both are present, synthesizes the closed position so Ralph DB has
-        a realized_pnl row rather than a 'Discarded' order.
-
-        Returns True if recovery succeeded (caller should mark order Filled),
-        False if insufficient data (caller should discard as before).
-
-        Only creates a position when BOTH entry and exit fills are confirmed —
-        avoids phantom open positions when just the entry exists.
+        A nearby opposite-side fill does not prove that this position closed;
+        it can belong to a manual order or a different contract month. The
+        caller proceeds to exact entry-only recovery, which books the linked
+        entry with its native timestamp. Existing broker-flat confirmation and
+        the position-anchored exit resolver then own the close.
         """
-        from datetime import timedelta
-        from sqlalchemy import text
-
         strategy = pending.get("strategy")
-        if not strategy:
-            return False
-
-        instrument = pending.get("instrument", strategy.instrument_id)
-        base_symbol = instrument.replace(".v.0", "")
-        action = pending.get("action", "")
-        if not action:
-            return False
-
-        entry_side = "Long" if action == "Buy" else "Short"
-        exit_side = "Short" if entry_side == "Long" else "Long"
-        placed_at = pending["placed_at"]  # naive UTC datetime
-        account = strategy.broker_account_name or ""
-        if not account:
-            return False
-
-        try:
-            # Issue #352: the broker fill clock (nt_time) frequently precedes
-            # placed_at — back off the lower bound by the measured worst-case
-            # skew so the entry fill is not excluded. See
-            # NT_RECOVERY_ENTRY_LOOKBACK_SECONDS for the data behind 90s.
-            search_start = placed_at - timedelta(
-                seconds=NT_RECOVERY_ENTRY_LOOKBACK_SECONDS
-            )
-            search_end = placed_at + timedelta(seconds=120)
-            with get_db() as db:
-                entry_row = db.execute(
-                    text("""
-                        SELECT id, price, quantity, nt_time
-                        FROM nt_executions
-                        WHERE LOWER(account) = LOWER(:account)
-                          AND instrument LIKE :instr_like
-                          AND side = :side
-                          AND nt_time >= :start_t
-                          AND nt_time <= :end_t
-                        ORDER BY nt_time ASC
-                        LIMIT 1
-                    """),
-                    {
-                        "account": account,
-                        "instr_like": base_symbol + "%",
-                        "side": entry_side,
-                        "start_t": search_start,
-                        "end_t": search_end,
-                    },
-                ).fetchone()
-
-                if not entry_row:
-                    return False
-
-                entry_price = float(entry_row.price)
-                entry_nt_time = entry_row.nt_time
-
-                exit_end = entry_nt_time + timedelta(seconds=300)
-                exit_row = db.execute(
-                    text("""
-                        SELECT id, price, quantity, nt_time
-                        FROM nt_executions
-                        WHERE LOWER(account) = LOWER(:account)
-                          AND instrument LIKE :instr_like
-                          AND side = :side
-                          AND nt_time > :entry_t
-                          AND nt_time <= :end_t
-                        ORDER BY nt_time ASC
-                        LIMIT 1
-                    """),
-                    {
-                        "account": account,
-                        "instr_like": base_symbol + "%",
-                        "side": exit_side,
-                        "entry_t": entry_nt_time,
-                        "end_t": exit_end,
-                    },
-                ).fetchone()
-
-                if not exit_row:
-                    return False
-
-                exit_price = float(exit_row.price)
-
-        except Exception as e:
-            log.debug("nt_recovery_query_error: strategy_id=%d error=%s", strategy.id, str(e))
-            return False
-
-        try:
-            self._update_order_fill(pending["order_db_id"], fill_price=entry_price, quantity=pending["quantity"])
-            self._record_fill(pending["order_db_id"], entry_price, pending["quantity"])
-            self._create_position(strategy, pending, entry_price)
-            # #570 (Forge CRITICAL-B): nt_recovery reconstructs a CONFIRMED real
-            # entry fill + real opposite-side exit fill pair (both from
-            # nt_executions) — exactly the #564 stale-entry/fast-real-exit class.
-            # Close as BRACKET so the detector runs; classifying it FLATTEN would
-            # silently miss a phantom reconstructed through this funded-money path.
-            if not self._close_position(strategy, exit_price, _EXIT_KIND_BRACKET):
-                log.error(
-                    "nt_recovery_close_not_durable: strategy_id=%d "
-                    "exit_price=%.4f — preserving retryable recovery state",
-                    strategy.id, exit_price,
-                )
-                return False
-            # V4.1.20: Directly link the exit NT execution to the recovery position.
-            # The reconciler's 60s match window can't cover the gap between NT exec
-            # time and when nt_recovery fires (up to 120s later) — link directly here.
-            if exit_row:
-                try:
-                    with get_db() as db:
-                        recovery_pos = db.execute(
-                            text("""
-                                SELECT id FROM live_positions
-                                WHERE live_strategy_id = :sid
-                                ORDER BY closed_at DESC NULLS LAST
-                                LIMIT 1
-                            """),
-                            {"sid": strategy.id},
-                        ).fetchone()
-                        if recovery_pos:
-                            # Issue #280: also persist classification='matched_position'
-                            # so audit queries reading the column directly see this
-                            # exit-fill link. Without this, NULL classification + non-NULL
-                            # matched_position_id silently accumulates on copy-trade sim
-                            # accounts (SimCT-*-*) where nt_recovery handles the exit
-                            # after the reconciler's match window has elapsed.
-                            db.execute(
-                                text("""
-                                    UPDATE nt_executions
-                                    SET matched_position_id = :pos_id,
-                                        reconciled_at = NOW(),
-                                        classification = 'matched_position'
-                                    WHERE id = :nt_id
-                                      AND reconciled_at IS NULL
-                                """),
-                                {"pos_id": recovery_pos.id, "nt_id": exit_row.id},
-                            )
-                            log.info(
-                                "nt_recovery_exit_linked: strategy_id=%d nt_exec_id=%d position_id=%d",
-                                strategy.id, exit_row.id, recovery_pos.id,
-                            )
-                except Exception as link_e:
-                    log.warning("nt_recovery_link_error: strategy_id=%d error=%s", strategy.id, str(link_e))
-            realized_pnl = (exit_price - entry_price) * (
-                pending["quantity"] if action == "Buy" else -pending["quantity"]
-            ) * strategy.point_value
+        if strategy:
             log.info(
-                "nt_recovery_fill_created: strategy_id=%d instrument=%s entry=%.4f exit=%.4f pnl=%.2f",
-                strategy.id, instrument, entry_price, exit_price, realized_pnl,
+                "nt_roundtrip_recovery_deferred: strategy_id=%d live_order_id=%s "
+                "— entry-only exact-link recovery will preserve position lifecycle",
+                strategy.id, pending.get("order_db_id"),
             )
-            return True
-        except Exception as e:
-            log.error("nt_recovery_record_error: strategy_id=%d error=%s", strategy.id, str(e))
-            return False
+        return False
 
     def _try_nt_entry_only_recovery(self, pending: dict) -> bool:
         """Issue #352: NT-execution-backed entry-only recovery for CT-lag misses.
 
-        When a pending order hits the 60s discard threshold, CT REST still shows
-        no open position, AND `_try_nt_execution_recovery` failed because no
-        exit fill exists yet — but an entry fill IS already present in
+        When a pending order hits the 60s reconciliation threshold, CT REST
+        still shows no open position, but an entry fill IS already present in
         `nt_executions` — that means the entry was real and the position is
         genuinely still open. CrossTrade's `/positions` REST cache simply lagged
         long enough to miss the 60s window (observed lag: 30-120s on bracket
@@ -18039,23 +18126,16 @@ class StrategyExecutor:
         often). Wave 1 / Agent C confirmed 100% of `Discarded` orders in the
         last 5 days have a matching `nt_executions` entry row.
 
-        Returns True if recovery succeeded (caller should mark order Filled
-        and let the existing exit-detection path close the position normally
-        when CT lag clears OR an exit fill lands in nt_executions). Returns
-        False if no matching entry fill exists — caller MUST still fire the
-        V4.1.16 discard path to preserve the phantom-position guard for the
-        genuine "CT acked, NT silently refused" case (April 22 episode).
+        Returns True if recovery succeeded and normal position-anchored exit
+        handling can close the position. Returns False when the exact native
+        cluster is absent, incomplete, ambiguous, or unreadable; callers keep
+        the pending order and quarantine the seat rather than permanently
+        discarding an accepted webhook without terminal broker evidence.
 
-        Sibling of `_try_nt_execution_recovery`: that method requires BOTH
-        entry AND exit fills (closes the position in one shot). This method
-        requires only the entry and lets the regular exit-detection loop
-        close it later. The two recovery paths are non-overlapping: caller
-        invokes the entry+exit recovery first, then falls through to this
-        entry-only recovery, then finally to the discard fallback.
+        `_try_nt_execution_recovery` deliberately defers speculative round-trip
+        synthesis; this method handles exact entry-only proof and leaves any
+        later close to the ordinary position-anchored exit path.
         """
-        from datetime import timedelta
-        from sqlalchemy import text
-
         strategy = pending.get("strategy")
         if not strategy:
             return False
@@ -18067,56 +18147,22 @@ class StrategyExecutor:
             return False
 
         entry_side = "Long" if action == "Buy" else "Short"
-        placed_at = pending["placed_at"]  # naive UTC datetime
         account = strategy.broker_account_name or ""
         if not account:
             return False
 
         try:
-            # Issue #352: the entry fill's broker clock (nt_time) routinely
-            # precedes placed_at (placed_at is captured AFTER dispatch; nt_time
-            # is the broker fill stamp). Measured skew over 30d of
-            # Discarded-with-NT-fill orders: -50.3s .. +0.14s. The prior bound
-            # `nt_time >= placed_at` excluded the fill outright, causing the
-            # order to be discarded despite a real, reconciler-matched NT fill
-            # — the residual fill-divergence cause this PR closes. Back the
-            # lower bound off by NT_RECOVERY_ENTRY_LOOKBACK_SECONDS (90s). Upper
-            # bound stays placed_at+120s; nt_time is broker-clock not
-            # Ralph-clock. A 7-day collision probe confirmed exactly one
-            # candidate fill per order in this window (max_positions=1), so the
-            # wider window cannot match a foreign order's fill.
-            search_start = placed_at - timedelta(
-                seconds=NT_RECOVERY_ENTRY_LOOKBACK_SECONDS
+            evidence = self._lookup_bound_entry_fills(
+                pending.get("order_db_id"), account, base_symbol, action,
+                pending.get("quantity"), strategy.id,
             )
-            search_end = placed_at + timedelta(seconds=120)
-            with get_db() as db:
-                entry_row = db.execute(
-                    text("""
-                        SELECT id, price, quantity, nt_time
-                        FROM nt_executions
-                        WHERE LOWER(account) = LOWER(:account)
-                          AND instrument LIKE :instr_like
-                          AND side = :side
-                          AND nt_time >= :start_t
-                          AND nt_time <= :end_t
-                        ORDER BY nt_time ASC
-                        LIMIT 1
-                    """),
-                    {
-                        "account": account,
-                        "instr_like": base_symbol + "%",
-                        "side": entry_side,
-                        "start_t": search_start,
-                        "end_t": search_end,
-                    },
-                ).fetchone()
-
-                if not entry_row:
-                    # No entry fill → V4.1.16 phantom-position guard fires.
-                    # Caller's discard path takes over.
-                    return False
-
-                entry_price = float(entry_row.price)
+            if evidence.get("status") != "matched":
+                log.warning(
+                    "nt_entry_only_recovery_unresolved: strategy_id=%d live_order_id=%s reason=%s",
+                    strategy.id, pending.get("order_db_id"), evidence.get("status", "missing_identity"),
+                )
+                return False
+            entry_price = float(evidence["price"])
 
         except Exception as e:
             log.debug(
@@ -18126,22 +18172,22 @@ class StrategyExecutor:
             return False
 
         try:
+            fill_timestamp = evidence["nt_time"].isoformat()
             self._update_order_fill(
                 pending["order_db_id"],
                 fill_price=entry_price,
                 quantity=pending["quantity"],
+                fill_timestamp=fill_timestamp,
             )
             self._record_fill(
-                pending["order_db_id"], entry_price, pending["quantity"],
+                pending["order_db_id"], entry_price, pending["quantity"], fill_timestamp,
             )
             # _create_position is idempotent — guards against duplicate open rows
-            self._create_position(strategy, pending, entry_price)
+            self._create_position(strategy, pending, entry_price, fill_timestamp)
             # V4.1.19 parity with the regular CT entry-fill path: best-effort
             # bracket order ID capture so a later restart can cancel TP/SL legs.
-            # Note: scheduled outside the try-without-await scope intentionally
-            # — this is a sync method; callers awaiting it is handled in
-            # `_check_fills_crosstrade` if we ever need it. For now we mirror
-            # `_try_nt_execution_recovery` which also omits the bracket-ID call.
+            # This is a sync recovery path; regular CT polling retains the
+            # bracket-ID capture on its normal asynchronous booking path.
             log.info(
                 "nt_entry_only_recovery_fill_created: strategy_id=%d instrument=%s "
                 "entry=%.4f side=%s — position open, exit-detection will close normally",
@@ -18216,6 +18262,10 @@ class StrategyExecutor:
                     )
                     post_session_ct_pos = True
 
+                entry_attribution_only = (
+                    pending.get("_unconfirmed_entry_quarantined", False)
+                    and not getattr(strategy, "orphan_recovery_suppressed", False)
+                )
                 if post_session_ct_pos:
                     ct_instrument = strategy.live_instrument_id or strategy.instrument_id
                     # #906 (P2): CrossTrade `closeposition` is scoped by
@@ -18255,7 +18305,7 @@ class StrategyExecutor:
                     prior_failures = self._post_session_flatten_failures.get(strategy.id, 0)
                     if (
                         prior_failures
-                        or strategy.orphan_quarantined_at is not None
+                        or (strategy.orphan_quarantined_at is not None and not entry_attribution_only)
                         or getattr(strategy, "orphan_recovery_suppressed", False)
                     ):
                         fails = prior_failures + 1
@@ -18281,7 +18331,10 @@ class StrategyExecutor:
                     )
                     flat_ok = False
                     try:
-                        flat_ok = await self._flatten_with_verify(strategy, ct_instrument)
+                        flat_ok = await self._flatten_with_verify(
+                            strategy, ct_instrument,
+                            allow_unconfirmed_entry_quarantine=entry_attribution_only,
+                        )
                     except Exception as e:
                         log.error("post_session_flatten_failed: strategy_id=%d error=%s", strategy.id, str(e))
                         flat_ok = False
@@ -18332,10 +18385,36 @@ class StrategyExecutor:
                     self._post_session_flatten_failures.pop(strategy.id, None)
                 else:
                     self._post_session_flatten_failures.pop(strategy.id, None)
-                    log.warning(
-                        "post_session_pending_order_discarded: strategy_id=%d instrument=%s — session ended, no CT position",
-                        strategy.id, instrument,
+                # A broker-flat snapshot or verified flatten is not an entry
+                # receipt. Require the exact native entry before resolving the
+                # pending order; a proven entry is then closed by the normal
+                # position-anchored native exit resolver below.
+                recovered_entry = self._try_nt_entry_only_recovery(pending)
+                if recovered_entry:
+                    log.info(
+                        "post_session_entry_identity_recovered: strategy_id=%d "
+                        "live_order_id=%s — native position timestamped; exit proof follows",
+                        strategy.id, pending.get("order_db_id"),
                     )
+                else:
+                    log.critical(
+                        "post_session_pending_entry_unresolved: strategy_id=%d "
+                        "live_order_id=%s instrument=%s — broker flat does not prove "
+                        "entry identity; keeping pending and quarantined",
+                        strategy.id, pending.get("order_db_id"), instrument,
+                    )
+                    # A successful flatten may have released the close-intent
+                    # latch and its prior quarantine. If entry attribution is
+                    # still unresolved, re-arm the entry quarantine before the
+                    # pending row leaves this tick.
+                    if entry_attribution_only:
+                        pending["_unconfirmed_entry_quarantined"] = False
+                    if not pending.get("_unconfirmed_entry_quarantined"):
+                        if self._quarantine_unconfirmed_entry(
+                            strategy, instrument, pending["order_db_id"],
+                        ):
+                            pending["_unconfirmed_entry_quarantined"] = True
+                    continue
                 resolved.append(pending)
                 continue
 
@@ -18363,7 +18442,10 @@ class StrategyExecutor:
                 book_price, fill_source = self._resolve_entry_fill_price(
                     strategy, fill_price, instrument, strategy.broker_account_name,
                     pending.get("action", ""), pending["placed_at"],
+                    pending.get("order_db_id"), pending.get("quantity"),
                 )
+                if book_price <= 0:
+                    continue
                 log.info(
                     "ct_entry_fill_detected: strategy_id=%d instrument=%s fill_price=%.2f source=%s",
                     strategy.id, instrument, book_price, fill_source,
@@ -18374,15 +18456,24 @@ class StrategyExecutor:
                 _bft = self._lookup_broker_fill_time(
                     strategy.broker_account_name, base_symbol,
                     pending.get("action", ""), pending["placed_at"],
+                    pending.get("order_db_id"), pending.get("quantity"), strategy.id,
                 )
+                if not _bft:
+                    log.warning(
+                        "ct_entry_time_unresolved: strategy_id=%d live_order_id=%s — retaining pending",
+                        strategy.id, pending.get("order_db_id"),
+                    )
+                    continue
                 self._update_order_fill(
                     pending["order_db_id"],
                     fill_price=book_price,
                     quantity=pending["quantity"],
                     fill_timestamp=_bft,
                 )
-                self._record_fill(pending["order_db_id"], book_price, pending["quantity"])
-                self._create_position(strategy, pending, book_price)
+                self._record_fill(
+                    pending["order_db_id"], book_price, pending["quantity"], _bft,
+                )
+                self._create_position(strategy, pending, book_price, _bft)
                 # V4.1.19: Best-effort bracket order ID capture (issue #100 RC2)
                 await self._try_save_bracket_order_ids(strategy, strategy.broker_account_name)
 
@@ -18397,10 +18488,10 @@ class StrategyExecutor:
                 # Check if order was placed long enough ago to consider it failed
                 elapsed = (datetime.utcnow() - pending["placed_at"]).total_seconds()
                 if elapsed > 60:
-                    # V4.1.16: Re-poll CT one more time. If no broker position
-                    # exists, the webhook ack ("success: True") was meaningless —
-                    # NinjaTrader never executed. Discard the order. NEVER write
-                    # a phantom position from the IBKR bar.
+                    # Re-poll CT once after the timeout. A flat read cannot
+                    # identify or terminate an accepted webhook, so exact native
+                    # evidence below is required before resolving this pending row.
+                    # NEVER write a position from the IBKR bar.
                     #
                     # The previous behavior (ct_fill_assumed) wrote a fake
                     # live_positions row at IBKR-bar Close, corrupting every
@@ -18440,7 +18531,10 @@ class StrategyExecutor:
                             strategy, late_pos.avg_price, instrument,
                             strategy.broker_account_name,
                             pending.get("action", ""), pending["placed_at"],
+                            pending.get("order_db_id"), pending.get("quantity"),
                         )
+                        if book_price <= 0:
+                            continue
                         log.info(
                             "ct_late_fill_booked: strategy_id=%d instrument=%s fill_price=%.4f "
                             "elapsed=%.1fs source=%s",
@@ -18449,7 +18543,14 @@ class StrategyExecutor:
                         _bft = self._lookup_broker_fill_time(
                             strategy.broker_account_name, base_symbol,
                             pending.get("action", ""), pending["placed_at"],
+                            pending.get("order_db_id"), pending.get("quantity"), strategy.id,
                         )
+                        if not _bft:
+                            log.warning(
+                                "ct_late_entry_time_unresolved: strategy_id=%d live_order_id=%s — retaining pending",
+                                strategy.id, pending.get("order_db_id"),
+                            )
+                            continue
                         self._update_order_fill(
                             pending["order_db_id"],
                             fill_price=book_price,
@@ -18457,9 +18558,9 @@ class StrategyExecutor:
                             fill_timestamp=_bft,
                         )
                         self._record_fill(
-                            pending["order_db_id"], book_price, pending["quantity"],
+                            pending["order_db_id"], book_price, pending["quantity"], _bft,
                         )
-                        self._create_position(strategy, pending, book_price)
+                        self._create_position(strategy, pending, book_price, _bft)
                         # V4.1.19: Best-effort bracket order ID capture (issue #100 RC2)
                         await self._try_save_bracket_order_ids(strategy, strategy.broker_account_name)
                         self._consecutive_failures[strategy.id] = 0
@@ -18470,23 +18571,17 @@ class StrategyExecutor:
                             await self._notify_suspect_fill_booked(strategy, instrument, book_price)
                         resolved.append(pending)
                     else:
-                        # V4.1.18: Before discarding, check nt_executions for a
-                        # fast-SL fill pair (entry+exit both completed before CT
-                        # could show the position). This recovers the 8.4% race-miss
-                        # class where tight-SL strategies open+close in <5s.
+                        # Do not synthesize a closed round-trip from nearby opposite
+                        # fills. Only exact entry evidence can create the position;
+                        # the normal position-anchored exit proof owns any close.
                         recovered = self._try_nt_execution_recovery(pending)
                         if recovered:
                             self._consecutive_failures[strategy.id] = 0
                             resolved.append(pending)
                         else:
-                            # Issue #352: Before discarding, check nt_executions
-                            # for an entry-only fill — position is genuinely
-                            # open in NT but CT REST `/positions` cache lagged
-                            # past the 60s window. Recovers the bulk of the
-                            # 8-29%-per-account silent-discard class (~$450/wk
-                            # unrecorded P&L across 6 SimRalph accounts). Exit
-                            # will close normally via the regular ct exit-
-                            # detection loop OR a later nt_executions exit row.
+                            # Exact entry identity records both the basis and the
+                            # native open time; any eventual close must pass the
+                            # existing position-anchored exit resolver.
                             recovered_entry_only = self._try_nt_entry_only_recovery(pending)
                             if recovered_entry_only:
                                 self._consecutive_failures[strategy.id] = 0
@@ -18880,6 +18975,7 @@ class StrategyExecutor:
                     if getattr(activity, "side", None) == entry_side
                     and _fill_nt_epoch(activity) <= exit_fill_epoch
                 ]
+                entry_cluster_linked = False
                 if same_side_lifetime_entries:
                     originating_candidates = [
                         activity for activity in same_side_lifetime_entries
@@ -18892,16 +18988,73 @@ class StrategyExecutor:
                         len(same_side_lifetime_entries) == 1
                         and len(originating_candidates) == 1
                     ) else None
+                    # A split entry has multiple nt_executions rows, but all
+                    # siblings can still be authoritative when the reconciler
+                    # linked the complete native order to one live_orders row.
+                    # Reuse the exact entry binder so ownership, full instrument,
+                    # native lifecycle, quantity and weighted basis share the
+                    # same contract as entry booking. Unknown or mixed links stay
+                    # ambiguous; matching by time alone is never sufficient.
+                    if entry is None and len(same_side_lifetime_entries) > 1:
+                        source_ids = {
+                            getattr(activity, "matched_order_id", None)
+                            for activity in same_side_lifetime_entries
+                        }
+                        native_ids = {
+                            str(getattr(activity, "order_id", "") or "").strip()
+                            for activity in same_side_lifetime_entries
+                        }
+                        source_id = next(iter(source_ids)) if len(source_ids) == 1 else None
+                        entry_action = "Buy" if position_qty > 0 else "Sell"
+                        if (
+                            expected_strategy_id is not None
+                            and source_id
+                            and len(native_ids) == 1
+                            and "" not in native_ids
+                        ):
+                            evidence = self._lookup_bound_entry_fills(
+                                int(source_id), account, base_symbol, entry_action,
+                                abs(int(position_qty)), expected_strategy_id,
+                            )
+                            native_entry_time = evidence.get("nt_time")
+                            native_entry_epoch = (
+                                native_entry_time.timestamp()
+                                if getattr(native_entry_time, "tzinfo", None) is not None
+                                else None
+                            )
+                            if (
+                                evidence.get("status") == "matched"
+                                and str(evidence.get("native_order_id", "")).strip()
+                                    == next(iter(native_ids))
+                                and native_entry_epoch is not None
+                                and abs(native_entry_epoch - not_before.timestamp()) <= 2.0
+                                and expected_entry_price is not None
+                                and math.isclose(
+                                    float(evidence["price"]),
+                                    float(expected_entry_price),
+                                    rel_tol=1e-10, abs_tol=1e-8,
+                                )
+                            ):
+                                entry = min(
+                                    same_side_lifetime_entries,
+                                    key=lambda activity: _fill_nt_epoch(activity),
+                                )
+                                entry_cluster_linked = True
                     entry_order_id = str(getattr(entry, "order_id", "") or "").strip() if entry else ""
                     matches_entry_values = bool(
                         entry is not None
                         and entry_order_id
-                        and _exit_fill_qty(entry) == abs(int(position_qty))
-                        and expected_entry_price is not None
-                        and getattr(entry, "price", None) is not None
-                        and math.isclose(
-                            float(entry.price), float(expected_entry_price),
-                            rel_tol=1e-10, abs_tol=1e-8,
+                        and (
+                            entry_cluster_linked
+                            or (
+                                _exit_fill_qty(entry) == abs(int(position_qty))
+                                and expected_entry_price is not None
+                                and getattr(entry, "price", None) is not None
+                                and math.isclose(
+                                    float(entry.price), float(expected_entry_price),
+                                    rel_tol=1e-10, abs_tol=1e-8,
+                                )
+                            )
                         )
                     )
                     matches_originating_entry = False
@@ -18962,16 +19115,17 @@ class StrategyExecutor:
                             if matches_originating_entry else ""
                         )
                         if matches_originating_entry and matching_entry_action == "sell":
-                            matches_originating_entry = self._short_entry_sell_is_linked(
-                                entry,
-                                account=account,
-                                base_symbol=base_symbol,
-                                expected_strategy_id=expected_strategy_id,
-                                expected_quantity=abs(int(position_qty)),
-                                expected_price=expected_entry_price,
-                                entry_start=entry_event_start,
-                                entry_end=entry_event_end,
-                            )
+                            if not entry_cluster_linked:
+                                matches_originating_entry = self._short_entry_sell_is_linked(
+                                    entry,
+                                    account=account,
+                                    base_symbol=base_symbol,
+                                    expected_strategy_id=expected_strategy_id,
+                                    expected_quantity=abs(int(position_qty)),
+                                    expected_price=expected_entry_price,
+                                    entry_start=entry_event_start,
+                                    entry_end=entry_event_end,
+                                )
                     if not matches_originating_entry:
                         return 0.0
                 return _assemble_exit_fill_price(cluster, abs(int(position_qty)))

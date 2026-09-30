@@ -74,11 +74,14 @@ def _pending(strategy):
 
 def _wire_entry_resolution(ex, mark=4460.0, broker_price=0.0):
     ex.md_feed = _mark_feed(mark)
-    ex._lookup_broker_entry_fill_price = MagicMock(return_value=broker_price)
+    ex._lookup_bound_entry_fills = MagicMock(return_value=(
+        {"status": "matched", "price": broker_price}
+        if broker_price > 0 else {"status": "unmatched"}
+    ))
     ex._record_rejection_event = MagicMock()
 
 
-def test_resolver_tags_suspect_ct_but_returns_bookable_price():
+def test_resolver_does_not_book_ct_price_without_exact_identity():
     ex = _executor()
     _wire_entry_resolution(ex, mark=4460.0, broker_price=0.0)
 
@@ -89,13 +92,15 @@ def test_resolver_tags_suspect_ct_but_returns_bookable_price():
         account="SimCT-Apex-3",
         action="Sell",
         placed_at=datetime.utcnow(),
+        order_db_id=1,
+        expected_quantity=1,
     )
 
-    assert out == (4427.40, "ct_suspect")
-    ex._record_rejection_event.assert_called_once()
+    assert out == (0.0, "native_identity_unresolved")
+    ex._record_rejection_event.assert_not_called()
 
 
-def test_resolver_accepts_within_band_ct_without_audit():
+def test_resolver_does_not_book_in_band_ct_without_exact_identity():
     ex = _executor()
     _wire_entry_resolution(ex, mark=4460.0, broker_price=0.0)
 
@@ -106,9 +111,11 @@ def test_resolver_accepts_within_band_ct_without_audit():
         account="SimCT-Apex-3",
         action="Sell",
         placed_at=datetime.utcnow(),
+        order_db_id=1,
+        expected_quantity=1,
     )
 
-    assert out == (4461.0, "ct")
+    assert out == (0.0, "native_identity_unresolved")
     ex._record_rejection_event.assert_not_called()
 
 
@@ -123,13 +130,15 @@ def test_resolver_prefers_broker_fill_when_available():
         account="SimCT-Apex-3",
         action="Sell",
         placed_at=datetime.utcnow(),
+        order_db_id=1,
+        expected_quantity=1,
     )
 
     assert out == (4430.0, "broker")
     ex._record_rejection_event.assert_called_once()
 
 
-def test_resolver_fails_open_to_ct_on_feed_gap():
+def test_resolver_defers_without_native_evidence_even_on_feed_gap():
     ex = _executor()
     _wire_entry_resolution(ex, mark=None, broker_price=0.0)
 
@@ -140,9 +149,11 @@ def test_resolver_fails_open_to_ct_on_feed_gap():
         account="SimCT-Apex-3",
         action="Sell",
         placed_at=datetime.utcnow(),
+        order_db_id=1,
+        expected_quantity=1,
     )
 
-    assert out == (4427.40, "ct")
+    assert out == (0.0, "native_identity_unresolved")
     ex._record_rejection_event.assert_not_called()
 
 
@@ -157,7 +168,7 @@ def _fast_poll_executor(avg_price, mark=4460.0, broker_price=0.0):
     ex._create_position = MagicMock()
     ex._record_fill = MagicMock()
     ex._update_order_fill = MagicMock()
-    ex._lookup_broker_fill_time = MagicMock(return_value="")
+    ex._lookup_broker_fill_time = MagicMock(return_value="2026-06-16T14:00:00")
     ex._try_save_bracket_order_ids = AsyncMock()
     ex._notify_suspect_fill_booked = AsyncMock()
     ex._consecutive_failures = {}
@@ -165,7 +176,7 @@ def _fast_poll_executor(avg_price, mark=4460.0, broker_price=0.0):
 
 
 @patch("asyncio.sleep", new=AsyncMock())
-async def test_fast_poll_books_suspect_ct_price_as_ct_suspect():
+async def test_fast_poll_keeps_ct_confirmed_position_pending_without_identity():
     ex = _fast_poll_executor(avg_price=4427.40)
     strategy = _strategy()
     pending = _pending(strategy)
@@ -173,12 +184,11 @@ async def test_fast_poll_books_suspect_ct_price_as_ct_suspect():
 
     await ex._fast_poll_after_send(pending)
 
-    ex._create_position.assert_called_once_with(strategy, pending, 4427.40)
-    ex._record_fill.assert_called_once_with(1, 4427.40, -1)
-    assert pending not in ex._pending_orders
-    ex._record_rejection_event.assert_called_once()
-    # #461: a booked suspect fill pages the operator.
-    ex._notify_suspect_fill_booked.assert_awaited_once()
+    ex._create_position.assert_not_called()
+    ex._record_fill.assert_not_called()
+    assert pending in ex._pending_orders
+    ex._record_rejection_event.assert_not_called()
+    ex._notify_suspect_fill_booked.assert_not_awaited()
 
 
 @patch("asyncio.sleep", new=AsyncMock())
@@ -190,8 +200,12 @@ async def test_fast_poll_books_broker_price_when_nt_entry_fill_present():
 
     await ex._fast_poll_after_send(pending)
 
-    ex._create_position.assert_called_once_with(strategy, pending, 4430.0)
-    ex._record_fill.assert_called_once_with(1, 4430.0, -1)
+    ex._create_position.assert_called_once_with(
+        strategy, pending, 4430.0, "2026-06-16T14:00:00",
+    )
+    ex._record_fill.assert_called_once_with(
+        1, 4430.0, -1, "2026-06-16T14:00:00",
+    )
     assert pending not in ex._pending_orders
     # Booking the REAL broker price is not suspect — no operator page.
     ex._notify_suspect_fill_booked.assert_not_awaited()
@@ -221,7 +235,7 @@ def _check_fills_executor(positions_side_effect, mark=4460.0, broker_price=0.0):
     return ex
 
 
-async def test_regular_poll_books_suspect_ct_price_and_resolves_pending():
+async def test_regular_poll_keeps_ct_confirmed_position_pending_without_identity():
     strategy = _strategy()
     pending = _pending(strategy)
     ex = _check_fills_executor([[SimpleNamespace(instrument="GC", avg_price=4427.40)]])
@@ -229,13 +243,13 @@ async def test_regular_poll_books_suspect_ct_price_and_resolves_pending():
 
     await ex._check_fills_crosstrade()
 
-    ex._create_position.assert_called_once_with(strategy, pending, 4427.40)
-    assert pending not in ex._pending_orders
-    ex._record_rejection_event.assert_called_once()
-    ex._notify_suspect_fill_booked.assert_awaited_once()
+    ex._create_position.assert_not_called()
+    assert pending in ex._pending_orders
+    ex._record_rejection_event.assert_not_called()
+    ex._notify_suspect_fill_booked.assert_not_awaited()
 
 
-async def test_late_fill_books_suspect_real_position_instead_of_leaving_pending():
+async def test_late_fill_without_identity_stays_pending_and_quarantined():
     strategy = _strategy()
     pending = _pending(strategy)
     pending["placed_at"] = datetime.utcnow() - timedelta(seconds=61)
@@ -243,12 +257,16 @@ async def test_late_fill_books_suspect_real_position_instead_of_leaving_pending(
         [[], [SimpleNamespace(instrument="GC", avg_price=4427.40)]]
     )
     ex._pending_orders = [pending]
+    ex._quarantine_unconfirmed_entry = MagicMock(return_value=True)
 
     await ex._check_fills_crosstrade()
 
-    ex._create_position.assert_called_once_with(strategy, pending, 4427.40)
-    assert pending not in ex._pending_orders
+    ex._create_position.assert_not_called()
+    assert pending in ex._pending_orders
     ex._mark_order_discarded.assert_not_called()
-    ex._record_rejection_event.assert_called_once()
-    # #459: the most-urgent suspect case (confirmed-real late position) pages loudly.
-    ex._notify_suspect_fill_booked.assert_awaited_once()
+    ex._record_rejection_event.assert_not_called()
+    ex._notify_suspect_fill_booked.assert_not_awaited()
+    # This path has an observed CT position but no order-bound NT evidence, so
+    # it remains pending under the pre-send entry quarantine; it must not try to
+    # manufacture a position or invoke the no-position timeout quarantine path.
+    ex._quarantine_unconfirmed_entry.assert_not_called()

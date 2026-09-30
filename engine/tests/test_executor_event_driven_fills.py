@@ -92,7 +92,10 @@ def _apply_noop_post_fill(stack: ExitStack):
         patch.object(StrategyExecutor, "_measure_bracket_atomicity", new_callable=AsyncMock)
     )
     stack.enter_context(
-        patch.object(StrategyExecutor, "_lookup_broker_fill_time", return_value="")
+        patch.object(
+            StrategyExecutor, "_lookup_broker_fill_time",
+            return_value="2026-06-16T14:00:00",
+        )
     )
 
 
@@ -157,11 +160,11 @@ def test_db_path_logs_detect_method_db(caplog):
 
 
 # ---------------------------------------------------------------------------
-# 2. CT REST wins — DB never finds fill; legacy fallback fires
+# 2. CT REST observes a position, but without native attribution it cannot book
 # ---------------------------------------------------------------------------
 
-def test_ct_rest_wins_when_db_always_empty():
-    """When DB returns 0.0, CT REST get_positions() detects the fill."""
+def test_ct_rest_position_without_native_identity_stays_pending():
+    """CT account/instrument aggregate data cannot attribute the entry trip."""
     ex = _executor()
     strategy = _strategy()
     p = _pending(strategy)
@@ -181,12 +184,15 @@ def test_ct_rest_wins_when_db_always_empty():
         )
         stack.enter_context(patch("asyncio.sleep", side_effect=_instant_sleep))
         _apply_noop_post_fill(stack)
+        stack.enter_context(
+            patch.object(StrategyExecutor, "_lookup_broker_fill_time", return_value="")
+        )
         ex.ct_trader = MagicMock()
         ex.ct_trader.get_positions = ct_mock
         asyncio.run(ex._fast_poll_after_send(p))
 
     ct_mock.assert_called()
-    assert p not in ex._pending_orders
+    assert p in ex._pending_orders
 
 
 def test_ct_rest_wins_logs_detect_method_ct_rest_with_poll_count(caplog):
@@ -209,6 +215,9 @@ def test_ct_rest_wins_logs_detect_method_ct_rest_with_poll_count(caplog):
         )
         stack.enter_context(patch("asyncio.sleep", side_effect=_instant_sleep))
         _apply_noop_post_fill(stack)
+        stack.enter_context(
+            patch.object(StrategyExecutor, "_lookup_broker_fill_time", return_value="")
+        )
         stack.enter_context(caplog.at_level(logging.INFO, logger="src.live.executor"))
         ex.ct_trader = MagicMock()
         ex.ct_trader.get_positions = AsyncMock(return_value=[ct_pos])
@@ -223,7 +232,7 @@ def test_ct_rest_wins_logs_detect_method_ct_rest_with_poll_count(caplog):
 
 
 # ---------------------------------------------------------------------------
-# 3. DB disabled — legacy CT REST-only path (ralph_event_driven_fills=False)
+# 3. DB disabled — CT REST-only detection remains pending without native identity
 # ---------------------------------------------------------------------------
 
 def test_db_disabled_skips_db_lookup_entirely():
@@ -248,13 +257,16 @@ def test_db_disabled_skips_db_lookup_entirely():
         )
         stack.enter_context(patch("asyncio.sleep", side_effect=_instant_sleep))
         _apply_noop_post_fill(stack)
+        stack.enter_context(
+            patch.object(StrategyExecutor, "_lookup_broker_fill_time", return_value="")
+        )
         ex.ct_trader = MagicMock()
         ex.ct_trader.get_positions = ct_mock
         asyncio.run(ex._fast_poll_after_send(p))
 
     db_lookup.assert_not_called()
     ct_mock.assert_called()
-    assert p not in ex._pending_orders
+    assert p in ex._pending_orders
 
 
 # ---------------------------------------------------------------------------
