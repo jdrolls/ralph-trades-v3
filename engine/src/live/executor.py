@@ -18482,6 +18482,18 @@ class StrategyExecutor:
                 )
                 recovered_entry = bool(pending.get("_nt_entry_recovered"))
                 if (
+                    post_session_ct_pos
+                    and not recovered_entry
+                    and int(getattr(strategy, "current_position", 0) or 0) != 0
+                ):
+                    # The exact live-order booker may have committed this
+                    # strategy position before the pending receipt gained the
+                    # recovery-only marker. Preserve that durable booking as
+                    # proof and never replay entry-only recovery after the
+                    # close makes current_position zero.
+                    pending["_nt_entry_recovered"] = True
+                    recovered_entry = True
+                if (
                     not post_session_ct_pos
                     and getattr(strategy, "orphan_recovery_suppressed", False)
                     and int(getattr(strategy, "current_position", 0) or 0) != 0

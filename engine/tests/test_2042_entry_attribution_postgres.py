@@ -1069,6 +1069,8 @@ def test_post_session_verified_flatten_closes_paired_ledger_in_caller(pg, monkey
     executor._notify_flatten_cross_close_blocked = no_notify
     executor._notify_post_session_flatten_stuck = no_notify
     executor._update_position_prices = no_notify
+    entry_recovery_calls = []
+    executor._try_nt_entry_only_recovery = lambda pending: entry_recovery_calls.append(pending) or False
     strategy = SimpleNamespace(
         id=10, current_position=-1, broker_account_name="Broker-A",
         instrument_id="SI.v.0", live_instrument_id="SI.v.0",
@@ -1082,7 +1084,7 @@ def test_post_session_verified_flatten_closes_paired_ledger_in_caller(pg, monkey
     pending = {
         "strategy": strategy, "instrument": "SI.v.0", "order_db_id": 777,
         "quantity": 1, "action": "sell", "placed_at": datetime.utcnow() - timedelta(seconds=1),
-        "_unconfirmed_entry_quarantined": True, "_nt_entry_recovered": True,
+        "_unconfirmed_entry_quarantined": True,
     }
     executor.strategies = [strategy]
     executor._pending_orders = [pending]
@@ -1093,6 +1095,8 @@ def test_post_session_verified_flatten_closes_paired_ledger_in_caller(pg, monkey
     assert strategy.current_position == 0
     assert strategy.orphan_quarantined_at is None
     assert strategy.orphan_recovery_suppressed is False
+    assert pending["_nt_entry_recovered"] is True
+    assert entry_recovery_calls == []
     with pg.cursor() as cur:
         cur.execute("""
             SELECT ls.current_position, ls.orphan_quarantined_at,
@@ -1107,3 +1111,17 @@ def test_post_session_verified_flatten_closes_paired_ledger_in_caller(pg, monkey
     assert row[3] is not None
     assert float(row[4]) == 64.25
     assert float(row[5]) == 3.75
+
+    # A later poll has no pending receipt to replay; the closed row/P&L stay
+    # exactly once after current_position was made flat by the caller.
+    asyncio.run(executor._check_fills_crosstrade())
+    with pg.cursor() as cur:
+        cur.execute("""
+            SELECT COUNT(*) FILTER (WHERE closed_at IS NULL), COUNT(*),
+                   current_position, total_pnl
+            FROM live_positions CROSS JOIN live_strategies
+            WHERE live_strategy_id=10 AND live_strategies.id=10
+            GROUP BY current_position, total_pnl
+        """)
+        later = cur.fetchone()
+    assert later == (0, 1, 0, 3.75)
