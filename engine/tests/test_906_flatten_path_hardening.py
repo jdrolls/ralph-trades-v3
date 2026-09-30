@@ -143,6 +143,7 @@ class _PendingHarness:
         self.cross_close_pages: list[tuple[int, str, str]] = []
         self.stuck_pages: list[tuple[int, str, int]] = []
         self.quarantines: list[tuple[int, str, bool]] = []
+        self.unconfirmed_entry_quarantines: list[tuple[int, str, int]] = []
         self.deadline_pages: list[tuple[int, str, str]] = []
         # Bind the REAL guard (it reads only self.strategies) so the production
         # collision logic is under test, not a reimplementation.
@@ -154,6 +155,7 @@ class _PendingHarness:
         self._quarantine_failed_flatten = ex_mod.StrategyExecutor._quarantine_failed_flatten.__get__(
             self, type(self),
         )
+        self._quarantine_unconfirmed_entry = self._record_unconfirmed_entry_quarantine
         self._is_cme_market_open = lambda **_kwargs: True
         # Workflow integration adds the stronger pre-close send-safety guard.
         # Keep this harness permissive so these tests isolate retry semantics.
@@ -172,6 +174,12 @@ class _PendingHarness:
 
     def _mark_order_discarded(self, order_db_id):
         self.discarded_ids.append(order_db_id)
+
+    def _record_unconfirmed_entry_quarantine(self, strategy, instrument, order_db_id):
+        if strategy.orphan_quarantined_at is None:
+            strategy.orphan_quarantined_at = datetime.utcnow()
+        self.unconfirmed_entry_quarantines.append((strategy.id, instrument, order_db_id))
+        return True
 
     async def _update_position_prices(self):
         return None
@@ -229,8 +237,8 @@ def _pending(strategy, *, order_db_id=777, instrument="MES.v.0"):
 # ---------------------------------------------------------------------------
 
 
-def test_post_session_flatten_success_resolves(monkeypatch):
-    """flatten_position returns True → order resolved (genuine path preserved)."""
+def test_post_session_verified_flatten_keeps_pending_without_entry_identity(monkeypatch):
+    """A verified flatten proves flatness, not the accepted entry's identity."""
     strategy = _Strategy(session=_Session(active=False))
     ct = _ScriptedCT([[_Pos()]], flatten_result=True)
     pending = _pending(strategy)
@@ -238,7 +246,9 @@ def test_post_session_flatten_success_resolves(monkeypatch):
     _run_check(harness, monkeypatch)
 
     assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")]
-    assert pending not in harness._pending_orders, "a successful flatten must resolve the order"
+    assert pending in harness._pending_orders
+    assert harness.unconfirmed_entry_quarantines == [(56, "MES.v.0", 777)]
+    assert strategy.orphan_quarantined_at is not None
 
 
 def test_post_session_flatten_false_keeps_pending(monkeypatch):
@@ -295,7 +305,8 @@ def test_post_session_unknown_flatten_sends_once_then_escalates(monkeypatch):
     # A later strict broker-flat read resolves the pending entry without another send.
     ct._last_out = []
     _run_check(harness, monkeypatch)
-    assert pending not in harness._pending_orders, "a successful flatten resolves the order"
+    assert pending in harness._pending_orders, "flatness alone does not resolve entry attribution"
+    assert harness.unconfirmed_entry_quarantines == [(56, "MES.v.0", 777)]
     assert harness._post_session_flatten_failures.get(56) is None, "counter cleared on success"
     assert len(ct.flatten_calls) == 1
 
@@ -337,9 +348,8 @@ def test_post_session_restart_quarantine_blocks_second_close(monkeypatch):
     assert pending in restarted._pending_orders
 
 
-def test_post_session_no_position_still_resolves(monkeypatch):
-    """No CT position (genuinely flat) → discard path preserved: no flatten, order
-    resolved. The bool gate must not alter the no-position branch."""
+def test_post_session_no_position_without_entry_identity_stays_quarantined(monkeypatch):
+    """A clean CT-flat snapshot cannot resolve the accepted webhook identity."""
     strategy = _Strategy(session=_Session(active=False))
     ct = _ScriptedCT([[]])  # valid-empty → post_session_ct_pos False
     pending = _pending(strategy)
@@ -347,7 +357,9 @@ def test_post_session_no_position_still_resolves(monkeypatch):
     _run_check(harness, monkeypatch)
 
     assert ct.flatten_calls == [], "no position → no flatten"
-    assert pending not in harness._pending_orders, "no-position path still resolves the order"
+    assert pending in harness._pending_orders
+    assert harness.unconfirmed_entry_quarantines == [(56, "MES.v.0", 777)]
+    assert strategy.orphan_quarantined_at is not None
 
 
 # ---------------------------------------------------------------------------
@@ -383,7 +395,8 @@ def test_single_owner_does_not_trip_collision_guard(monkeypatch):
 
     assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")], "single owner flattens normally"
     assert harness.cross_close_pages == [], "no page for a single-owner flatten"
-    assert pending not in harness._pending_orders
+    assert pending in harness._pending_orders
+    assert harness.unconfirmed_entry_quarantines == [(56, "MES.v.0", 777)]
 
 
 # ---------------------------------------------------------------------------
