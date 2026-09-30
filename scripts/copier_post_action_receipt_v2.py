@@ -9,7 +9,7 @@ success.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 import hashlib
 import hmac
@@ -98,7 +98,8 @@ class _AttemptBinding:
     native_pid: int
     native_process_start_ticks: int
     native_root_hwnd: int
-    action_receipt_sha256: str
+    native_session_id: int
+    action_receipt_sha256: str | None
     replay_id: str
     signature: str | None = None
 
@@ -171,6 +172,7 @@ def _binding_payload(receipt: PostActionReceiptV2) -> dict[str, object]:
         "native_pid": receipt.native_pid,
         "native_process_start_ticks": receipt.native_process_start_ticks,
         "native_root_hwnd": receipt.native_root_hwnd,
+        "native_session_id": receipt.native_session_id,
         "pre_action_observation_id": receipt.pre_action_observation_id,
         "protocol_version": PROTOCOL_VERSION,
         "replay_id": receipt.replay_id,
@@ -237,15 +239,22 @@ def _validate_binding(receipt: PostActionReceiptV2) -> None:
         _fail("nonce")
     if any(not _valid_digest(v) for v in (
         receipt.action_plan_digest, receipt.desired_topology_digest,
-        receipt.exclusion_attestation_digest, receipt.action_receipt_sha256,
+        receipt.exclusion_attestation_digest,
     )):
         _fail("digest")
+    if receipt.action_receipt_sha256 is None:
+        if (type(receipt) is not CopierPostActionUnknownV2
+                or receipt.reason is not PostActionUnknownReason.DISPATCH_OUTCOME_UNKNOWN):
+            _fail("action_receipt_digest")
+    elif not _valid_digest(receipt.action_receipt_sha256):
+        _fail("action_receipt_digest")
     if any(not _valid_token(v) for v in (
         receipt.observer_key_id, receipt.observer_id, receipt.observer_host, receipt.observer_session_id,
     )):
         _fail("observer_identity")
     if any(type(value) is not int or value < 1 for value in (
         receipt.native_pid, receipt.native_process_start_ticks, receipt.native_root_hwnd,
+        receipt.native_session_id,
     )):
         _fail("native_process_identity")
     if type(receipt) is CopierPostActionUnknownV2 and _utc(receipt.observed_at) is None:
@@ -281,6 +290,8 @@ def _validate_complete(receipt: CopierPostActionReceiptV2) -> None:
         _fail("capture_precedes_completion")
     if (capture_end - claim_at).total_seconds() > MAX_CLAIM_TO_CAPTURE_SECONDS:
         _fail("claim_capture_deadline")
+    if type(receipt.action_receipt_sha256) is not str or not _valid_digest(receipt.action_receipt_sha256):
+        _fail("action_receipt_digest")
     if type(receipt.other_followers) is not tuple or len(receipt.other_followers) > MAX_NON_TARGET_FOLLOWERS:
         _fail("follower_bounds")
     if any(type(row) is not NonTargetFollowerState or not _valid_digest(row.identity_hmac)
@@ -382,9 +393,10 @@ class HmacPostActionReceiptVerifier:
                expected_nonce: str, expected_action_plan_digest: str,
                expected_desired_topology_digest: str,
                expected_exclusion_attestation_digest: str,
-               expected_action_receipt_sha256: str,
+               expected_action_receipt_sha256: str | None,
+               expected_action_completed_at: datetime | None,
                expected_native_pid: int, expected_native_process_start_ticks: int,
-               expected_native_root_hwnd: int,
+               expected_native_root_hwnd: int, expected_native_session_id: int,
                expected_source_roster_count: int,
                expected_source_roster_digest: str) -> PostActionVerification:
         if type(receipt) is CopierPostActionReceiptV2:
@@ -404,6 +416,8 @@ class HmacPostActionReceiptVerifier:
             if (captured_at is None or captured_at > sample
                     or (sample - captured_at).total_seconds() > MAX_RECEIPT_AGE_SECONDS):
                 _fail("timestamp_window")
+            if sample >= claimed_at + timedelta(seconds=MAX_CLAIM_TO_CAPTURE_SECONDS):
+                _fail("claim_recovery_deadline")
         else:
             captured_at = _utc(receipt.observed_at)
             if (captured_at is None or captured_at > sample
@@ -418,28 +432,39 @@ class HmacPostActionReceiptVerifier:
                 or type(expected_native_pid) is not int or expected_native_pid < 1
                 or type(expected_native_process_start_ticks) is not int or expected_native_process_start_ticks < 1
                 or type(expected_native_root_hwnd) is not int or expected_native_root_hwnd < 1
+                or type(expected_native_session_id) is not int or expected_native_session_id < 1
                 or type(expected_source_roster_count) is not int
                 or not 1 <= expected_source_roster_count <= MAX_NON_TARGET_FOLLOWERS + 1
                 or not _valid_digest(expected_source_roster_digest)
-                or not _valid_digest(expected_action_receipt_sha256)
+                or (expected_action_receipt_sha256 is not None
+                    and not _valid_digest(expected_action_receipt_sha256))
                 or not _valid_digest(expected_action_plan_digest)
                 or not _valid_digest(expected_desired_topology_digest)
                 or not _valid_digest(expected_exclusion_attestation_digest)
                 or type(expected_nonce) is not str or _NONCE.fullmatch(expected_nonce) is None
                 or not _valid_token(expected_pre_action_observation_id)):
             _fail("expected_context")
+        if type(receipt) is CopierPostActionReceiptV2:
+            if (type(expected_action_receipt_sha256) is not str
+                    or type(expected_action_completed_at) is not datetime
+                    or _utc(expected_action_completed_at) != _utc(receipt.action_completed_at)):
+                _fail("executor_receipt_binding")
+        elif expected_action_completed_at is not None:
+            _fail("expected_context")
+        elif (receipt.action_receipt_sha256 is None) != (expected_action_receipt_sha256 is None):
+            _fail("executor_receipt_binding")
         if (receipt.durable_intent_id, receipt.execution_claim_id, receipt.pre_action_observation_id,
             receipt.grant_id, receipt.lease_id, receipt.lease_generation, receipt.nonce,
             receipt.action_plan_digest, receipt.desired_topology_digest,
             receipt.exclusion_attestation_digest, receipt.attempt_claimed_at,
             receipt.action_receipt_sha256, receipt.native_pid, receipt.native_process_start_ticks,
-            receipt.native_root_hwnd) != (
+            receipt.native_root_hwnd, receipt.native_session_id) != (
             expected_intent_id, expected_execution_claim_id, expected_pre_action_observation_id,
             expected_grant_id, expected_lease_id, expected_lease_generation, expected_nonce,
             expected_action_plan_digest, expected_desired_topology_digest,
             expected_exclusion_attestation_digest, expected_attempt_claimed_at,
             expected_action_receipt_sha256, expected_native_pid, expected_native_process_start_ticks,
-            expected_native_root_hwnd,
+            expected_native_root_hwnd, expected_native_session_id,
         ):
             _fail("attempt_binding")
         if type(receipt) is CopierPostActionReceiptV2 and (
