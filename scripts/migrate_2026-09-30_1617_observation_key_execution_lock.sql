@@ -115,6 +115,18 @@ BEGIN
      OR key_observer_host IS DISTINCT FROM o.observer_host
      OR key_observer_session_id IS DISTINCT FROM o.observer_session_id
      OR key_observation_source IS DISTINCT FROM o.observation_source THEN RETURN false; END IF;
+  -- The observer-key row may have waited behind an administrator's key
+  -- rotation. Recheck every wall-clock predicate after that final lock wait;
+  -- the values read above remain protected by their already-held row locks.
+  now_at := clock_timestamp();
+  IF g.expires_at IS NULL OR g.expires_at <= now_at
+     OR l.expires_at IS NULL OR l.expires_at <= now_at
+     OR o.observed_at IS NULL OR o.observed_at > now_at
+     OR o.observed_at < now_at - interval '10 seconds'
+     OR COALESCE(public.production_capability_risk_is_current(
+          i.risk_attestation_id, g.incident_id, g.grant_id, l.lease_id,
+          p_owner_id, g.scope_digest, i.source_intent_id, g.operation, g.scope), false) IS NOT TRUE
+     THEN RETURN false; END IF;
   RETURN true;
 END $$;
 

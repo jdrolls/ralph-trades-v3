@@ -156,6 +156,14 @@ pass 'fresh connection claims exact intent'
 REVALIDATE="SELECT public.production_capability_revalidate_copier_execution('11111111-1111-1111-1111-111111111111','55555555-5555-5555-5555-555555555555','owner-1','$OBS');"
 admin -c "UPDATE public.production_capability_kill_switch SET is_active=false WHERE singleton" >/dev/null
 [[ "$(cap -Atq -c "$REVALIDATE")" == t ]] || fail 'fixture execution fence was not initially valid'
+# Re-sign the same disposable fixture observation at the test start, so the
+# added multi-second lock timing cases exercise key-wait freshness instead of
+# accidentally aging out before the test enters the guard. Replication-role
+# bypass is confined to this throwaway database and preserves valid HMAC data.
+OBS_TIME="$(date -u +'%Y-%m-%dT%H:%M:%S.%6N+00:00')"
+SIG="$(observer_sig claim-a 11111111-1111-1111-1111-111111111111 "$OBS" replay-key-123456 "$OBS_TIME")"
+admin -c "SET session_replication_role=replica; UPDATE public.production_capability_copier_observations SET observed_at='$OBS_TIME'::timestamptz, observer_signature='$SIG' WHERE observation_id='$OBS'; SET session_replication_role=origin" >/dev/null
+[[ "$(cap -Atq -c "$REVALIDATE")" == t ]] || fail 'refreshed test fixture signature did not revalidate'
 PORT="$(docker port "$C" 5432/tcp | sed -E 's/.*:([0-9]+)$/\1/')"
 env -u PGOPTIONS \
   COPIER_OBSERVER_PG_DSN="host=127.0.0.1 port=$PORT dbname=$DB user=ralph_capability_login password=$CAP_LOGIN_PW" \

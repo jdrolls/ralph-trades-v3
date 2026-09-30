@@ -36,9 +36,12 @@ def _connections():
     return cap_dsn, admin_dsn
 
 
-def _store(dsn):
+def _store(dsn, application_name=None):
     return DurableCopierObservationStore(
-        lambda: psycopg2.connect(dsn, options="-c role=ralph_production_capability")
+        lambda: psycopg2.connect(
+            dsn, options="-c role=ralph_production_capability",
+            application_name=application_name,
+        )
     )
 
 
@@ -147,6 +150,107 @@ def test_execution_fence_holds_real_guard_rows_against_all_revocation_axes():
     )
     for label, update_sql, restore_sql in axes:
         _exercise_revocation_axis(store, admin_dsn, label, update_sql, restore_sql)
+
+
+def _run_behind_observer_key_lock(store, admin_dsn, application_name, release_after):
+    yielded = []
+    errors = []
+    with closing(psycopg2.connect(admin_dsn, application_name=application_name + "-holder")) as key_conn:
+        with key_conn.cursor() as cur:
+            cur.execute(
+                "SELECT key_id FROM public.production_capability_copier_observer_keys "
+                "WHERE key_id='observer-key-1' FOR UPDATE"
+            )
+        def revalidate():
+            try:
+                with store.execution_fence(INTENT, CLAIM, OWNER, OBSERVATION):
+                    yielded.append(True)
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=revalidate, daemon=True)
+        thread.start()
+        _wait_for_blocker(admin_dsn, application_name)
+        time.sleep(release_after)
+        key_conn.commit()
+        thread.join(2.0)
+        assert not thread.is_alive(), "revalidation remained blocked after observer-key lock release"
+    return yielded, errors
+
+
+def _assert_time_expiry_refused(store, admin_dsn, application_name, update_sql, restore_sql,
+                               release_after=0.48):
+    with closing(psycopg2.connect(admin_dsn)) as conn:
+        with conn, conn.cursor() as cur:
+            cur.execute(update_sql)
+    try:
+        yielded, errors = _run_behind_observer_key_lock(
+            store, admin_dsn, application_name, release_after
+        )
+        assert not yielded, "execution fence yielded after its time-sensitive guard expired while waiting"
+        assert len(errors) == 1 and isinstance(errors[0], RuntimeError), f"unexpected refusal: {errors!r}"
+    finally:
+        with closing(psycopg2.connect(admin_dsn)) as conn:
+            with conn, conn.cursor() as cur:
+                cur.execute(restore_sql)
+
+
+def test_execution_fence_rechecks_expiry_and_risk_after_waiting_for_observer_key():
+    cap_dsn, admin_dsn = _connections()
+    store = _store(cap_dsn, application_name="fence-delayed-expiry")
+
+    # The initial grant and lease checks happen before the final key lock. Test
+    # each expiry independently while the other row remains live. The 480ms
+    # key wait stays inside the adapter's 750ms local lock timeout.
+    _assert_time_expiry_refused(
+        store, admin_dsn, "fence-delayed-expiry",
+        "UPDATE public.production_capability_grants SET expires_at=clock_timestamp()+interval '350 milliseconds' "
+        "WHERE grant_id='22222222-2222-2222-2222-222222222222'",
+        "UPDATE public.production_capability_grants SET expires_at=clock_timestamp()+interval '5 minutes' "
+        "WHERE grant_id='22222222-2222-2222-2222-222222222222'",
+    )
+    _assert_time_expiry_refused(
+        store, admin_dsn, "fence-delayed-expiry",
+        "UPDATE public.production_capability_leases SET expires_at=clock_timestamp()+interval '350 milliseconds' "
+        "WHERE lease_id='33333333-3333-3333-3333-333333333333'",
+        "UPDATE public.production_capability_leases SET expires_at=clock_timestamp()+interval '4 minutes' "
+        "WHERE lease_id='33333333-3333-3333-3333-333333333333'",
+    )
+
+    # Likewise, risk evidence that is current at the pre-key check but ages
+    # past its 60-second bound while waiting must not authorize a yield.
+    with closing(psycopg2.connect(admin_dsn)) as conn:
+        with conn, conn.cursor() as cur:
+            cur.execute("SET LOCAL session_replication_role=replica")
+            cur.execute(
+                "UPDATE public.production_capability_leases SET acquired_at=clock_timestamp()-interval '65 seconds', "
+                "expires_at=clock_timestamp()+interval '3 minutes' "
+                "WHERE lease_id='33333333-3333-3333-3333-333333333333'; "
+                "UPDATE public.production_capability_risk_attestations SET observed_at=clock_timestamp()-interval '59.5 seconds' "
+                "WHERE risk_attestation_id='risk-1'"
+            )
+            cur.execute("SET LOCAL session_replication_role=origin")
+    try:
+        _assert_time_expiry_refused(
+            store, admin_dsn, "fence-delayed-expiry",
+            "UPDATE public.production_capability_leases SET expires_at=clock_timestamp()+interval '3 minutes' "
+            "WHERE lease_id='33333333-3333-3333-3333-333333333333'",
+            "UPDATE public.production_capability_leases SET expires_at=clock_timestamp()+interval '3 minutes' "
+            "WHERE lease_id='33333333-3333-3333-3333-333333333333'",
+            release_after=0.55,
+        )
+    finally:
+        with closing(psycopg2.connect(admin_dsn)) as conn:
+            with conn, conn.cursor() as cur:
+                cur.execute("SET LOCAL session_replication_role=replica")
+                cur.execute(
+                    "UPDATE public.production_capability_leases SET acquired_at=clock_timestamp()-interval '1 second', "
+                    "expires_at=clock_timestamp()+interval '4 minutes' "
+                    "WHERE lease_id='33333333-3333-3333-3333-333333333333'; "
+                    "UPDATE public.production_capability_risk_attestations SET observed_at=clock_timestamp() "
+                    "WHERE risk_attestation_id='risk-1'"
+                )
+                cur.execute("SET LOCAL session_replication_role=origin")
 
 
 def test_execution_fence_exception_rolls_back_and_releases_observer_key_lock():
