@@ -121,3 +121,8 @@ def test_native_roster_digest_is_attempt_scoped_stable_and_hides_account_names()
         durable_intent_id=INTENT, execution_claim_id=CLAIM, nonce="b" * 32,
     )
     assert "SimRalph" not in digest
+    with pytest.raises(native.NativeCaptureError):
+        native.native_roster_digest(
+            ["SimRalph-147", "Simé"], b"k" * 32,
+            durable_intent_id=INTENT, execution_claim_id=CLAIM, nonce="a" * 32,
+        )

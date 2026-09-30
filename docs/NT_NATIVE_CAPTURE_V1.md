@@ -13,8 +13,17 @@ booleans, and timestamps. It carries no UI labels, window strings, account
 names, exception text, or credentials. The source-roster digest is evidence
 from the pinned in-process observer's independently sampled native
 `Account.All` source set and its full WPF row-set comparison. The capture parser
-also requires the expected count and digest from separate trusted context; it
-does not treat a list hashed by the same payload as its own expected value.
+does not accept account names or a caller-provided expected roster. The guarded
+database function derives the initial attempt-context roster commitment only
+from this authenticated pre-action capture; any later terminal capture must
+match that immutable commitment. The standalone Python verifier separately
+requires expected values from its caller and never derives them from the same
+payload.
+The member tokens are HMAC-SHA256 values over a fixed domain tag, durable
+intent ID, execution claim ID, attempt nonce, and native account name; the
+canonical roster digest is SHA-256 over sorted member-token hex lines. This
+keeps the same account names comparable across captures for one claim while
+preventing stable cross-attempt account identifiers from being emitted.
 
 After verifying the signed capture against the locked current claim, exact
 reserved scope, pre-action observation, and fresh risk/grant/lease state, the

@@ -78,7 +78,8 @@ def native_roster_digest(native_names: tuple[str, ...] | list[str], secret: byte
     """
     if (type(secret) is not bytes or len(secret) != 32 or type(native_names) not in (tuple, list)
             or not 1 <= len(native_names) <= 1024
-            or any(type(name) is not str or not name for name in native_names)
+            or any(type(name) is not str or not name or not name.isascii()
+                   or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in name) for name in native_names)
             or len(set(native_names)) != len(native_names)
             or type(durable_intent_id) is not UUID or type(execution_claim_id) is not UUID
             or type(nonce) is not str or not _NONCE.fullmatch(nonce)):
