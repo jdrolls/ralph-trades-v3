@@ -9,6 +9,7 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'
+$failureStage='initial_identity'
 try {
  if (-not [Environment]::UserInteractive -or (Get-Process -Id $PID).SessionId -ne $ExpectedSessionId) { throw 'identity' }
  $target=Get-Process -Id $ExpectedProcessId -ErrorAction Stop
@@ -120,6 +121,7 @@ public static class RalphKnownErrorNative {
    $bytes=[Text.Encoding]::UTF8.GetBytes('app-ui-unknown-v1:' + $text)
    return ([BitConverter]::ToString($hmac.ComputeHash($bytes))).Replace('-','').ToLowerInvariant()
  }
+ $failureStage='window_inventory'
  $nativeWindows=@([RalphKnownErrorNative]::Enumerate([uint32]$ExpectedProcessId))
  if ($nativeWindows.Count -lt 1 -or $nativeWindows.Count -gt 256) { throw 'window_count_bound' }
  $records=New-Object 'System.Collections.Generic.List[object]'
@@ -167,6 +169,7 @@ public static class RalphKnownErrorNative {
  $walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker
  $outputWindows=New-Object 'System.Collections.Generic.List[object]'
  $errorWindowCount=0
+ $failureStage='error_inspection'
  foreach ($record in $records) {
    $isScope=($scopeVerified -and (HwndValue $record.hwnd) -eq (HwndValue $scopeRecord.hwnd))
    $ownerProven=$false
@@ -250,23 +253,29 @@ public static class RalphKnownErrorNative {
  $candidateMetadata=$null; $candidateRecord=$null; $candidateRawTitle=$null
  $candidateRawNativeClass=$null; $candidateRawUiaClass=$null; $candidateRawUiaName=$null
  if ($PSBoundParameters.ContainsKey('CandidateWindowHandle')) {
+   $failureStage='candidate_native_identity'
    $candidateHwnd=[IntPtr]$CandidateWindowHandle
    [uint32]$candidatePid=0; [void][RalphKnownErrorNative]::GetWindowThreadProcessId($candidateHwnd,[ref]$candidatePid)
    if ($candidatePid -ne $ExpectedProcessId -or -not [RalphKnownErrorNative]::IsWindow($candidateHwnd) -or
        -not [RalphKnownErrorNative]::IsWindowVisible($candidateHwnd)) { throw 'candidate_window_identity' }
+   $failureStage='candidate_uia_identity'
    $candidateElement=[System.Windows.Automation.AutomationElement]::FromHandle($candidateHwnd)
    if (-not $candidateElement -or $candidateElement.Current.ProcessId -ne $ExpectedProcessId -or
        $candidateElement.Current.ControlType -ne [System.Windows.Automation.ControlType]::Window -or
        [long]([uint32]($candidateElement.Current.NativeWindowHandle -band 0xFFFFFFFFL)) -ne $CandidateWindowHandle) {
      throw 'candidate_uia_identity'
    }
+   $failureStage='candidate_title_read'
    $candidateRawTitle=Read-NativeTitle $candidateHwnd
-   $candidateRawNativeClass=Read-NativeClass $candidateHwnd
    $candidateRawUiaName=[string]$candidateElement.Current.Name
+   if ($candidateRawUiaName.Length -gt 256) { throw 'candidate_metadata_bound' }
+   $failureStage='candidate_class_read'
+   $candidateRawNativeClass=Read-NativeClass $candidateHwnd
    $candidateRawUiaClass=[string]$candidateElement.Current.ClassName
-   if ($candidateRawUiaName.Length -gt 256 -or $candidateRawUiaClass.Length -gt 256) { throw 'candidate_metadata_bound' }
+   if ($candidateRawUiaClass.Length -gt 256) { throw 'candidate_metadata_bound' }
    $candidateUiaNameLength=$candidateRawUiaName.Length
    $candidateUiaNameTitleForm=Fixed-TitleFormOnly $candidateRawUiaName
+   $failureStage='candidate_tree'
    $candidateRootRuntime=RuntimeIdKey $candidateElement
    $candidateApexCount=0; $candidateApexOwnedTabCount=0
    $compactTitleTextCount=0; $spacedTitleTextCount=0; $candidateNodes=0
@@ -279,12 +288,15 @@ public static class RalphKnownErrorNative {
      if ($candidateStarted.Elapsed.TotalSeconds -gt 4 -or $candidateNodes -ge 256) { throw 'candidate_tree_bound' }
      $node=$candidateQueue.Dequeue(); $candidateNodes++
      if ($node.Current.ProcessId -ne $ExpectedProcessId) { throw 'candidate_foreign_control' }
+     $failureStage='candidate_tree_text_bound'
      $nodeClass=[string]$node.Current.ClassName; $nodeName=[string]$node.Current.Name
      if ($nodeClass.Length -gt 256 -or $nodeName.Length -gt 256) { throw 'candidate_text_bound' }
+     $failureStage='candidate_tree'
      if ($nodeClass -ceq 'ApexCopierTab') {
        $candidateApexCount++
        $cursor=$node; $ownsTabItem=$false; $reachesCandidateRoot=$false
        $ancestorSeen=@{}; $ancestorSeen[(RuntimeIdKey $node)]=$true
+       $failureStage='candidate_parent'
        for ($depth=0; $depth -lt 64 -and $cursor; $depth++) {
          $cursor=$candidateWalker.GetParent($cursor)
          if (-not $cursor) { break }
@@ -296,12 +308,14 @@ public static class RalphKnownErrorNative {
          if ($cursor.Current.ControlType -eq [System.Windows.Automation.ControlType]::TabItem) { $ownsTabItem=$true }
        }
        if (-not $reachesCandidateRoot) { throw 'candidate_parent_bound' }
+       $failureStage='candidate_tree'
        if ($ownsTabItem -and $reachesCandidateRoot) { $candidateApexOwnedTabCount++ }
      }
      if ($node.Current.ControlType -eq [System.Windows.Automation.ControlType]::Text) {
        if ($nodeName -ceq 'ApexCopierv10.7.3') { $compactTitleTextCount++ }
        if ($nodeName -ceq 'Apex Copier v10.7.3') { $spacedTitleTextCount++ }
      }
+     $failureStage='candidate_tree'
      $child=$candidateWalker.GetFirstChild($node); $candidateSiblings=0
      while ($child) {
        $candidateSiblings++
@@ -314,6 +328,7 @@ public static class RalphKnownErrorNative {
      }
    }
    if ($candidateApexCount -gt 128) { throw 'candidate_apex_bound' }
+   $failureStage='candidate_class_read'
    $candidateOwner=[RalphKnownErrorNative]::GetWindow($candidateHwnd,[RalphKnownErrorNative]::GW_OWNER)
    $candidateOwnerPresent=($candidateOwner -ne [IntPtr]::Zero); $candidateOwnerSameProcess=$false
    if ($candidateOwnerPresent) {
@@ -344,6 +359,7 @@ public static class RalphKnownErrorNative {
    }
    $candidateRecord=[pscustomobject]@{hwnd=$candidateHwnd;element=$candidateElement;runtime_id=$candidateRootRuntime}
  }
+ $failureStage='final_identity'
  if ($outputWindows.Count -ne $nativeWindows.Count) { throw 'window_inventory_incomplete' }
  $freshTarget=Get-Process -Id $ExpectedProcessId -ErrorAction Stop
  if ($freshTarget.ProcessName -cne 'NinjaTrader' -or $freshTarget.SessionId -ne $ExpectedSessionId -or
@@ -392,6 +408,7 @@ public static class RalphKnownErrorNative {
    [uint32]$checkPid=0; [void][RalphKnownErrorNative]::GetWindowThreadProcessId($check.hwnd,[ref]$checkPid)
    if ($checkPid -ne $ExpectedProcessId -or -not [RalphKnownErrorNative]::IsWindowVisible($check.hwnd)) { throw 'window_changed' }
  }
+ $failureStage='output'
  $result=[ordered]@{
    version=1; status='bounded_read_only_inspection'; authoritative=$false; complete=$false
    process_id=$ExpectedProcessId; session_id=$ExpectedSessionId; process_start_ticks=$ExpectedStartTicks
@@ -409,6 +426,10 @@ public static class RalphKnownErrorNative {
  if ([Text.Encoding]::UTF8.GetByteCount($json) -gt 131072) { throw 'output_bound' }
  [Console]::OutputEncoding=New-Object Text.UTF8Encoding($false); [Console]::Out.Write($json)
 } catch {
- [Console]::Error.Write('known_nt_error_inspection_failed')
+ $allowedStages=@('initial_identity','window_inventory','error_inspection','candidate_native_identity',
+   'candidate_uia_identity','candidate_title_read','candidate_class_read','candidate_tree',
+   'candidate_tree_text_bound','candidate_parent','final_identity','output')
+ if ($failureStage -notin $allowedStages) { $failureStage='initial_identity' }
+ [Console]::Error.Write('known_nt_error_inspection_failed:' + $failureStage)
  exit 1
 }

@@ -28,6 +28,20 @@ KNOWN_MESSAGE = re.compile(
     r"Order can be placed by administrators only"
     r"(?:\r\naffected Order: Buy 2 Market)?$"
 )
+FAILURE_STAGE_CODES = {
+    b"known_nt_error_inspection_failed:initial_identity": "child_stage_initial_identity",
+    b"known_nt_error_inspection_failed:window_inventory": "child_stage_window_inventory",
+    b"known_nt_error_inspection_failed:error_inspection": "child_stage_error_inspection",
+    b"known_nt_error_inspection_failed:candidate_native_identity": "child_stage_candidate_native_identity",
+    b"known_nt_error_inspection_failed:candidate_uia_identity": "child_stage_candidate_uia_identity",
+    b"known_nt_error_inspection_failed:candidate_title_read": "child_stage_candidate_title_read",
+    b"known_nt_error_inspection_failed:candidate_class_read": "child_stage_candidate_class_read",
+    b"known_nt_error_inspection_failed:candidate_tree": "child_stage_candidate_tree",
+    b"known_nt_error_inspection_failed:candidate_tree_text_bound": "child_stage_candidate_tree_text_bound",
+    b"known_nt_error_inspection_failed:candidate_parent": "child_stage_candidate_parent",
+    b"known_nt_error_inspection_failed:final_identity": "child_stage_final_identity",
+    b"known_nt_error_inspection_failed:output": "child_stage_output",
+}
 
 
 def classify_known_message(message: str) -> tuple[str, str | None]:
@@ -88,7 +102,10 @@ def read_child(*identity: object, candidate_window_handle: int | None = None) ->
     if out.is_alive() or err.is_alive() or not output or len(output[0]) > MAX_BYTES:
         raise KnownErrorInspectionError("child_output_bound")
     if child.returncode or (error and error[0]):
-        raise KnownErrorInspectionError("child_failure")
+        stage_code = None
+        if child.returncode and not output[0] and error and len(error[0]) <= MAX_DIAGNOSTIC_BYTES:
+            stage_code = FAILURE_STAGE_CODES.get(error[0])
+        raise KnownErrorInspectionError(stage_code or "child_failure")
     return output[0]
 
 

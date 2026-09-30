@@ -1,5 +1,6 @@
 """Hermetic tests for fixed, read-only NinjaTrader error observation."""
 from datetime import datetime, timezone
+from io import BytesIO
 import json
 from pathlib import Path
 import re
@@ -114,6 +115,67 @@ def test_exact_known_message_shape_and_bounded_near_miss_rejection():
     )
     for message in near_misses:
         assert observer.classify_known_message(message) == ('unknown', None)
+
+
+@pytest.mark.parametrize(('stderr', 'returncode', 'stdout', 'expected'), [
+    (b'known_nt_error_inspection_failed:candidate_tree', 1, b'', 'child_stage_candidate_tree'),
+    (b'known_nt_error_inspection_failed:candidate_parent', 1, b'', 'child_stage_candidate_parent'),
+    (b'private account text', 1, b'', 'child_failure'),
+    (b'known_nt_error_inspection_failed:private', 1, b'', 'child_failure'),
+    (b'known_nt_error_inspection_failed:candidate_tree\n', 1, b'', 'child_failure'),
+    (b' known_nt_error_inspection_failed:candidate_tree', 1, b'', 'child_failure'),
+    (b'known_nt_error_inspection_failed:candidate_tree ', 1, b'', 'child_failure'),
+    (b'known_nt_error_inspection_failed:candidate_tree\xff', 1, b'', 'child_failure'),
+    (b'known_nt_error_inspection_failed:candidate_tree:private', 1, b'', 'child_failure'),
+    (b'known_nt_error_inspection_failed:candidate_tree', 1, b'unexpected stdout', 'child_failure'),
+    (b'known_nt_error_inspection_failed:candidate_tree', 0, b'', 'child_failure'),
+])
+def test_child_failure_stage_accepts_only_exact_fixed_ascii_stderr(monkeypatch, stderr, returncode, stdout, expected):
+    class Child:
+        def __init__(self):
+            self.stdout = BytesIO(stdout)
+            self.stderr = BytesIO(stderr)
+            self.returncode = returncode
+        def wait(self, timeout=None):
+            return self.returncode
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(observer.subprocess, 'Popen', lambda *args, **kwargs: Child())
+    with pytest.raises(observer.KnownErrorInspectionError) as caught:
+        observer.read_child(*IDENTITY)
+    assert caught.value.code == expected
+    assert stderr.decode('utf-8', 'replace') not in str(caught.value)
+
+
+def test_child_failure_stage_map_is_closed_and_recorder_preserves_only_fixed_codes():
+    from inspect_copier_structure import PassiveInspectionError
+    expected_stages = {
+        'initial_identity', 'window_inventory', 'error_inspection', 'candidate_native_identity',
+        'candidate_uia_identity', 'candidate_title_read', 'candidate_class_read', 'candidate_tree',
+        'candidate_tree_text_bound', 'candidate_parent', 'final_identity', 'output',
+    }
+    assert observer.FAILURE_STAGE_CODES
+    assert {token.rsplit(b':', 1)[1].decode('ascii') for token in observer.FAILURE_STAGE_CODES} == expected_stages
+    assert all(value.startswith('child_stage_') for value in observer.FAILURE_STAGE_CODES.values())
+    assert len(set(observer.FAILURE_STAGE_CODES.values())) == len(observer.FAILURE_STAGE_CODES)
+    for code in observer.FAILURE_STAGE_CODES.values():
+        assert PassiveInspectionError(code).code == code
+    assert PassiveInspectionError('child_stage_private_text').code == 'child_failure'
+
+
+def test_powershell_failure_output_uses_only_fixed_stage_enums():
+    source = observer.CHILD.read_text()
+    stages = ('initial_identity', 'window_inventory', 'error_inspection',
+              'candidate_native_identity', 'candidate_uia_identity', 'candidate_title_read',
+              'candidate_class_read', 'candidate_tree', 'candidate_tree_text_bound',
+              'candidate_parent', 'final_identity', 'output')
+    catch = source.split('} catch {')[-1]
+    for stage in stages:
+        assert f"'{stage}'" in catch
+        assert f"$failureStage='{stage}'" in source
+    assert "known_nt_error_inspection_failed:' + $failureStage" in catch
+    assert '$_.Exception' not in catch and '$_.ToString()' not in catch
 
 
 def test_error_passed_as_bootstrap_root_keeps_modal_even_if_apex_scope_is_resolved():
