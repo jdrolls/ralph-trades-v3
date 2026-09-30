@@ -19,7 +19,7 @@ def request(**changes):
         "request_id": "123e4567-e89b-12d3-a456-426614174000", "operation": m.OPERATION, "host": m.HOST,
         "machine_hostname": m.HOST,
         "user_sid": "S-1-5-21-1", "nt_pid": 42, "session_id": 7,
-        "process_start_ticks": 99, "ref": "e" * 40, "artifact_sha": "a" * 64,
+        "process_start_ticks": 99, "ref": "e" * 40, "artifact_sha": m.EXPECTED_ARTIFACT_SHA,
         "version": m.EXPECTED_VERSION, "staged_source_path": m.STAGED_SOURCE,
         "market_closed_approval": "owner-closed",
         "source_path": m.NATIVE_SOURCE, "old_source_sha": "b" * 64,
@@ -53,13 +53,22 @@ class Client:
     def get_account_detail(self, name, *, raise_on_degraded): return {"connectionStatus": "Connected"}
     def get_positions(self, account_name, *, raise_on_degraded): return []
     def get_orders(self, account_name, *, raise_on_degraded): return []
+    def read_full_snapshot(self, *, raise_on_degraded):
+        return {"success": True, "type": "snapshot", "epoch": 200000,
+                "accounts": [{"account": {"id": i, "name": n, "type": "NinjaTrader.Cbi.Account",
+                    "status": "Enabled", "connectionStatus": "Connected", "isAccountFlat": True}, "positions": []}
+                    for i, n in ((1, "Apex-1"), (2, "Apex-2"))]}
+    def get_all_orders(self, *, raise_on_degraded): return {"success": True, "count": 0, "orders": []}
 
 
 def test_native_reader_requires_exact_empty_native_lists():
     grant = m.validate_grant(request(), secret=SECRET, now=200)
     assert len(m.NativeRiskReader(Client(), clock=lambda: 200).read(grant)["accounts"]) == 2
     class Unsafe(Client):
-        def get_positions(self, account_id, *, raise_on_degraded): return [{"unknown": True}]
+        def read_full_snapshot(self, *, raise_on_degraded):
+            value = super().read_full_snapshot(raise_on_degraded=raise_on_degraded)
+            value["accounts"][0]["positions"] = [{"unknown": True}]
+            return value
     with pytest.raises(m.PolicyError):
         m.NativeRiskReader(Unsafe(), clock=lambda: 200).read(grant)
 
@@ -70,23 +79,42 @@ class Journal(m.AppendOnlyJournal):
 
 class Session:
     def __init__(self, grant): self.calls = []
-    def action(self, name, callback):
-        self.calls.append(name)
+    def action(self, callback):
+        self.calls.append("action")
         return callback()
 
 
+class Recorder:
+    def __init__(self, evidence=None):
+        self.evidence = evidence
+        self.session = Session(None)
+    def __enter__(self): return self.session
+    def __exit__(self, *exc):
+        if self.evidence is None: self.evidence = {"scrub_verdict": "clean", "recording_sha256": "a" * 64, "evidence_hmac_sha256": "b" * 64}
+        return False
+
+
 class Backend:
-    def __init__(self): self.calls = []
-    def __getattr__(self, name):
-        def call(scope):
-            self.calls.append(name)
-            return True if name == "compile" else ({"verified": True} if name == "verify" else None)
-        return call
+    def __init__(self, *, compile_error=False): self.calls = []; self.compile_error = compile_error
+    def preflight(self, scope): self.calls.append("preflight")
+    def backup(self, scope): self.calls.append("backup")
+    def migrate_auth(self, scope): self.calls.append("migrate_auth")
+    def replace_source(self, scope): self.calls.append("replace_source")
+    def compile(self, scope, session):
+        def effect():
+            self.calls.append("compile")
+            if self.compile_error: raise RuntimeError("compile")
+        return session.action(effect)
+    def restore_old_source(self, scope): self.calls.append("restore_old_source")
+    def close(self, scope, session): return session.action(lambda: self.calls.append("close"))
+    def assert_closed(self, target): self.calls.append("assert_closed")
+    def launch(self, scope): self.calls.append("launch")
+    def verify(self, scope): self.calls.append("verify"); return {"verified": True, "pid": 43}
 
 
 class Risk:
     def read(self, scope, *, raise_on_degraded=True):
-        return {"accounts": [{"name": n, "positions": [], "orders": []} for n in scope.native_accounts]}
+        return {"accounts": [{"name": n, "positions": [], "orders": []} for n in scope.native_accounts], "read_started": 200, "observed_at": 200}
 
 
 def test_end_to_end_claims_before_mutation_and_is_one_shot(tmp_path):
@@ -94,13 +122,14 @@ def test_end_to_end_claims_before_mutation_and_is_one_shot(tmp_path):
     path = tmp_path / "journal.jsonl"
     backend, sessions = Backend(), []
     out = m.execute_maintenance(grant, secret=SECRET, journal=Journal(path), backend=backend,
-            risk_gate=Risk(), recorded_session_factory=lambda g: (sessions.append(Session(g)) or sessions[-1]), clock=lambda: 200, kill_switch=lambda: False)
-    assert out == {"verified": True}
+            risk_gate=Risk(), recorded_session_factory=lambda g: Recorder(), clock=lambda: 200, kill_switch=lambda: False)
+    assert out["result"] == "loaded"
     assert json.loads(path.read_text().splitlines()[0])["event"] == "claim"
-    assert backend.calls == ["preflight", "backup", "migrate_auth", "replace_source", "compile", "close", "launch", "verify"]
+    assert backend.calls[:6] == ["preflight", "backup", "migrate_auth", "replace_source", "compile", "close"]
+    assert backend.calls[6:8] == ["assert_closed", "launch"]
     with pytest.raises(m.PolicyError):
         m.execute_maintenance(grant, secret=SECRET, journal=Journal(path), backend=backend,
-            risk_gate=Risk(), recorded_session_factory=lambda g: Session(g), clock=lambda: 200, kill_switch=lambda: False)
+            risk_gate=Risk(), recorded_session_factory=lambda g: Recorder(), clock=lambda: 200, kill_switch=lambda: False)
 
 
 def test_claim_is_atomic_under_concurrency_and_has_stable_metadata(tmp_path):
@@ -150,3 +179,81 @@ def test_journal_write_failure_leaves_claim_nonreplayable(tmp_path, monkeypatch)
         journal.claim(grant)
     with pytest.raises(m.PolicyError):
         journal.claim(grant)
+
+
+def test_expiry_during_risk_read_has_no_backend_effect(tmp_path):
+    grant = request()
+    backend = Backend()
+    now = [200]
+    class ExpiringRisk(Risk):
+        def read(self, scope, *, raise_on_degraded=True):
+            now[0] = 600
+            return super().read(scope, raise_on_degraded=raise_on_degraded)
+    with pytest.raises(m.MaintenanceUnknown):
+        m.execute_maintenance(grant, secret=SECRET, journal=Journal(tmp_path / "j"), backend=backend,
+            risk_gate=ExpiringRisk(), recorded_session_factory=lambda g: Recorder(), clock=lambda: now[0], kill_switch=lambda: False)
+    assert backend.calls == []
+
+
+def test_compile_failure_restores_without_close_or_launch(tmp_path):
+    backend = Backend(compile_error=True)
+    with pytest.raises(m.MaintenanceUnknown):
+        m.execute_maintenance(request(), secret=SECRET, journal=Journal(tmp_path / "j"), backend=backend,
+            risk_gate=Risk(), recorded_session_factory=lambda g: Recorder(), clock=lambda: 200, kill_switch=lambda: False)
+    assert "restore_old_source" in backend.calls
+    assert "close" not in backend.calls and "launch" not in backend.calls
+
+
+def test_failed_recording_evidence_is_unknown_after_effects(tmp_path):
+    backend = Backend()
+    with pytest.raises(m.MaintenanceUnknown):
+        m.execute_maintenance(request(), secret=SECRET, journal=Journal(tmp_path / "j"), backend=backend,
+            risk_gate=Risk(), recorded_session_factory=lambda g: Recorder({"scrub_verdict": "not_clean"}), clock=lambda: 200, kill_switch=lambda: False)
+    assert "launch" in backend.calls
+
+
+def test_missing_granted_account_fails_before_effects(tmp_path):
+    backend = Backend()
+    class IncompleteRisk(Risk):
+        def read(self, scope, *, raise_on_degraded=True):
+            value = super().read(scope, raise_on_degraded=raise_on_degraded)
+            value["accounts"] = value["accounts"][:-1]
+            return value
+    with pytest.raises(m.MaintenanceUnknown):
+        m.execute_maintenance(request(), secret=SECRET, journal=Journal(tmp_path / "j"), backend=backend,
+            risk_gate=IncompleteRisk(), recorded_session_factory=lambda g: Recorder(), clock=lambda: 200, kill_switch=lambda: False)
+    assert backend.calls == []
+
+
+def test_real_computer_use_recorder_context_finalizes_clean(tmp_path):
+    sys.path.insert(0, str(Path(__file__).parents[1] / "ninjatrader-console"))
+    from nt_ui_lease import AGENT_OWNED
+    from record_computer_use import ComputerUseRecorder
+
+    class Lease:
+        def __init__(self): self.generation = 1
+        def acquire(self, owner): return {"generation": self.generation}
+        def status(self): return {"state": AGENT_OWNED, "generation": self.generation}
+        def heartbeat(self, generation): assert generation == self.generation
+        def release(self, generation): assert generation == self.generation
+
+    class Handle:
+        def __init__(self): self.alive = True
+        def is_alive(self): return self.alive
+        def stop(self): self.alive = False
+
+    class Capture:
+        def start(self, path):
+            path.write_bytes(b"recorded computer use")
+            return Handle()
+
+    artifacts = {}
+    for name in ("metadata", "logs", "ocr_text"):
+        path = tmp_path / name
+        path.write_text("safe evidence")
+        artifacts[name] = [str(path)]
+    recorder = ComputerUseRecorder(tmp_path / "evidence", Lease(), Capture(), [r"SECRET=[^ ]+"])
+    with recorder.session("incident-1977", "session-1", artifacts, True, heartbeat_interval=0.05) as session:
+        session.action(lambda: True)
+    assert session.evidence["scrub_verdict"] == "clean"
+    assert len(session.evidence["recording_sha256"]) == 64

@@ -28,6 +28,7 @@ from nt_heartbeat_maintenance import (  # noqa: E402
     _risk_clear,
     backend_scope,
     execute_maintenance,
+    MaintenanceUnknown,
     validate_grant,
 )
 from nt_heartbeat_native_read import NativeCrossTradeReader  # noqa: E402
@@ -181,6 +182,14 @@ def _recorded_session_factory(lease: LeaseStore, evidence_root: pathlib.Path):
     return factory
 
 
+def _assert_lease_free(lease):
+    # Read the validated state without status(), which can create or suspend
+    # a lease. The mandatory session rechecks atomically when acquiring it.
+    state = lease._read()
+    if state.get("state") != "FREE" or state.get("rdp_latched") is not False or lease.probe.human_input_fresh():
+        raise PolicyError("shared console lease is not free")
+
+
 def _runtime(config: Mapping[str, bool]):
     _assert_fixed_roots()
     if os.name != "nt":
@@ -196,8 +205,7 @@ def _runtime(config: Mapping[str, bool]):
         probe.assert_protected_root(str(protected))
     lease = LeaseStore(DEFAULT_ROOT)
     assert_console_ready(lease)
-    if lease.status().get("state") != "FREE" or lease.status().get("rdp_latched") is not False:
-        raise PolicyError("shared console lease is not free")
+    _assert_lease_free(lease)
     client = NativeCrossTradeReader(secret_key=_load_cross_trade_key())
     risk = NativeRiskReader(client)
     backend = build_backend(probe)
@@ -225,12 +233,12 @@ def run(command: str) -> int:
             probe.assert_protected_root(str(protected))
         lease = LeaseStore(DEFAULT_ROOT)
         assert_console_ready(lease)
-        if lease.status().get("state") != "FREE" or lease.status().get("rdp_latched") is not False:
-            raise PolicyError("shared console lease is not free")
+        _assert_lease_free(lease)
         risk = NativeRiskReader(NativeCrossTradeReader(secret_key=_load_cross_trade_key()))
         _risk_clear(grant, risk.read(grant, raise_on_degraded=True), time.time())
         backend = build_backend(probe)
         backend.preflight(backend_scope(grant))
+        ScreenshotCapture(interval=0.5, stimulus="rustdesk", startup_timeout=10)
         print(json.dumps({"ready": True, "enabled": config["enabled"], "kill_switch_active": config["kill_switch_active"]}, sort_keys=True))
         return 0
     if command != "execute":
@@ -242,6 +250,8 @@ def run(command: str) -> int:
     initial_config = dict(config)
     def kill_switch():
         try:
+            backend.p.assert_protected_root(str(CONFIG_PATH))
+            _validate_code_manifest(grant)
             current = _load_config()
         except Exception:
             return True
@@ -260,7 +270,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return run(args.command)
-    except (PolicyError, RecordingError, DeployError, LeaseError, OSError, ValueError):
+    except Exception:
         print("ERROR: HEARTBEAT_MAINTENANCE_REFUSED", file=sys.stderr)
         return 2
 

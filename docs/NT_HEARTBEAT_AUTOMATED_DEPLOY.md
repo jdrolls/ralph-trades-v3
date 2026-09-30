@@ -2,8 +2,8 @@
 
 `run_nt_heartbeat_maintenance.py` is the attended, on-demand entrypoint for
 the reviewed heartbeat AddOn maintenance seam. It is a fixed adapter for
-`nt-windows`; it is not a general command runner, deploy trigger, or scheduled
-job. No timer, service, cron entry, installer, or autodeploy hook is provided.
+`nt-windows`; it adds a **new manual deployment entrypoint** and is not a general command runner or scheduled
+job. This deploy-trigger change requires the dedicated general and security reviews. No timer, service, cron entry, installer, or autodeploy hook is provided.
 
 The host must be the active NinjaTrader Windows console. The entrypoint refuses
 to run on another operating system, over a non-console session, or while the
@@ -67,8 +67,8 @@ The entrypoint first validates the fixed request, owner and CrossTrade keys,
 release manifest, config, and protected roots. It then performs a real
 read-only backend preflight, console/lease readiness check, and native risk
 read. The native risk reader performs strict authenticated reads: the
-complete `/accounts` inventory, two full `/accounts/snapshot` reads bracketing
-the active `/orders?activeOnly=true` read, exact account identity/status, and
+complete `/accounts` inventory, two full `/accounts/snapshot` reads, each followed by
+an active `/orders?activeOnly=true` read, bracketed by inventories, exact account identity/status, and
 zero native positions and active orders. Any timeout, degraded response,
 coverage mismatch, account-set change, stale response, or CrossTrade offline
 state fails closed. An empty collection is accepted only from a confirmed HTTP
@@ -91,3 +91,15 @@ the kill-switch callback rereads the protected configuration at every policy
 fence. A changed, missing, malformed, or newly armed config stops the path;
 the cached startup value cannot keep an operation alive after an owner stop
 request.
+
+## Packaging and authority boundaries
+
+From a clean checkout after merging, run `python3 scripts/package_nt_heartbeat_maintenance.py --ref <full-merged-main-SHA> --output /private/new-directory/ralph-nt-heartbeat-maintenance.zip`. It reads only the eight allowlisted Git objects and refuses overwrites. Extract its fixed `bundle/` directory under the protected maintenance root; compare the ZIP hash against the locally retained packaging receipt. Provision ACLs for SYSTEM, Administrators, and the exact NinjaTrader user only, including inherited child ACLs. The executable Python environment and its native dependencies must be trusted/provisioned separately. Neither the packager nor the executor installs a task, grants authority, or activates itself.
+
+This dedicated capability does not enable the generic incident lifecycle executor or change its database kill switch. It introduces no production database write. The owner-issued request explicitly attests firm, copier, slippage, and market-closed approval for the exact host/account set and expires within 15 minutes. Those signed approvals are operator evidence, not automatically verified firm rules or a market calendar. The native snapshots prove connected, empty NinjaTrader state observed twice; they are sequential and do not establish atomic broker-side state or independent broker data freshness. Any unexpected native state blocks execution.
+
+The compile input digest covers every `.cs` file under `Custom`, excluding the heartbeat file whose old and new hashes are separately pinned; it does not claim to attest all external compiler dependencies. Semantic UIA Compile replaces keyboard F5 injection so synthetic input cannot mask or trigger the human takeover monitor. Unknown/ambiguous selectors or modals fail closed. No real Windows compile/restart drill has yet been completed with this path.
+
+A failed compile restores only the exact protected source backup if the lease and risk gates still permit it. It never automatically recompiles, restarts, kills NT, clears a human/RDP latch, or retries a consumed request. Any ambiguous outcome remains UNKNOWN for reconciliation, even if a new process appeared. Recording finalization and a clean scrub verdict are required before a success journal entry.
+
+Issue #1977 remains open until the live closed-market deployment succeeds, heartbeat and fills loaded checks pass, and an open-market sample demonstrates advancing QM ticks with no fleet-burst capacity drops. Build, review, staging, and a synthetic test are not those live receipts.

@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "ninjatrader-console"))
+import nt_heartbeat_deploy_windows as deploy
 from nt_heartbeat_deploy_windows import (ACTIVE, BACKUP, DLL, EXE, STAGED,
                                          Backend, DeployError, Scope)
 
@@ -39,6 +40,7 @@ class Probe:
     def set_user_env(self, name, value): self.env[name] = value
     def write_receipt(self, path, receipt): self.receipt = dict(receipt)
     def processes(self): return list(self.proc)
+    def identity(self): return {"machine_hostname": "NINJATRADER-JDR", "user_sid": "S-1-5-21"}
     def launch(self, executable, *, user_sid, session): self.actions.append(("launch", executable, user_sid, session))
     def now(self): return self.t
     def sleep(self, seconds): self.t += seconds
@@ -49,8 +51,13 @@ class Probe:
 class UI:
     def __init__(self): self.calls = []
     def action(self, callback): self.calls.append("action"); return callback()
+    def prepare_actions(self): return ["open_new", "open_editor", "compile"]
     def ui_action(self, name): self.calls.append(name); return True
     def ui_close_owned_window(self): self.calls.append("close"); return True
+    def assert_compile_clean(self):
+        self.calls.append("compile-clean")
+        if getattr(self, "compile_errors", False): raise DeployError("compile errors")
+        return True
 
 
 def scope(p):
@@ -88,18 +95,20 @@ def test_reparse_ancestor_and_source_takeover_abort():
 
 
 def test_compile_requires_one_action_each_and_detects_failure():
-    p = Probe(); b, s = ready(p); b.replace_source(s); ui = UI()
+    p = Probe(); b, s = ready(p); b.replace_source(s); ui = UI(); b.ui = ui
     p.mtimes[DLL] = 2
     # A probe simulates the compiler result only after the F5 callback.
     old = ui.ui_action
     def compile_action(name):
         result = old(name)
-        if name == "compile_f5": p.files[DLL] = (s["version"] + " RalphTickHeartbeatExporter HEARTBEAT_TICK HEARTBEAT_POSTED RALPH_NT_WEBHOOK_TOKEN").encode("utf-16") ; p.mtimes[DLL] = 3
+        if name == "compile": p.files[DLL] = (s["version"] + " HEARTBEAT_TICK_SKIPPED reason=batch_in_flight counters_preserved=true HEARTBEAT_POSTED RALPH_NT_WEBHOOK_TOKEN heartbeat-config-").encode("utf-16") ; p.mtimes[DLL] = 3
         return result
     ui.ui_action = compile_action
     out = b.compile(s, ui); assert out["dll_sha256"]
-    assert ui.calls.count("action") == 4
-    p.errors = ["CS1002"]
+    assert ui.calls.count("action") == 3
+    assert "compile" in ui.calls
+    ui.compile_errors = True
+    p.mtimes[DLL] = 4
     with pytest.raises(DeployError): b.compile(s, ui)
 
 
@@ -113,15 +122,48 @@ def test_close_timeout_never_kills_and_verify_rejects_stale_process_or_receipt()
 
 
 def test_launch_uses_fixed_exe():
-    p = Probe(); b, s = ready(p); b.launch(s)
+    p = Probe(); b, s = ready(p); b.replace_source(s); ui = UI(); b.ui = ui
+    ui.ui_action = lambda name: (p.files.__setitem__(DLL, (s["version"] + " HEARTBEAT_TICK_SKIPPED reason=batch_in_flight counters_preserved=true HEARTBEAT_POSTED RALPH_NT_WEBHOOK_TOKEN heartbeat-config-").encode("utf-16")), p.mtimes.__setitem__(DLL, 3), True)[-1] if name == "compile" else True
+    b.compile(s, ui)
+    p.proc = []
+    b._closed = True
+    b.launch(s)
     assert p.actions == [("launch", EXE, s["user_sid"], s["session"])]
 
 
-def test_verify_accepts_actual_four_field_runtime_receipt():
+def test_native_launch_passes_fresh_user_token_and_rejects_missing(monkeypatch):
+    native = deploy.NativeWindowsProbe.__new__(deploy.NativeWindowsProbe)
+    native.read_user_env = lambda name: "b" * 64
+    native.identity = lambda: {"user_sid": "S-1-5-21"}
+    native.processes = lambda: []
+    native.inspect_path = lambda path: {"exists": True, "ancestors": []}
+    monkeypatch.setattr(deploy.NativeWindowsProbe, "_session_id", staticmethod(lambda pid: 2))
+    captured = {}
+    monkeypatch.setattr(deploy.subprocess, "Popen", lambda args, **kwargs: captured.update(args=args, kwargs=kwargs))
+    monkeypatch.setenv("RALPH_NT_WEBHOOK_TOKEN", "a" * 64)
+    native.launch(EXE, user_sid="S-1-5-21", session="2")
+    assert captured["kwargs"]["env"]["RALPH_NT_WEBHOOK_TOKEN"] == "b" * 64
+    native.read_user_env = lambda name: None
+    with pytest.raises(DeployError): native.launch(EXE, user_sid="S-1-5-21", session="2")
+
+
+def test_verify_rejects_foreign_ninjatrader_process():
     p = Probe(); b, s = ready(p); b.replace_source(s)
+    p.files[DLL] = (s["version"] + " HEARTBEAT_TICK_SKIPPED reason=batch_in_flight counters_preserved=true HEARTBEAT_POSTED RALPH_NT_WEBHOOK_TOKEN heartbeat-config-").encode("utf-16")
+    p.mtimes[DLL] = 2; b._dll_sha = hashlib.sha256(p.files[DLL]).hexdigest(); b._launched = True
+    ticks = 621355968000000000 + 20 * 10_000_000
+    p.proc = [{"name": "NinjaTrader.exe", "pid": 99, "start_ticks": ticks, "user_sid": s["user_sid"], "session": s["session"]},
+              {"name": "NinjaTrader.exe", "pid": 100, "start_ticks": ticks, "user_sid": "S-1-foreign", "session": s["session"]}]
+    p.runtime = {"addonVersion": s["version"], "ntPid": 99, "ntStartUnixSeconds": 20, "configured": True}
+    with pytest.raises(DeployError): b.verify(s)
+
+
+def test_verify_accepts_actual_four_field_runtime_receipt():
+    p = Probe(); b, s = ready(p); b.replace_source(s); ui = UI()
     p.mtimes[DLL] = 2
-    p.files[DLL] = (s["version"] + " RalphTickHeartbeatExporter HEARTBEAT_TICK HEARTBEAT_POSTED RALPH_NT_WEBHOOK_TOKEN").encode("utf-16")
+    p.files[DLL] = (s["version"] + " HEARTBEAT_TICK_SKIPPED reason=batch_in_flight counters_preserved=true HEARTBEAT_POSTED RALPH_NT_WEBHOOK_TOKEN heartbeat-config-").encode("utf-16")
     b._dll_sha = hashlib.sha256(p.files[DLL]).hexdigest()
+    b._launched = True
     ticks = 621355968000000000 + 20 * 10_000_000
     p.proc = [{"name": "NinjaTrader.exe", "pid": 99, "start_ticks": ticks, "user_sid": s["user_sid"], "session": s["session"]}]
     p.runtime = {"addonVersion": s["version"], "ntPid": 99, "ntStartUnixSeconds": 20, "configured": True}

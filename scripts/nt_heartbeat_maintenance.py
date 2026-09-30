@@ -8,7 +8,6 @@ claim is written before the first mutation.
 """
 from __future__ import annotations
 
-import base64
 import hashlib
 import hmac
 import json
@@ -17,14 +16,16 @@ import re
 import time
 import math
 import uuid
+import contextlib
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Any, Callable, Mapping, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol
 
 OPERATION = "heartbeat_addon_deploy"
 HOST = "nt-windows"
 MAX_WINDOW_SECONDS = 900
-EXPECTED_VERSION = "v2026.09.30"
+EXPECTED_VERSION = "v2026-09-30-issue1977-runtime-receipt"
+EXPECTED_ARTIFACT_SHA = "ba712ff06554c4ca5425871ebc6ef3a5a75f683b1a7bf482e711224fe07606ea"
 STAGED_SOURCE = r"C:\ralph-deploy\RalphTickHeartbeatExporter.cs"
 NATIVE_SOURCE = r"%USERPROFILE%\Documents\NinjaTrader 8\bin\Custom\AddOns\RalphTickHeartbeatExporter.cs"
 _SHA = re.compile(r"^[0-9a-f]{64}$")
@@ -130,8 +131,10 @@ def _parse(raw: Mapping[str, Any], now: float) -> MaintenanceGrant:
         raise PolicyError("operation or host is not permitted")
     if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", vals["request_id"]):
         raise PolicyError("invalid request_id")
-    if vals["machine_hostname"] != HOST or vals["version"] != EXPECTED_VERSION or not re.fullmatch(r"[0-9a-f]{40}", vals["ref"]):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}", vals["machine_hostname"]) or vals["version"] != EXPECTED_VERSION or not re.fullmatch(r"[0-9a-f]{40}", vals["ref"]):
         raise PolicyError("machine, version, or ref is not permitted")
+    if not _SHA.fullmatch(vals["signature"]):
+        raise PolicyError("invalid signature format")
     sid = _strict_string(raw["user_sid"], "user_sid")
     if not _SID.fullmatch(sid):
         raise PolicyError("invalid user_sid")
@@ -142,19 +145,21 @@ def _parse(raw: Mapping[str, Any], now: float) -> MaintenanceGrant:
         ints[n] = raw[n]
     for n in ("artifact_sha", "old_source_sha", "fills_sha", "compile_input_digest"):
         vals[n] = _sha(raw[n], n)
+    if vals["artifact_sha"] != EXPECTED_ARTIFACT_SHA:
+        raise PolicyError("only the reviewed #1977 artifact is permitted")
     vals["staged_source_path"] = _strict_string(raw["staged_source_path"], "staged_source_path")
     vals["source_path"] = _strict_string(raw["source_path"], "source_path")
     if vals["staged_source_path"] != STAGED_SOURCE or vals["source_path"] != NATIVE_SOURCE:
         raise PolicyError("source path is not permitted")
     accounts = raw["native_accounts"]
-    if type(accounts) is not list or not accounts or len(set(accounts)) != len(accounts):
+    if type(accounts) is not list or not 1 <= len(accounts) <= 256 or any(type(x) is not str for x in accounts) or len(set(accounts)) != len(accounts):
         raise PolicyError("native_accounts must be a nonempty list")
     if any(type(x) is not str or not _ACCOUNT.fullmatch(x) or "*" in x or "?" in x for x in accounts):
         raise PolicyError("invalid native account")
     issued, expires = _timestamp(raw["issued_at"], "issued_at"), _timestamp(raw["expires_at"], "expires_at")
     if issued > now + 1e-6 or expires <= now or expires <= issued or expires - issued > MAX_WINDOW_SECONDS:
         raise PolicyError("invalid or expired window")
-    if any(not vals[n] for n in ("firm_approval", "copier_approval", "slippage_approval", "market_closed_approval")):
+    if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,255}", vals[n]) for n in ("firm_approval", "copier_approval", "slippage_approval", "market_closed_approval")):
         raise PolicyError("all owner approvals are required")
     return MaintenanceGrant(**vals, **ints, user_sid=sid, native_accounts=tuple(accounts), issued_at=issued, expires_at=expires)
 
@@ -162,7 +167,7 @@ def _parse(raw: Mapping[str, Any], now: float) -> MaintenanceGrant:
 def validate_grant(raw: Mapping[str, Any] | MaintenanceGrant, *, secret: bytes, now: float | None = None) -> MaintenanceGrant:
     if not isinstance(secret, bytes) or len(secret) < 32:
         raise PolicyError("trusted secret injection is required")
-    now = time.time() if now is None else now
+    now = _timestamp(time.time() if now is None else now, "clock")
     signed_payload = raw.unsigned() if isinstance(raw, MaintenanceGrant) else raw
     grant = raw if isinstance(raw, MaintenanceGrant) else _parse(raw, now)
     if isinstance(raw, MaintenanceGrant):
@@ -216,11 +221,37 @@ class AppendOnlyJournal:
             receipt = event["receipt"]
             if type(receipt) is not dict:
                 raise PolicyError("receipt must be structured metadata")
-            safe = {k: receipt[k] for k in ("result", "source_sha", "version", "nt_pid", "session_id", "process_start_ticks") if k in receipt}
+            safe = {k: receipt[k] for k in ("result", "source_sha", "version", "nt_pid", "session_id", "process_start_ticks", "recording_sha256", "evidence_hmac_sha256") if k in receipt}
             out["receipt"] = safe
         return out
 
+    @contextlib.contextmanager
+    def _lock(self):
+        self._check_path()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._check_path()
+        lock = self.path.with_name(self.path.name + ".lock")
+        if lock.is_symlink() or self._reparse(lock): raise PolicyError("unsafe journal lock")
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "r+b") as handle:
+            if os.name == "nt":
+                import msvcrt
+                if os.fstat(handle.fileno()).st_size == 0:
+                    handle.write(b"0"); handle.flush(); os.fsync(handle.fileno())
+                handle.seek(0); msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                try: yield
+                finally:
+                    handle.seek(0); msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                try: yield
+                finally: fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
     def append(self, event: Mapping[str, Any]) -> None:
+        with self._lock(): self._append_locked(event)
+
+    def _append_locked(self, event: Mapping[str, Any]) -> None:
         self._check_path()
         if self.path.exists() and self.path.stat().st_size:
             try:
@@ -231,7 +262,10 @@ class AppendOnlyJournal:
                 raise PolicyError("malformed or unsafe existing journal") from exc
         line = json.dumps(self._validate_event(event), sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n"
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("ab") as handle:
+        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        if not __import__("stat").S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd); raise PolicyError("journal is not a regular file")
+        with os.fdopen(fd, "ab") as handle:
             handle.write(line.encode())
             handle.flush()
             os.fsync(handle.fileno())
@@ -266,19 +300,17 @@ class AppendOnlyJournal:
 
 
 class Session(Protocol):
-    def action(self, name: str, callback: Callable[[], Any]) -> Any: ...
+    def action(self, callback: Callable[[], Any]) -> Any: ...
 
 
-class Backend(Protocol):
-    def preflight(self, scope: MaintenanceGrant) -> None: ...
-    def backup(self, scope: MaintenanceGrant) -> None: ...
-    def migrate_auth(self, scope: MaintenanceGrant) -> None: ...
-    def replace_source(self, scope: MaintenanceGrant) -> None: ...
-    def compile(self, scope: MaintenanceGrant) -> bool: ...
-    def close(self, scope: MaintenanceGrant) -> None: ...
-    def launch(self, scope: MaintenanceGrant) -> None: ...
-    def verify(self, scope: MaintenanceGrant) -> Mapping[str, Any]: ...
-    def restore_old_source(self, scope: MaintenanceGrant) -> None: ...
+def backend_scope(grant: MaintenanceGrant) -> dict[str, Any]:
+    return {"host": grant.host, "machine_hostname": grant.machine_hostname,
+            "user_sid": grant.user_sid, "pid": grant.nt_pid,
+            "session": str(grant.session_id), "start_ticks": grant.process_start_ticks,
+            "merged_ref": grant.ref, "artifact_sha": grant.artifact_sha,
+            "version": grant.version, "old_source_sha": grant.old_source_sha,
+            "fills_sha": grant.fills_sha, "all_custom_sha": grant.compile_input_digest,
+            "request_uuid": grant.request_id}
 
 
 class RiskReader(Protocol):
@@ -292,13 +324,17 @@ class NativeRiskReader:
     authenticated native responses; this adapter never turns an error or
     unknown value into a clear result.
     """
-    def __init__(self, client: Any, *, clock: Callable[[], float] = time.time, max_seconds: float = 30.0):
+    def __init__(self, client: Any, *, clock: Callable[[], float] = time.time, max_seconds: float = 60.0):
+        if type(max_seconds) not in (int, float) or not 0 < max_seconds <= 60:
+            raise PolicyError("invalid native observation budget")
         self.client, self.clock, self.max_seconds = client, clock, max_seconds
 
     @staticmethod
     def _accounts(raw: Any) -> list[dict[str, Any]]:
-        if type(raw) is not dict or set(raw) != {"success", "accounts"} or raw["success"] is not True or type(raw["accounts"]) is not list or not raw["accounts"]:
+        if type(raw) is not dict or not {"success", "accounts"}.issubset(raw) or set(raw) - {"success", "accounts", "count"} or raw["success"] is not True or type(raw["accounts"]) is not list or not raw["accounts"]:
             raise PolicyError("native account inventory unavailable")
+        if "count" in raw and (type(raw["count"]) is not int or raw["count"] != len(raw["accounts"])):
+            raise PolicyError("incomplete native inventory")
         out = []
         for row in raw["accounts"]:
             if type(row) is not dict or set(row) != {"id", "name", "status"}:
@@ -306,91 +342,168 @@ class NativeRiskReader:
             if type(row["id"]) is not int or type(row["name"]) is not str or type(row["status"]) is not str or not row["name"]:
                 raise PolicyError("malformed native account identity")
             out.append(dict(row))
-        if len({(r["id"], r["name"]) for r in out}) != len(out):
+        if len({r["id"] for r in out}) != len(out) or len({r["name"] for r in out}) != len(out):
             raise PolicyError("duplicate native account identity")
         return out
 
     def read(self, scope: MaintenanceGrant, *, raise_on_degraded: bool = True) -> Mapping[str, Any]:
-        if raise_on_degraded is not True:
-            raise PolicyError("degraded reads are forbidden")
+        if raise_on_degraded is not True: raise PolicyError("degraded reads are forbidden")
         started = self.clock()
         before = self._accounts(self.client.get_accounts(raise_on_degraded=True))
-        expected = set(scope.native_accounts)
-        if {r["name"] for r in before} != expected or any(r["status"] != "Enabled" for r in before):
-            raise PolicyError("native account inventory mismatch or disabled")
-        rows = []
-        for account in before:
-            detail = self.client.get_account_detail(account["name"], raise_on_degraded=True)
-            if type(detail) is not dict or detail.get("connectionStatus") != "Connected":
-                raise PolicyError("account is not connected")
-            positions = self.client.get_positions(account["name"], raise_on_degraded=True)
-            orders = self.client.get_orders(account["name"], raise_on_degraded=True)
-            # Native position objects are deliberately opaque: only an exact
-            # empty list proves flatness. Any row, malformed or otherwise, is
-            # unsafe to interpret.
-            if type(positions) is not list or positions:
-                raise PolicyError("positions are not provably empty")
-            if type(orders) is not list or orders:
-                raise PolicyError("working orders are not provably empty")
-            rows.append({"name": account["name"], "positions": [], "orders": []})
+        expected = {(r["id"], r["name"]) for r in before}
+        if {r["name"] for r in before} != set(scope.native_accounts) or any(r["status"] != "Enabled" for r in before):
+            raise PolicyError("native inventory does not cover approved accounts")
+        for _ in range(2):
+            # Complete account cards prove explicit coverage even when every
+            # positions list is empty. This is never a filtered global snapshot.
+            snapshot = self.client.read_full_snapshot(raise_on_degraded=True)
+            if (type(snapshot) is not dict or snapshot.get("success") is not True or
+                    snapshot.get("type") != "snapshot" or type(snapshot.get("epoch")) is not int or
+                    not 0 <= self.clock() - snapshot["epoch"] / 1000 <= 5 or
+                    type(snapshot.get("accounts")) is not list):
+                raise PolicyError("native snapshot unavailable or stale")
+            seen = set()
+            for card in snapshot["accounts"]:
+                if type(card) is not dict or not {"account", "positions"}.issubset(card):
+                    raise PolicyError("incomplete native account card")
+                account = card["account"]
+                if (type(account) is not dict or type(account.get("id")) is not int or
+                        type(account.get("name")) is not str or account.get("type") != "NinjaTrader.Cbi.Account" or
+                        account.get("status") != "Enabled" or account.get("connectionStatus") != "Connected" or
+                        account.get("isAccountFlat") is not True or
+                        type(card["positions"]) is not list or card["positions"]):
+                    raise PolicyError("account is not provably connected and flat")
+                identity = (account["id"], account["name"])
+                if identity in seen: raise PolicyError("duplicate account card")
+                seen.add(identity)
+            if seen != expected: raise PolicyError("native snapshot coverage mismatch")
+            orders = self.client.get_all_orders(raise_on_degraded=True)
+            if (type(orders) is not dict or orders.get("success") is not True or
+                    type(orders.get("count")) is not int or orders["count"] != 0 or
+                    type(orders.get("orders")) is not list or orders["orders"]):
+                raise PolicyError("native active orders are not provably clear")
         after = self._accounts(self.client.get_accounts(raise_on_degraded=True))
-        if self.clock() - started > self.max_seconds or [(r["id"], r["name"], r["status"]) for r in after] != [(r["id"], r["name"], r["status"]) for r in before]:
-            raise PolicyError("native account snapshot was not stable and fresh")
-        return {"accounts": rows}
+        completed = self.clock()
+        if (not 0 <= completed - started <= self.max_seconds or
+                sorted((r["id"], r["name"], r["status"]) for r in before) !=
+                sorted((r["id"], r["name"], r["status"]) for r in after)):
+            raise PolicyError("native inventory changed or read deadline exceeded")
+        return {"accounts": [{"name": n, "positions": [], "orders": []} for n in scope.native_accounts],
+                "read_started": started, "observed_at": completed}
 
 
-def _risk_clear(scope: MaintenanceGrant, inventory: Mapping[str, Any]) -> None:
-    if type(inventory) is not dict or set(inventory) != {"accounts"} or type(inventory["accounts"]) is not list:
+def _risk_clear(scope: MaintenanceGrant, inventory: Mapping[str, Any], now: float) -> None:
+    if type(inventory) is not dict or set(inventory) != {"accounts", "read_started", "observed_at"} or type(inventory["accounts"]) is not list:
         raise PolicyError("malformed risk inventory")
+    start = _timestamp(inventory["read_started"], "read_started")
+    observed = _timestamp(inventory["observed_at"], "observed_at")
+    if not 0 <= observed - start <= 60 or not 0 <= now - observed <= 5:
+        raise PolicyError("native evidence is stale")
     rows = inventory["accounts"]
-    names = [r.get("name") if type(r) is dict else None for r in rows]
+    if any(type(r) is not dict or set(r) != {"name", "positions", "orders"} or type(r["name"]) is not str for r in rows):
+        raise PolicyError("malformed account risk row")
+    names = [r["name"] for r in rows]
     if set(names) != set(scope.native_accounts) or len(names) != len(scope.native_accounts):
         raise PolicyError("account inventory scope mismatch")
-    for row in rows:
-        if type(row) is not dict or set(row) != {"name", "positions", "orders"} or type(row["positions"]) is not list or type(row["orders"]) is not list:
-            raise PolicyError("malformed account risk row")
-        if row["positions"] or any(type(order) is not dict or order.get("terminal") is not True for order in row["orders"]):
-            raise PolicyError("positions or nonterminal orders present")
+    if any(type(r["positions"]) is not list or r["positions"] or type(r["orders"]) is not list or r["orders"] for r in rows):
+        raise PolicyError("native account state is not clear")
 
 
-def execute_maintenance(grant: Mapping[str, Any] | MaintenanceGrant, *, secret: bytes, journal: AppendOnlyJournal, backend: Backend, risk_gate: RiskReader, recorded_session_factory: Callable[[MaintenanceGrant], Session], clock: Callable[[], float] = time.time, kill_switch: Callable[[], bool] = lambda: True) -> Mapping[str, Any]:
+class GuardedSession:
+    """Every individual Windows effect enters the real recording broker."""
+    def __init__(self, session, authorize, backend, target):
+        self.session, self.authorize, self.backend, self.target = session, authorize, backend, target
+
+    def action(self, callback):
+        def guarded():
+            self.authorize()
+            return callback()
+        return self.session.action(guarded)
+
+    def ui_action(self, name):
+        self.backend.assert_identity(self.target)
+        return self.backend.ui.ui_action(name)
+
+    def ui_close_owned_window(self):
+        self.backend.assert_identity(self.target)
+        return self.backend.ui.ui_close_owned_window()
+
+
+def execute_maintenance(grant, *, secret: bytes, journal: AppendOnlyJournal,
+                        backend, risk_gate: RiskReader, recorded_session_factory,
+                        clock=time.time, kill_switch=lambda: True) -> Mapping[str, Any]:
     scope = validate_grant(grant, secret=secret, now=clock())
-    # A journal implementation must reject a second claim; this default one does
-    # so by inspecting prior records, while still appending before mutation.
-    if isinstance(journal, AppendOnlyJournal) and journal.path.exists():
-        if any(json.loads(line).get("request_id") == scope.request_id for line in journal.path.read_text().splitlines() if line.strip()):
-            raise PolicyError("request already claimed")
-    journal.claim(scope)
-    session = recorded_session_factory(scope)
-    def check() -> None:
-        if kill_switch():
-            raise PolicyError("maintenance kill switch active")
+    def authority():
+        if kill_switch() is not False:
+            raise PolicyError("maintenance kill switch active or unavailable")
         validate_grant(scope, secret=secret, now=clock())
-        inventory = risk_gate.read(scope, raise_on_degraded=True)
-        _risk_clear(scope, inventory)
+    authority()
+    target = backend_scope(scope)
+    # Claim persistence is unconditional and exclusive, including interrupted
+    # attempts. A fresh grant is required for any reconciliation operation.
+    journal.claim(scope)
+    last_risk = None
+    closed = False
+    result = None
+    recorder = recorded_session_factory(scope)
+    def authorize_effect():
+        nonlocal last_risk
+        authority()
+        if closed:
+            # NT cannot service REST reads after closing. The ONLY allowed next
+            # effect is the same request's normal launch, fenced by proof of zero
+            # NT processes and a bounded pre-close observation in the owner's
+            # explicitly approved closed-market window.
+            if last_risk is None or not 0 <= clock() - last_risk["observed_at"] <= 35:
+                raise PolicyError("pre-close native evidence expired")
+            backend.assert_closed(target)
+        else:
+            if last_risk is None or not 0 <= clock() - last_risk["observed_at"] <= 5:
+                last_risk = risk_gate.read(scope, raise_on_degraded=True)
+            _risk_clear(scope, last_risk, clock())
+        # Risk reads can take time: recheck expiry/kill state at the effect fence.
+        authority()
     try:
-        session.action("preflight", lambda: (check(), backend.preflight(scope)))
-        for stage in ("backup", "migrate_auth", "replace_source"):
-            session.action(stage, lambda stage=stage: (check(), getattr(backend, stage)(scope)))
+        with recorder as recorded:
+            guarded = GuardedSession(recorded, authorize_effect, backend, target)
+            guarded.action(lambda: backend.preflight(target))
+            for stage in ("backup", "migrate_auth", "replace_source"):
+                guarded.action(lambda stage=stage: getattr(backend, stage)(target))
+            try:
+                backend.compile(target, guarded)
+            except Exception:
+                # No close/launch follows an unverified compile. Restoration
+                # only changes the exact backed-up heartbeat source; automatic
+                # recompile is deliberately excluded from an unknown outcome.
+                guarded.action(lambda: backend.restore_old_source(target))
+                raise MaintenanceUnknown("compile unverified; source restored, reconciliation required") from None
+            # Take a fresh all-account observation immediately before closing.
+            last_risk = None
+            backend.close(target, guarded)
+            closed = True
+            guarded.action(lambda: backend.launch(target))
+            # Launch has completed; verification is read-only and can wait for
+            # the new AddOn's startup receipt within the original signed lease.
+            authority()
+            result = dict(backend.verify(target))
+            if result.get("verified") is not True:
+                raise MaintenanceUnknown("postconditions not verified")
+        # __exit__ must finalize recording/scrub and release the lease FIRST.
+        if type(recorder.evidence) is not dict or recorder.evidence.get("scrub_verdict") != "clean":
+            raise MaintenanceUnknown("recording finalization not clean")
+        authority()
+        public = {"result": "loaded", "source_sha": scope.artifact_sha,
+                  "version": scope.version, "nt_pid": result["pid"],
+                  "session_id": scope.session_id,
+                  "recording_sha256": recorder.evidence.get("recording_sha256"),
+                  "evidence_hmac_sha256": recorder.evidence.get("evidence_hmac_sha256")}
+        journal.append({"event": "success", "request_id": scope.request_id,
+                        "operation": OPERATION, "receipt": public})
+        return public
+    except Exception:
         try:
-            compiled = session.action("compile", lambda: (check(), backend.compile(scope)))[1]
-        except Exception:
-            compiled = False
-        if not compiled:
-            # Restore/recompile only under a currently valid lease. Never launch.
-            session.action("restore_old_source", lambda: (check(), backend.restore_old_source(scope)))
-            session.action("recompile_rollback", lambda: (check(), backend.compile(scope)))
-            journal.append({"event": "unknown", "request_id": scope.request_id, "reason": "compile_failed"})
-            raise MaintenanceUnknown("compile failed; restored old source")
-        for stage in ("close", "launch", "verify"):
-            result = session.action(stage, lambda stage=stage: (check(), getattr(backend, stage)(scope)))
-        journal.append({"event": "success", "request_id": scope.request_id, "receipt": result[1] if isinstance(result, tuple) else result})
-        return result[1] if isinstance(result, tuple) else result
-    except MaintenanceUnknown:
-        raise
-    except Exception as exc:
-        try:
-            journal.append({"event": "unknown", "request_id": scope.request_id, "reason": type(exc).__name__})
+            journal.append({"event": "unknown", "request_id": scope.request_id,
+                            "operation": OPERATION, "reason": "reconciliation_required"})
         except Exception:
             pass
-        raise MaintenanceUnknown("maintenance outcome is unknown") from exc
+        raise MaintenanceUnknown("maintenance outcome unknown; request remains consumed") from None

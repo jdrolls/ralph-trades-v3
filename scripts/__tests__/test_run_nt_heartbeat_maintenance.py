@@ -53,3 +53,49 @@ def test_preflight_is_refused_off_windows_after_owner_file_validation(monkeypatc
 def test_cli_has_only_explicit_readonly_or_execute_commands():
     with pytest.raises(SystemExit):
         entry.main(["shell", "anything"])
+
+
+def test_execution_rereads_kill_config_at_every_fence(monkeypatch):
+    from types import SimpleNamespace
+    calls = [0]
+    def config():
+        calls[0] += 1
+        return {"enabled": True, "kill_switch_active": calls[0] >= 3}
+    monkeypatch.setattr(entry, "_load_config", config)
+    backend = SimpleNamespace(p=SimpleNamespace(assert_protected_root=lambda path: None))
+    monkeypatch.setattr(entry, "_runtime", lambda config: (object(), b"k" * 32, backend, None, None, None, config))
+    monkeypatch.setattr(entry, "_validate_code_manifest", lambda grant: None)
+    observed = []
+    def execute(grant, **kwargs):
+        observed.extend([kwargs["kill_switch"](), kwargs["kill_switch"]()])
+        return {"result": "test"}
+    monkeypatch.setattr(entry, "execute_maintenance", execute)
+    entry.run("execute")
+    assert observed == [False, True]
+
+
+def test_manifest_fixed_set_digest_and_release_binding(tmp_path, monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+    monkeypatch.setattr(entry, "CODE_ROOT", tmp_path)
+    manifest_path = tmp_path / "manifest.json"
+    monkeypatch.setattr(entry, "CODE_MANIFEST_PATH", manifest_path)
+    files = {}
+    for relative in entry.CODE_FILES:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"reviewed-code")
+        files[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+    manifest_path.write_text(json.dumps({"ref": "a" * 40, "files": files}))
+    entry._validate_code_manifest(SimpleNamespace(ref="a" * 40))
+    with pytest.raises(entry.PolicyError): entry._validate_code_manifest(SimpleNamespace(ref="b" * 40))
+    (tmp_path / entry.CODE_FILES[0]).write_bytes(b"changed-code")
+    with pytest.raises(entry.PolicyError): entry._validate_code_manifest(SimpleNamespace(ref="a" * 40))
+
+
+def test_unknown_error_is_sanitized_without_trace_or_secret(monkeypatch, capsys):
+    monkeypatch.setattr(entry, "run", lambda command: (_ for _ in ()).throw(RuntimeError("private-token-do-not-print")))
+    assert entry.main(["execute"]) == 2
+    output = capsys.readouterr()
+    assert output.err == "ERROR: HEARTBEAT_MAINTENANCE_REFUSED\n"
+    assert "private-token" not in output.out + output.err
