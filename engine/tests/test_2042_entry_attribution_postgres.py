@@ -38,7 +38,7 @@ reconciler = _load_file(
 )
 
 import psycopg2  # noqa: E402
-from sqlalchemy import create_engine  # noqa: E402
+from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.engine import URL  # noqa: E402
 
 _guarded_connect = psycopg2.connect
@@ -270,6 +270,87 @@ def test_same_quantity_prior_trip_is_ignored_only_with_complete_linked_cluster(
         # of a distinct trip: preserve the current fill as unresolved.
         assert rows == [(1, None, None)]
         assert _entry_evidence(602)["status"] == "unmatched"
+
+
+def test_reused_native_order_id_with_late_partial_outside_120s_stays_unlinked(pg):
+    _seed_accounts(pg)
+    _order(pg, 651, T0, qty=1)
+    _order(pg, 652, T0 + timedelta(seconds=241), qty=1)
+    _fill(pg, "x-reused-first", "NT-REUSED", T0, 100.0, order_link=651)
+    with pg.cursor() as cur:
+        cur.execute(
+            "UPDATE nt_executions SET reconciled_at=%s, classification='matched_order' "
+            "WHERE execution_id='x-reused-first'",
+            (datetime.now(UTC),),
+        )
+    _event(pg, "NT-REUSED", T0, qty=1)
+    # Same native ID reappears after the reconciler's former +/-120s lookback,
+    # close to a new trip. Its second lifecycle event does not make reuse safe.
+    _fill(pg, "x-reused-late", "NT-REUSED", T0 + timedelta(seconds=241), 999.0)
+    _event(pg, "NT-REUSED", T0 + timedelta(seconds=241), qty=1)
+
+    reconciler.reconcile_once()
+
+    rows = _linked_rows(pg)
+    assert rows[0][1:] == (651, "matched_order")
+    assert rows[1][1:] == (None, None)
+    assert _entry_evidence(651)["status"] == "native_cluster_ambiguous"
+    assert _entry_evidence(652)["status"] == "unmatched"
+
+
+def test_overlapping_qty2_and_qty1_orders_leave_split_source_ambiguous(pg):
+    _seed_accounts(pg)
+    _order(pg, 661, T0, qty=2)
+    _order(pg, 662, T0 + timedelta(seconds=20), qty=1)
+    _fill(pg, "x-overlap-a", "NT-OVERLAP-A", T0 - timedelta(seconds=1), 100.0)
+    _fill(pg, "x-overlap-b", "NT-OVERLAP-A", T0, 101.0)
+    _fill(pg, "x-overlap-current", "NT-OVERLAP-B", T0 + timedelta(seconds=19), 200.0)
+    _event(pg, "NT-OVERLAP-A", T0, qty=2)
+    _event(pg, "NT-OVERLAP-B", T0 + timedelta(seconds=19), qty=1)
+
+    reconciler.reconcile_once()
+
+    # Two live source orders are inside the actual 60s match window. Even
+    # though the Filled event quantities differ, no partial is guessed onto one.
+    assert all(row[1:] == (None, None) for row in _linked_rows(pg))
+    assert _entry_evidence(661, qty=2)["status"] == "unmatched"
+    assert _entry_evidence(662)["status"] == "unmatched"
+
+
+def test_non_utc_postgres_timezone_keeps_skewed_split_fill_linkage(pg, monkeypatch):
+    _seed_accounts(pg)
+    _order(pg, 671, T0, qty=2)
+    _fill(pg, "x-mountain-a", "NT-MOUNTAIN", T0 - timedelta(seconds=8), 100.0)
+    _fill(pg, "x-mountain-b", "NT-MOUNTAIN", T0 - timedelta(seconds=5), 102.0)
+    _event(pg, "NT-MOUNTAIN", T0 - timedelta(seconds=5), qty=2)
+
+    original_connect = reconciler.psycopg2.connect
+
+    def connect_mountain(*args, **kwargs):
+        conn = original_connect(*args, **kwargs)
+        with conn.cursor() as cur:
+            cur.execute("SET TIME ZONE 'America/Denver'")
+        return conn
+
+    monkeypatch.setattr(reconciler.psycopg2, "connect", connect_mountain)
+    original_get_db = executor_mod.get_db
+
+    @contextmanager
+    def get_db_mountain():
+        with original_get_db() as db:
+            db.execute(text("SET TIME ZONE 'America/Denver'"))
+            yield db
+
+    monkeypatch.setattr(executor_mod, "get_db", get_db_mountain)
+    reconciler.reconcile_once()
+
+    rows = _linked_rows(pg)
+    assert [row[1:] for row in rows] == [
+        (671, "matched_order"), (671, "matched_order")
+    ]
+    evidence = _entry_evidence(671, qty=2)
+    assert evidence["status"] == "matched"
+    assert evidence["price"] == pytest.approx(101.0)
 
 
 def test_multiple_native_order_ids_linked_to_one_live_order_fail_closed(pg):
