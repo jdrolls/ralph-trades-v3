@@ -1178,33 +1178,56 @@ def hydrate_operator_disable_evidence(db, target_date, log_info):
     """Read committed operator actions and bound each disable by reactivation.
 
     The executor journal does not emit the synthetic operator-disable marker
-    historically parsed here. The append-only operator ledger is the durable
-    source, and a missing/failed read must remain a loud audit gap.
+    historically parsed here. The append-only operator ledger records the
+    disable. The row-level live_strategies audit also records enable transitions:
+    legacy enable paths did not always write an operator activation event.
+    Both reads must succeed or the stop remains an unexplained audit gap.
     """
     start = MT.localize(datetime.combine(target_date, dtime.min)).astimezone(pytz.utc)
     end = MT.localize(
         datetime.combine(target_date + timedelta(days=1), dtime.min)
     ).astimezone(pytz.utc)
     rows = db.execute(text("""
-        WITH opening_action AS (
-            SELECT DISTINCT ON (live_strategy_id)
-                   live_strategy_id, action, created_at, id
+        WITH disabled_assignments AS (
+            SELECT live_strategy_id, min(created_at) AS first_disable_at
             FROM live_strategy_operator_events
-            WHERE created_at < :start
+            WHERE action = 'disable' AND created_at < :end_dt
+            GROUP BY live_strategy_id
+        ), action_history AS (
+            SELECT live_strategy_id, action, created_at, id, 0 AS source_order
+            FROM live_strategy_operator_events
+            WHERE created_at < :end_dt
               AND action IN ('disable', 'activate_normal', 'activate_override', 'activate_direct')
-            ORDER BY live_strategy_id, created_at DESC, id DESC
+            UNION ALL
+            SELECT a.row_id AS live_strategy_id, 'activate_normal' AS action,
+                   a.changed_at AT TIME ZONE 'UTC' AS created_at,
+                   a.id, 1 AS source_order
+            FROM live_strategies_audit a
+            JOIN disabled_assignments d ON d.live_strategy_id = a.row_id
+            WHERE a.changed_at >= (d.first_disable_at AT TIME ZONE 'UTC')
+              AND a.changed_at < :end_utc_naive
+              AND a.operation = 'UPDATE'
+              AND a.changed_columns @> ARRAY['is_enabled']::text[]
+              AND a.before_state->>'is_enabled' = 'false'
+              AND a.after_state->>'is_enabled' = 'true'
+        ), opening_action AS (
+            SELECT DISTINCT ON (live_strategy_id)
+                   live_strategy_id, action, created_at, id, source_order
+            FROM action_history
+            WHERE created_at < :start
+            ORDER BY live_strategy_id, created_at DESC, source_order DESC, id DESC
         )
         SELECT live_strategy_id, action, created_at
         FROM (
-            SELECT live_strategy_id, action, created_at, id FROM opening_action
+            SELECT live_strategy_id, action, created_at, id, source_order FROM opening_action
             UNION ALL
-            SELECT live_strategy_id, action, created_at, id
-            FROM live_strategy_operator_events
-            WHERE created_at >= :start AND created_at < :end_dt
-              AND action IN ('disable', 'activate_normal', 'activate_override', 'activate_direct')
+            SELECT live_strategy_id, action, created_at, id, source_order
+            FROM action_history
+            WHERE created_at >= :start
         ) actions
-        ORDER BY live_strategy_id, created_at, id
-    """), {"start": start, "end_dt": end}).fetchall()
+        ORDER BY live_strategy_id, created_at, source_order, id
+    """), {"start": start, "end_dt": end,
+           "end_utc_naive": end.replace(tzinfo=None)}).fetchall()
     windows = defaultdict(list)
     open_starts = {}
     day_start = _ts_naive(start)
@@ -1265,17 +1288,24 @@ def hydrate_eval_lifecycle_evidence(db, target_date, log_info):
         ORDER BY ls.id, eat.triggered_at, eat.id
     """), {"start": start, "end_dt": end}).fetchall()
     durable = defaultdict(list)
+    invalid_sids = set()
     day_start, day_end = _ts_naive(start), _ts_naive(end)
     for sid_raw, assignment_created_at, triggered_at, state, completed_at, passed_at in rows:
         sid = int(sid_raw)
         opened = max(_ts_naive(triggered_at), _ts_naive(assignment_created_at))
         if state in ("passed", "reconciled_below_target"):
             if passed_at is None:
-                raise ValueError(f"eval transition for strategy {sid} lacks pass time")
+                invalid_sids.add(sid)
+                print(f"eval_lifecycle_evidence_incomplete: strategy {sid} lacks pass time",
+                      file=sys.stderr)
+                continue
             closed = _ts_naive(passed_at)
         elif state in ("released_below_target", "flatten_failed"):
             if completed_at is None:
-                raise ValueError(f"eval transition for strategy {sid} lacks release time")
+                invalid_sids.add(sid)
+                print(f"eval_lifecycle_evidence_incomplete: strategy {sid} lacks release time",
+                      file=sys.stderr)
+                continue
             closed = _ts_naive(completed_at)
         else:
             closed = None
@@ -1289,10 +1319,36 @@ def hydrate_eval_lifecycle_evidence(db, target_date, log_info):
             closed if closed is not None and closed < day_end else None,
         ))
     windows = log_info.setdefault("lifecycle_stop_windows_by_strategy", {})
+    # A journal release positively bounds a stop. An unclosed journal marker
+    # alone cannot establish that the hold persisted when durable state is
+    # missing or malformed, so retain only bounded journal episodes.
+    bounded_journal = {
+        sid: [(opened, closed) for opened, closed in spans if closed is not None]
+        for sid, spans in windows.items()
+    }
+    windows.clear()
+    windows.update({sid: spans for sid, spans in bounded_journal.items() if spans})
+    for sid in invalid_sids:
+        durable.pop(sid, None)
     for sid, spans in durable.items():
-        # The transition state is the committed authority for this seat;
-        # replace journal windows rather than unioning a stale open marker.
-        windows[sid] = spans
+        # A logged release can precede a delayed or stale durable state update.
+        # In that conflict, stop explaining missing submissions at the earlier
+        # release; a later unmatched signal must remain visible.
+        bounded = bounded_journal.get(sid, [])
+        safe_spans = []
+        for opened, closed in spans:
+            release_times = [journal_end for journal_start, journal_end in bounded
+                             if (opened is None or _ts_naive(journal_end) > _ts_naive(opened))
+                             and (closed is None or journal_start is None
+                                  or _ts_naive(journal_start) < _ts_naive(closed))]
+            if release_times:
+                earliest_release = min(release_times, key=_ts_naive)
+                if closed is None or _ts_naive(earliest_release) < _ts_naive(closed):
+                    print(f"eval_lifecycle_release_conflict: strategy {sid} "
+                          "journal release bounds durable hold", file=sys.stderr)
+                    closed = earliest_release
+            safe_spans.append((opened, closed))
+        windows[sid] = safe_spans
         log_info.setdefault("lifecycle_stop_strategy_ids", set()).add(sid)
 
 
@@ -1357,7 +1413,15 @@ def hydrate_permissible_stop_evidence(session_factory, target_date, log_info):
             if name == "operator_disable":
                 log_info["operator_disable_windows_by_strategy"] = {}
             elif name == "eval_lifecycle":
-                log_info["lifecycle_stop_windows_by_strategy"] = {}
+                # Preserve positively logged release bounds for unrelated
+                # strategies, but never infer an unbounded hold from a journal
+                # marker when the durable read failed.
+                prior = log_info.get("lifecycle_stop_windows_by_strategy") or {}
+                log_info["lifecycle_stop_windows_by_strategy"] = {
+                    sid: bounded for sid, spans in prior.items()
+                    if (bounded := [(opened, closed) for opened, closed in spans
+                                    if closed is not None])
+                }
             elif name == "graduation_disable":
                 log_info["graduation_disable_windows_by_strategy"] = {}
             print(
@@ -2271,22 +2335,26 @@ def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=No
 
     if suppressed <= 0:
         return entries, None
-    reason, cutoff_start, cutoff_end = min(
-        matched_windows,
-        key=lambda window: _ts_naive(window[1]) if window[1] is not None else pd.Timestamp.min,
-    )
-    if cutoff_start is None:
-        where = (
-            f"from session start until {_ts_naive(cutoff_end):%H:%M:%S}Z"
-            if cutoff_end is not None else "session-wide"
-        )
-    elif cutoff_end is not None:
-        where = f"in {cutoff_start:%H:%M:%S}-{cutoff_end:%H:%M:%S}Z"
-    else:
-        where = f"after {cutoff_start:%H:%M:%S}Z"
+    def _describe_window(window):
+        reason, cutoff_start, cutoff_end = window
+        if cutoff_start is None:
+            where = (
+                f"from session start until {_ts_naive(cutoff_end):%H:%M:%S}Z"
+                if cutoff_end is not None else "session-wide"
+            )
+        elif cutoff_end is not None:
+            where = f"in {cutoff_start:%H:%M:%S}-{cutoff_end:%H:%M:%S}Z"
+        else:
+            where = f"after {cutoff_start:%H:%M:%S}Z"
+        return f"{reason}, {where}"
+
+    unique_windows = list(dict.fromkeys(matched_windows))
+    description = "; ".join(_describe_window(window) for window in unique_windows[:3])
+    if len(unique_windows) > 3:
+        description += f"; +{len(unique_windows) - 3} more evidenced windows"
     return kept, (
         f"suppressed {suppressed} BT entr{'y' if suppressed == 1 else 'ies'} "
-        f"({reason}, {where}; {len(kept)} kept)"
+        f"({description}; {len(kept)} kept)"
     )
 
 
