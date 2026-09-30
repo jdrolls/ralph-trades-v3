@@ -1,0 +1,298 @@
+"""Scoped, attended deployment backend for the NinjaTrader tick heartbeat.
+
+This module intentionally contains no shell, SSH, taskkill, or production
+client.  A Windows adapter is supplied by the caller.  Every filesystem,
+environment, process, and UI mutation goes through that adapter (and every UI
+mutation is additionally guarded by ``ComputerUseSession.action``).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Callable, Mapping, Protocol
+
+HEX = re.compile(r"^[0-9a-fA-F]{64}$")
+TOKEN = re.compile(r"^[0-9a-fA-F]{64}$")
+AUTH = re.compile(r'private\s+const\s+string\s+AUTH_TOKEN\s*=\s*"([0-9a-fA-F]{64})"')
+VERSION = re.compile(r'ADDON_VERSION\s*=\s*"([^"]+)"')
+
+ACTIVE = r"C:\Users\Administrator\Documents\NinjaTrader 8\bin\Custom\AddOns\RalphTickHeartbeatExporter.cs"
+STAGED = r"C:\ralph-deploy\RalphTickHeartbeatExporter.cs"
+DLL = r"C:\Users\Administrator\Documents\NinjaTrader 8\bin\Custom\NinjaTrader.Custom.dll"
+BACKUP = r"C:\ProgramData\Ralph\heartbeat-deploy\backups"
+EXE = r"C:\Program Files\NinjaTrader 8\bin\NinjaTrader.exe"
+REQUIRED_MARKERS = ("RalphTickHeartbeatExporter", "HEARTBEAT_TICK", "heartbeat-config-")
+
+
+class DeployError(RuntimeError):
+    pass
+
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _path(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value or "\x00" in value:
+        raise DeployError(f"invalid {name}")
+    return value
+
+
+@dataclass(frozen=True)
+class Scope:
+    host: str
+    machine_hostname: str
+    user_sid: str
+    pid: int
+    session: str
+    start_ticks: int
+    merged_ref: str
+    artifact_sha: str
+    version: str
+    old_source_sha: str
+    fills_sha: str
+    all_custom_sha: str
+    request_uuid: str
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "Scope":
+        if not isinstance(value, Mapping):
+            raise DeployError("scope must be a mapping")
+        required = {"host", "machine_hostname", "user_sid", "pid", "session", "start_ticks",
+                    "merged_ref", "artifact_sha", "version", "old_source_sha", "fills_sha",
+                    "all_custom_sha", "request_uuid"}
+        if set(value) != required:
+            raise DeployError("scope fields must be exact")
+        if value["host"] != "nt-windows" or not isinstance(value["pid"], int) or value["pid"] <= 0:
+            raise DeployError("invalid host or pid scope")
+        if not isinstance(value["start_ticks"], int) or value["start_ticks"] < 0:
+            raise DeployError("invalid process start ticks")
+        for key in ("artifact_sha", "old_source_sha", "fills_sha", "all_custom_sha"):
+            if not isinstance(value[key], str) or not HEX.fullmatch(value[key]):
+                raise DeployError(f"invalid {key}")
+        for key in ("machine_hostname", "user_sid", "session", "merged_ref", "version", "request_uuid"):
+            _path(value[key], key)
+        try:
+            uuid.UUID(value["request_uuid"])
+        except (ValueError, AttributeError, TypeError) as exc:
+            raise DeployError("request_uuid must be UUID") from exc
+        return cls(**dict(value))
+
+
+class WindowsProbe(Protocol):
+    """Narrow Windows effects used by the backend; implementations are reviewed separately."""
+    def inspect_path(self, path: str) -> Mapping[str, Any]: ...
+    def read_bytes(self, path: str) -> bytes: ...
+    def atomic_replace(self, source: str, target: str) -> None: ...
+    def copy_file(self, source: str, target: str) -> None: ...
+    def read_user_env(self, name: str) -> str | None: ...
+    def set_user_env(self, name: str, value: str) -> None: ...
+    def write_receipt(self, path: str, receipt: Mapping[str, Any]) -> None: ...
+    def processes(self) -> list[Mapping[str, Any]]: ...
+    def launch(self, executable: str, *, user_sid: str, session: str) -> None: ...
+    def now(self) -> float: ...
+    def sleep(self, seconds: float) -> None: ...
+
+
+def _safe_tree(probe: WindowsProbe, path: str) -> None:
+    """Reject reparse points anywhere in the target's ancestor chain."""
+    info = probe.inspect_path(path)
+    if info.get("exists") and (info.get("symlink") or info.get("reparse")):
+        raise DeployError("reparse/link path rejected")
+    ancestors = info.get("ancestors")
+    if not isinstance(ancestors, list):
+        raise DeployError("ancestor inspection unavailable")
+    for item in ancestors:
+        if not isinstance(item, Mapping) or item.get("symlink") or item.get("reparse"):
+            raise DeployError("reparse/link ancestor rejected")
+
+
+def _source(probe: WindowsProbe, path: str) -> tuple[bytes, str]:
+    _safe_tree(probe, path)
+    data = probe.read_bytes(path)
+    return data, _digest(data)
+
+
+def _input_hashes(probe: WindowsProbe, scope: Scope) -> None:
+    """Pin the fills source and complete Custom tree when the adapter exposes them."""
+    getter = getattr(probe, "input_hashes", None)
+    if getter is None:
+        return
+    values = getter()
+    if not isinstance(values, Mapping) or values.get("fills_sha") != scope.fills_sha or values.get("all_custom_sha") != scope.all_custom_sha:
+        raise DeployError("compile inputs changed or unavailable")
+
+
+class Backend:
+    def __init__(self, probe: WindowsProbe, *, clock: Callable[[], float] | None = None,
+                 timeout: float = 30.0) -> None:
+        self.p, self.clock, self.timeout = probe, clock or probe.now, timeout
+        if timeout <= 0: raise DeployError("timeout must be positive")
+        self._scope: Scope | None = None
+        self._receipt: dict[str, Any] = {}
+
+    def _require(self, scope: Scope) -> None:
+        if self._scope is not None and scope != self._scope: raise DeployError("scope changed")
+
+    def preflight(self, scope: Mapping[str, Any]) -> Mapping[str, Any]:
+        s = Scope.from_mapping(scope); self._scope = s
+        for path in (STAGED, ACTIVE, DLL, BACKUP, EXE): _safe_tree(self.p, path)
+        staged, staged_sha = _source(self.p, STAGED)
+        active, active_sha = _source(self.p, ACTIVE)
+        _input_hashes(self.p, s)
+        if staged_sha != s.artifact_sha: raise DeployError("staged artifact hash mismatch")
+        if active_sha != s.old_source_sha: raise DeployError("active source hash mismatch")
+        if VERSION.search(staged.decode("utf-8")) is None or VERSION.search(staged.decode("utf-8")).group(1) != s.version:
+            raise DeployError("artifact version mismatch")
+        return MappingProxyType({"staged_sha": staged_sha, "active_sha": active_sha,
+                                 "fills_sha": s.fills_sha, "all_custom_sha": s.all_custom_sha})
+
+    def backup(self, scope: Mapping[str, Any]) -> Mapping[str, Any]:
+        s = Scope.from_mapping(scope); self._require(s)
+        _, sha = _source(self.p, ACTIVE)
+        if sha != s.old_source_sha: raise DeployError("active source changed before backup")
+        target = BACKUP + "\\" + s.request_uuid + ".cs"
+        _safe_tree(self.p, target); self.p.copy_file(ACTIVE, target)
+        self._receipt["backup"] = target
+        return MappingProxyType({"path": target, "sha256": sha, "request_uuid": s.request_uuid})
+
+    def migrate_auth(self, scope: Mapping[str, Any]) -> Mapping[str, Any]:
+        s = Scope.from_mapping(scope); self._require(s)
+        old, sha = _source(self.p, ACTIVE)
+        if sha != s.old_source_sha: raise DeployError("source changed before credential migration")
+        match = AUTH.search(old.decode("utf-8"))
+        if not match: raise DeployError("legacy heartbeat token unavailable")
+        token = match.group(1)
+        existing = self.p.read_user_env("RALPH_NT_WEBHOOK_TOKEN")
+        if existing is not None and (not TOKEN.fullmatch(existing) or existing.lower() != token.lower()):
+            raise DeployError("existing User token mismatch")
+        if existing is None: self.p.set_user_env("RALPH_NT_WEBHOOK_TOKEN", token)
+        if self.p.read_user_env("RALPH_NT_WEBHOOK_TOKEN") != token:
+            raise DeployError("User token verification failed")
+        return MappingProxyType({"migrated": existing is None, "configured": True})
+
+    def replace_source(self, scope: Mapping[str, Any]) -> Mapping[str, Any]:
+        s = Scope.from_mapping(scope); self._require(s)
+        staged, staged_sha = _source(self.p, STAGED)
+        active, active_sha = _source(self.p, ACTIVE)
+        if staged_sha != s.artifact_sha or active_sha != s.old_source_sha: raise DeployError("source pin changed")
+        if VERSION.search(staged.decode("utf-8")).group(1) != s.version: raise DeployError("version changed")
+        self.p.atomic_replace(STAGED, ACTIVE)
+        _, result = _source(self.p, ACTIVE)
+        if result != s.artifact_sha: raise DeployError("atomic source replacement verification failed")
+        return MappingProxyType({"sha256": result})
+
+    def compile(self, scope: Mapping[str, Any], session: Any) -> Mapping[str, Any]:
+        s = Scope.from_mapping(scope); self._require(s)
+        # Every individual UI action is one callback.  pywinauto is imported by
+        # the supplied session/adapter only when this method is actually used.
+        before = self.p.inspect_path(DLL).get("mtime")
+        for action in ("open_editor", "open_ninjascript_editor", "focus_heartbeat_source", "compile_f5"):
+            result = session.action(lambda name=action: session.ui_action(name))
+            if result is False: raise DeployError(f"UI action failed: {action}")
+        deadline = self.clock() + self.timeout
+        while self.clock() < deadline:
+            info = self.p.inspect_path(DLL)
+            if info.get("mtime") != before: break
+            self.p.sleep(.1)
+        else: raise DeployError("compile DLL mtime did not change")
+        dll = self.p.read_bytes(DLL)
+        text = dll.decode("utf-16", "ignore") + dll.decode("utf-8", "ignore")
+        if any(marker not in text for marker in REQUIRED_MARKERS): raise DeployError("compiled DLL markers missing")
+        if s.version not in text: raise DeployError("compiled DLL version missing")
+        errors = self.p.inspect_path(DLL).get("compile_errors", [])
+        if errors: raise DeployError("compile errors present")
+        staged, sh = _source(self.p, STAGED); active, ah = _source(self.p, ACTIVE)
+        _input_hashes(self.p, s)
+        if sh != s.artifact_sha or ah != s.artifact_sha: raise DeployError("compile source pins changed")
+        return MappingProxyType({"dll_sha256": _digest(dll), "mtime": self.p.inspect_path(DLL).get("mtime")})
+
+    def close(self, scope: Mapping[str, Any], session: Any) -> Mapping[str, Any]:
+        s = Scope.from_mapping(scope); self._require(s)
+        if not session.action(lambda: session.ui_close_owned_window()): raise DeployError("graceful close failed")
+        deadline = self.clock() + self.timeout
+        while self.clock() < deadline:
+            if not any(x.get("pid") == s.pid and x.get("start_ticks") == s.start_ticks for x in self.p.processes()):
+                return MappingProxyType({"closed": True})
+            self.p.sleep(.1)
+        raise DeployError("old NinjaTrader process did not exit")
+
+    def launch(self, scope: Mapping[str, Any]) -> Mapping[str, Any]:
+        s = Scope.from_mapping(scope); self._require(s); self.p.launch(EXE, user_sid=s.user_sid, session=s.session)
+        return MappingProxyType({"launched": True})
+
+    def verify(self, scope: Mapping[str, Any]) -> Mapping[str, Any]:
+        s = Scope.from_mapping(scope); self._require(s)
+        _, source_sha = _source(self.p, ACTIVE); dll = self.p.read_bytes(DLL)
+        text = dll.decode("utf-16", "ignore") + dll.decode("utf-8", "ignore")
+        if source_sha != s.artifact_sha or s.version not in text: raise DeployError("post-launch artifact mismatch")
+        candidates = [x for x in self.p.processes() if x.get("name") == "NinjaTrader" and x.get("user_sid") == s.user_sid and x.get("session") == s.session]
+        if len(candidates) != 1 or candidates[0].get("start_ticks", -1) <= self.p.inspect_path(DLL).get("mtime", -1):
+            raise DeployError("new scoped process is not proven fresh")
+        proc = candidates[0]; receipt = self.p.inspect_path(f"%LOCALAPPDATA%\\Ralph\\TickHeartbeat\\heartbeat-config-{proc['pid']}.json").get("json")
+        if (not isinstance(receipt, Mapping) or receipt.get("pid") != proc["pid"]
+                or receipt.get("startTicks") != proc.get("start_ticks")
+                or receipt.get("addonVersion") != s.version or receipt.get("configured") is not True
+                or receipt.get("sourceSHA") != s.artifact_sha
+                or receipt.get("fillsSHA") != s.fills_sha
+                or receipt.get("allCustomSHA") != s.all_custom_sha):
+            raise DeployError("runtime heartbeat receipt missing or stale")
+        return MappingProxyType({"verified": True, "pid": proc["pid"], "version": s.version})
+
+
+def build_backend(probe: WindowsProbe, **kwargs: Any) -> Backend:
+    return Backend(probe, **kwargs)
+
+
+class NativeNinjaTraderSession:
+    """Lazy pywinauto adapter with bounded native selectors.
+
+    Construction is safe on non-Windows hosts.  Import and window discovery
+    happen only when an attended operation is actually requested.
+    """
+    def __init__(self, pid: int):
+        self.pid = pid
+        self._window = None
+
+    def _editor(self):
+        if self._window is None:
+            from pywinauto import Desktop  # lazy, explicit dependency
+            windows = Desktop(backend="uia").windows(process=self.pid, visible_only=True)
+            matches = [w for w in windows if "NinjaScript Editor" in (w.window_text() or "")]
+            if len(matches) != 1: raise DeployError("owned NinjaScript Editor window not unique")
+            self._window = matches[0]
+        return self._window
+
+    def ui_action(self, name: str) -> bool:
+        editor = self._editor()
+        if name == "open_editor":
+            editor.child_window(title="New", control_type="MenuItem", found_index=0).invoke()
+        elif name == "open_ninjascript_editor":
+            editor.child_window(title="NinjaScript Editor", control_type="MenuItem").invoke()
+        elif name == "focus_heartbeat_source":
+            editor.child_window(title_re=r".*RalphTickHeartbeatExporter\.cs.*", control_type="TabItem").select()
+        elif name == "compile_f5":
+            editor.child_window(title="Compile", control_type="MenuItem").invoke()
+        else: raise DeployError("unsupported UI action")
+        return True
+
+    def ui_close_owned_window(self) -> bool:
+        self._editor().child_window(title="Close", control_type="Button").invoke()
+        return True
+
+
+def preflight(backend: Backend, scope: Mapping[str, Any]): return backend.preflight(scope)
+def backup(backend: Backend, scope: Mapping[str, Any]): return backend.backup(scope)
+def migrate_auth(backend: Backend, scope: Mapping[str, Any]): return backend.migrate_auth(scope)
+def replace_source(backend: Backend, scope: Mapping[str, Any]): return backend.replace_source(scope)
+def compile(backend: Backend, scope: Mapping[str, Any], session: Any): return backend.compile(scope, session)
+def close(backend: Backend, scope: Mapping[str, Any], session: Any): return backend.close(scope, session)
+def launch(backend: Backend, scope: Mapping[str, Any]): return backend.launch(scope)
+def verify(backend: Backend, scope: Mapping[str, Any]): return backend.verify(scope)
