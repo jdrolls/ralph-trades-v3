@@ -19163,6 +19163,8 @@ class StrategyExecutor:
                 if not contract:
                     return False, "position snapshot has no explicit native contract"
                 raw_qty = getattr(position, "net_pos", None)
+                if isinstance(raw_qty, bool):
+                    return False, "position snapshot quantity is invalid"
                 try:
                     qty = float(raw_qty)
                 except (TypeError, ValueError, OverflowError):
@@ -19178,6 +19180,8 @@ class StrategyExecutor:
             if contract != native_contract or qty != expected_qty:
                 return False, "broker contract or signed quantity differs from exact ledger entry"
             raw_avg = getattr(position, "avg_price", None)
+            if isinstance(raw_avg, bool):
+                return False, "broker average entry price is missing or invalid"
             try:
                 broker_avg = float(raw_avg)
             except (TypeError, ValueError, OverflowError):

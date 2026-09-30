@@ -883,7 +883,8 @@ def test_saved_bracket_id_identity_conflict_stays_unlinked(pg, corruption):
     [
         "valid", "wrong_contract", "extra_position", "unrelated_order",
         "wrong_basis", "wrong_account", "flat_position", "wrong_quantity",
-        "degraded_position_read",
+        "degraded_position_read", "boolean_true_primary", "extra_false_position",
+        "boolean_true_basis",
     ],
 )
 def test_sl_overlap_native_exit_claim_requires_sole_exact_account_position(pg, monkeypatch, preflight_case):
@@ -892,12 +893,16 @@ def test_sl_overlap_native_exit_claim_requires_sole_exact_account_position(pg, m
     from types import SimpleNamespace
 
     _seed_accounts(pg)
+    long_entry = preflight_case == "boolean_true_primary"
+    entry_action = "Buy" if long_entry else "Sell"
+    entry_side = "Long" if long_entry else "Short"
+    entry_price = 1.0 if preflight_case == "boolean_true_basis" else 65.22
     claim_time = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=2)
     exit_time = datetime.now(UTC) + timedelta(seconds=1)
     entry_time = claim_time - timedelta(minutes=1)
-    _order(pg, 900, entry_time, qty=1, action="Sell")
-    _fill(pg, "x-sl-entry", "NT-SL-ENTRY", entry_time, 65.22, order_link=900, side="Short")
-    _event(pg, "NT-SL-ENTRY", entry_time, action="SellShort")
+    _order(pg, 900, entry_time, qty=1, action=entry_action)
+    _fill(pg, "x-sl-entry", "NT-SL-ENTRY", entry_time, entry_price, order_link=900, side=entry_side)
+    _event(pg, "NT-SL-ENTRY", entry_time, action="SellShort" if not long_entry else "Buy")
     with pg.cursor() as cur:
         cur.execute("""
             ALTER TABLE live_strategies
@@ -912,32 +917,38 @@ def test_sl_overlap_native_exit_claim_requires_sole_exact_account_position(pg, m
               ADD COLUMN current_price numeric,
               ADD COLUMN unrealized_pnl numeric;
             UPDATE live_strategies
-            SET current_position=-1, orphan_quarantined_at=%s,
+            SET current_position=%s, orphan_quarantined_at=%s,
                 orphan_recovery_suppressed=FALSE
             WHERE id=10;
             INSERT INTO live_positions
               (id, live_strategy_id, effective_account, contract_symbol, opened_at,
                quantity, avg_entry_price, entry_v0_mark, stop_order_id)
-            VALUES (901,10,'Broker-A','SI.v.0',%s,-1,65.22,65.0,'NT-SL');
+            VALUES (901,10,'Broker-A','SI.v.0',%s,-1,%s,65.0,'NT-SL');
             INSERT INTO nt_order_events
               (order_id, account, instrument, order_action, order_state, quantity, nt_time)
-            VALUES ('NT-SL-EXIT','Broker-A','SI DEC26','BuyToCover','Filled',1,%s);
-        """, (claim_time, entry_time.replace(tzinfo=None), exit_time))
+            VALUES ('NT-SL-EXIT','Broker-A','SI DEC26',%s,'Filled',1,%s);
+        """, (1 if long_entry else -1, claim_time, entry_time.replace(tzinfo=None), entry_price,
+              "Sell" if long_entry else "BuyToCover", exit_time))
+        if long_entry:
+            cur.execute("UPDATE live_positions SET quantity=1 WHERE id=901")
         cur.execute("""
             ALTER TABLE live_orders
               ADD COLUMN avg_fill_price numeric,
               ADD COLUMN filled_quantity integer,
               ADD COLUMN filled_at timestamptz;
             INSERT INTO live_fills (live_order_id, quantity, price, filled_at)
-            VALUES (900,1,65.22,%s);
-        """, (entry_time,))
+            VALUES (900,1,%s,%s);
+        """, (entry_price, entry_time))
     pg.commit()
 
     class _CT:
         position_reads = 0
 
         async def flatten_position_with_status(self, _account, _instrument):
+            self.flatten_calls += 1
             return True, False
+
+        flatten_calls = 0
 
         async def get_positions(self, _account=None, *, raise_on_degraded=False):
             assert raise_on_degraded
@@ -949,13 +960,18 @@ def test_sl_overlap_native_exit_claim_requires_sole_exact_account_position(pg, m
             primary = SimpleNamespace(
                 account_name="Other-A" if preflight_case == "wrong_account" else "Broker-A",
                 instrument="SI SEP26" if preflight_case == "wrong_contract" else "SI DEC26",
-                net_pos=(0 if preflight_case == "flat_position" else
-                         -2 if preflight_case == "wrong_quantity" else -1),
-                avg_price=66.0 if preflight_case == "wrong_basis" else 65.22,
+                net_pos=(True if preflight_case == "boolean_true_primary" else
+                         0 if preflight_case == "flat_position" else
+                         -2 if preflight_case == "wrong_quantity" else
+                         1 if long_entry else -1),
+                avg_price=(True if preflight_case == "boolean_true_basis" else
+                           66.0 if preflight_case == "wrong_basis" else entry_price),
             )
-            if preflight_case == "extra_position":
+            if preflight_case in {"extra_position", "extra_false_position"}:
                 return [primary, SimpleNamespace(
-                    account_name="Broker-A", instrument="NQ DEC26", net_pos=1, avg_price=20000.0,
+                    account_name="Broker-A", instrument="NQ DEC26",
+                    net_pos=False if preflight_case == "extra_false_position" else 1,
+                    avg_price=20000.0,
                 )]
             return [primary]
 
@@ -969,7 +985,8 @@ def test_sl_overlap_native_exit_claim_requires_sole_exact_account_position(pg, m
             assert raise_on_degraded
             return [{
                 "account": "Broker-A", "instrument": "SI DEC26", "isExit": True,
-                "marketPosition": "Long", "epoch": exit_time.timestamp() * 1000,
+                "marketPosition": "Short" if long_entry else "Long",
+                "epoch": exit_time.timestamp() * 1000,
                 "quantity": 1, "orderId": "NT-SL-EXIT", "price": 64.25,
             }]
 
@@ -987,7 +1004,7 @@ def test_sl_overlap_native_exit_claim_requires_sole_exact_account_position(pg, m
     executor.strategies = []
     pending_order = {
         "strategy": None, "instrument": "SI.v.0", "order_db_id": 900,
-        "quantity": 1, "action": "Sell", "placed_at": entry_time.replace(tzinfo=None),
+        "quantity": 1, "action": entry_action, "placed_at": entry_time.replace(tzinfo=None),
     }
     executor._pending_orders = [pending_order]
     executor._flatten_pending = set()
@@ -998,7 +1015,7 @@ def test_sl_overlap_native_exit_claim_requires_sole_exact_account_position(pg, m
     executor._stamp_position_close_reason = lambda *_args, **_kwargs: None
     executor._schedule_follower_reconcile_after_master_flatten = lambda *_args: None
     strategy = SimpleNamespace(
-        id=10, current_position=-1, broker_account_name="Broker-A",
+        id=10, current_position=1 if long_entry else -1, broker_account_name="Broker-A",
         instrument_id="SI.v.0", live_instrument_id="SI.v.0", contract_symbol="SI",
         orphan_quarantined_at=claim_time,
         orphan_recovery_suppressed=False,
@@ -1017,13 +1034,16 @@ def test_sl_overlap_native_exit_claim_requires_sole_exact_account_position(pg, m
         strategy, "SI", datetime.now(UTC),
     )) == 64.25
     asyncio.run(executor._sl_overlap_flatten_after_fill(
-        strategy, "SI.v.0", "Sell", datetime.now(UTC), pending_order=pending_order,
+        strategy, "SI.v.0", entry_action, datetime.now(UTC), pending_order=pending_order,
     ))
 
     if preflight_case != "valid":
-        assert strategy.current_position == -1
+        assert strategy.current_position == (1 if long_entry else -1)
         assert strategy.orphan_recovery_suppressed is False
+        assert strategy._close_intent_claimed_at is None
+        assert executor._flatten_pending == set()
         assert executor.ct_trader.position_reads == 1
+        assert executor.ct_trader.flatten_calls == 0
         with pg.cursor() as cur:
             cur.execute("SELECT orphan_quarantined_at, orphan_recovery_suppressed FROM live_strategies WHERE id=10")
             assert cur.fetchone() == (claim_time, False)
