@@ -160,6 +160,67 @@ def test_main_classification_seam_requires_timed_stop_before_retired_marker_is_e
     assert marker_only_category == "I_SUPPRESSION_DIVERGENCE"
 
 
+@pytest.mark.parametrize("at, expected", [
+    ("14:00", "A_MATCH"),
+    ("14:30", "A_MATCH"),
+    ("15:00", "I_SUPPRESSION_DIVERGENCE"),
+    ("18:00", "I_SUPPRESSION_DIVERGENCE"),
+])
+def test_main_seam_requires_actual_retired_receipt_inside_stop_window(monkeypatch, at, expected):
+    strategy = (5, "mr", "ES.v.0")
+    log = _parse_gate_logs(monkeypatch,
+        f"2026-06-22 {at}:00 ERROR src.live.risk max_drawdown_hit_disabling strategy_id=5\n")
+    log["operator_disable_windows_by_strategy"] = {5: [(_dt("14:00"), _dt("15:00"))]}
+    category, detail = M.classify_divergence(strategy, [], [], [], 1, log)
+    assert category == "A_MATCH"
+    assert M._strategy_had_risk_gate(strategy, log)  # existence alone is insufficient
+    category, detail = M._apply_historical_policy_veto_context(
+        category, detail, log["deprecated_policy_blocks_by_strategy"][5], live_count=0,
+        permissible_stop_established=M._historical_veto_receipts_covered_by_stop(strategy, log),
+    )
+    assert category == expected
+    assert "HISTORICAL POLICY VETO" in detail
+
+
+@pytest.mark.parametrize("case", ["untimed", "mixed", "other_seat", "missing_receipt", "null_timestamp"])
+def test_incomplete_or_uncovered_retired_receipts_remain_loud(monkeypatch, case):
+    line = "max_drawdown_hit_disabling strategy_id=5\n"
+    log = _parse_gate_logs(monkeypatch,
+        line if case == "untimed" else "2026-06-22 14:30:00 ERROR src.live.risk " + line)
+    if case == "mixed":
+        M._record_deprecated_policy_block(log, 5, "firm_floor_stale_snapshot",
+            "2026-06-22 18:00:00 WARNING firm_floor_stale_snapshot strategy_id=5")
+    if case == "missing_receipt":
+        log["deprecated_policy_blocks_by_strategy"][5]["max_drawdown_circuit_breaker"] += 1
+    seat = 6 if case == "other_seat" else 5
+    log["operator_disable_windows_by_strategy"] = {seat: [(_dt("14:00"), _dt("15:00"))]}
+    if case == "null_timestamp":
+        log["operator_disable_windows_by_strategy"] = {5: [(None, None)]}
+        log["current_policy_veto_receipts_by_strategy_reason"][5]["max_drawdown_circuit_breaker"] = [None]
+    assert not M._historical_veto_receipts_covered_by_stop((5, "mr", "ES.v.0"), log)
+
+
+@pytest.mark.parametrize("persisted, covered", [
+    (_dt("14:30"), True), (_dt("18:00"), False),
+])
+def test_persisted_current_receipt_uses_same_temporal_stop_coverage(persisted, covered):
+    log = {"operator_disable_windows_by_strategy": {278: [(_dt("14:00"), _dt("15:00"))]}}
+    M.hydrate_persisted_max_drawdown_evidence(
+        _RiskEvidenceDb([(278, persisted)]), date(2026, 6, 22), log
+    )
+    assert M._historical_veto_receipts_covered_by_stop((278, "mr", "ES.v.0"), log) is covered
+
+
+def test_prior_day_forensics_do_not_poison_current_receipt_stop_coverage(monkeypatch):
+    log = _parse_gate_logs(monkeypatch,
+        "2026-06-22 14:30:00 WARNING firm_floor_stale_snapshot strategy_id=278\n")
+    log["operator_disable_windows_by_strategy"] = {278: [(_dt("14:00"), _dt("15:00"))]}
+    M.hydrate_persisted_max_drawdown_evidence(
+        _RiskEvidenceDb([(278, datetime(2026, 6, 21, 14))]), date(2026, 6, 22), log
+    )
+    assert M._historical_veto_receipts_covered_by_stop((278, "mr", "ES.v.0"), log)
+
+
 def test_persisted_only_same_day_breaker_adds_one_marker_but_never_filters_bt():
     # 05:59:59 UTC on June 23 is 23:59:59 MDT on the June 22 MT audit day.
     db = _RiskEvidenceDb([(278, datetime(2026, 6, 23, 5, 59, 59))])

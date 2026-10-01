@@ -2236,8 +2236,8 @@ def _strategy_id_of(strategy):
 def _strategy_had_risk_gate(strategy, log_info) -> bool:
     """True only when a permitted stop has enough timing evidence to replay.
 
-    A marker without a parseable DLL cutoff or durable disable window cannot
-    explain a missing submission or excuse a retired policy-veto marker.
+    Window existence alone does not establish coverage of a particular missing
+    submission or retired policy-veto receipt; callers assess those separately.
     """
     if not log_info:
         return False
@@ -2245,6 +2245,41 @@ def _strategy_had_risk_gate(strategy, log_info) -> bool:
     if sid is None:
         return False
     return bool(_permissible_gate_windows(log_info, sid))
+
+
+def _historical_veto_receipts_covered_by_stop(strategy, log_info) -> bool:
+    """Excuse only current veto receipts inside this seat's actual stop windows."""
+    sid = _strategy_id_of(strategy)
+    if sid is None or not log_info:
+        return False
+    counts = _historical_policy_veto_counts(
+        (log_info.get("deprecated_policy_blocks_by_strategy") or {}).get(sid, {})
+    )
+    windows = _permissible_gate_windows(log_info, sid)
+    receipts = (log_info.get("current_policy_veto_receipts_by_strategy_reason") or {}).get(sid, {})
+    if not counts or not windows:
+        return False
+    for reason, count in counts.items():
+        times = receipts.get(reason, [])
+        # An untimed marker or legacy aggregate is not temporal proof. Every
+        # counted current receipt must have its own parseable timestamp.
+        if len(times) != count:
+            return False
+        for when in times:
+            try:
+                at = _ts_naive(when)
+                if pd.isna(at):
+                    return False
+                covered = any(
+                    (start is None or at >= _ts_naive(start))
+                    and (end is None or at < _ts_naive(end))
+                    for _reason, start, end in windows
+                )
+            except (TypeError, ValueError, OverflowError):
+                return False
+            if not covered:
+                return False
+    return True
 
 
 def _strategy_type_of(strategy):
@@ -3388,6 +3423,7 @@ def _record_deprecated_policy_block(patterns: dict, sid: int, reason: str, line:
     except ValueError:
         return
     patterns["deprecated_policy_block_timestamps_by_strategy"][sid].append(timestamp)
+    patterns["current_policy_veto_receipts_by_strategy_reason"][sid][reason].append(timestamp)
     # Keep journal-origin evidence distinct from persisted evidence. The
     # hydration path uses this to avoid double-counting one same-day breaker
     # that appears in both the journal and blowout_events, while preserving
@@ -3536,6 +3572,10 @@ def hydrate_persisted_max_drawdown_evidence(db, target_date: date, log_info: dic
             # receipts with no matching timestamp are not assumed identical.
             if not matching_journal_receipt:
                 deprecated[sid][reason] += 1
+                log_info.setdefault(
+                    "current_policy_veto_receipts_by_strategy_reason",
+                    defaultdict(lambda: defaultdict(list)),
+                ).setdefault(sid, {}).setdefault(reason, []).append(cutoff)
     return added
 
 
@@ -3619,6 +3659,7 @@ def parse_executor_logs(ssh_date_str, target_date=None):
         # trade counts.
         "deprecated_policy_blocks_by_strategy": defaultdict(lambda: defaultdict(int)),
         "deprecated_policy_block_timestamps_by_strategy": defaultdict(list),
+        "current_policy_veto_receipts_by_strategy_reason": defaultdict(lambda: defaultdict(list)),
         # Journal-origin timestamps are kept separately so persisted breaker
         # evidence can fill a missing journal receipt without duplicating one.
         "journal_deprecated_policy_block_timestamps_by_strategy_reason": defaultdict(
@@ -10712,12 +10753,10 @@ def main() -> int:
             deprecated_blocks,
             live_count=len(live_trades),
             broker_rejection_count=broker_rejection_count,
-            # A positive current-day DLL/operator/lifecycle receipt remains
-            # stronger than retired policy-veto telemetry. This exact
-            # per-strategy membership test prevents a historical marker from
-            # manufacturing Category I after the counterfactual already
-            # reached a quiet A_MATCH.
-            permissible_stop_established=_strategy_had_risk_gate(s, log_info),
+            # A different or expired stop cannot excuse these veto receipts.
+            # Require every counted current receipt to fall inside a positively
+            # evidenced stop on this seat; missing timing stays Category I.
+            permissible_stop_established=_historical_veto_receipts_covered_by_stop(s, log_info),
         )
 
         categories[cat].append({
