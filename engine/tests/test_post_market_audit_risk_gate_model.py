@@ -401,8 +401,8 @@ def test_daily_loss_limit_in_set_but_no_timestamp_does_not_suppress():
 
 
 # ── mixed permissible-stop cutoffs remain reason-specific ───────────────────
-def test_earlier_dll_does_not_backdate_later_lifecycle_stop(monkeypatch):
-    """A recoverable DLL cannot hide unmatched entries before lifecycle stop."""
+def test_earlier_dll_keeps_its_interval_before_later_lifecycle_stop(monkeypatch):
+    """A later lifecycle stop cannot erase the already documented DLL interval."""
     log = _parse_gate_logs(monkeypatch, """\
 2026-06-22 14:00:00 INFO src.live.risk daily_loss_limit_hit strategy_id=5
 2026-06-22 16:00:00 INFO src.live.executor eval_profit_take_flattened_awaiting_settlement strategy_id=5
@@ -418,9 +418,73 @@ def test_earlier_dll_does_not_backdate_later_lifecycle_stop(monkeypatch):
     assert log["risk_gate_cutoff_ts_by_strategy_reason"][5] == {
         "daily_loss_limit": _dt("14:00"), "lifecycle_stop": _dt("16:00"),
     }
-    assert filtered == entries and note is None
+    assert filtered == []
+    assert "daily_loss_limit, in 14:00:00-16:00:00Z" in note
+    assert category == "A_MATCH", detail
+    assert M._permissible_gate_windows(log, 5) == [
+        ("graduation_or_payout_lifecycle_stop", _dt("16:00"), None),
+        ("daily_loss_limit", _dt("14:00"), _dt("16:00")),
+    ]
+
+
+def test_earlier_dll_and_later_operator_stop_preserve_post_release_gap(monkeypatch):
+    log = _parse_gate_logs(monkeypatch, """\
+2026-06-22 14:00:00 INFO src.live.risk daily_loss_limit_hit strategy_id=5
+""")
+    log["operator_disable_windows_by_strategy"] = {
+        5: [(_dt("16:00"), _dt("17:00"))],
+    }
+    entries = [_e("13:00"), _e("13:30"), _e("14:30"), _e("16:30"), _e("17:30")]
+
+    filtered, note = M.apply_risk_gate_to_bt_entries(entries, 5, log)
+
+    assert filtered == [entries[0], entries[1], entries[4]]
+    assert "suppressed 2 BT entries" in note
+    assert "daily_loss_limit, in 14:00:00-16:00:00Z" in note
+    assert "operator_disable, in 16:00:00-17:00:00Z" in note
+    category, detail = M.classify_divergence(
+        (5, "mr", "ES.v.0"), filtered, [], [], 1, log
+    )
     assert category == "I_SUPPRESSION_DIVERGENCE", detail
-    assert "lifecycle stop was positively logged at 16:00:00Z" in detail
+
+
+def test_dll_inside_bounded_lifecycle_stop_does_not_mask_released_entries(monkeypatch):
+    log = _parse_gate_logs(monkeypatch, """\
+2026-06-22 14:00:00 INFO src.live.risk daily_loss_limit_hit strategy_id=5
+""")
+    log["lifecycle_stop_windows_by_strategy"] = {
+        5: [(_dt("13:00"), _dt("15:00"))],
+    }
+    entries = [_e("14:30"), _e("15:30")]
+
+    filtered, note = M.apply_risk_gate_to_bt_entries(entries, 5, log)
+
+    assert filtered == [entries[1]]
+    assert "suppressed 1 BT entry" in note
+    assert ("daily_loss_limit", _dt("14:00"), _dt("15:00")) in (
+        M._permissible_gate_windows(log, 5)
+    )
+
+
+def test_parser_retains_new_dll_after_release_without_extending_old_hit(monkeypatch):
+    log = _parse_gate_logs(monkeypatch, """\
+2026-06-22 14:00:00 INFO src.live.risk daily_loss_limit_hit strategy_id=5
+2026-06-22 16:00:00 INFO src.live.risk daily_loss_limit_hit strategy_id=5
+""")
+    log["operator_disable_windows_by_strategy"] = {
+        5: [(_dt("13:00"), _dt("15:00"))],
+    }
+    entries = [_e("14:30"), _e("15:30"), _e("16:30")]
+
+    filtered, note = M.apply_risk_gate_to_bt_entries(entries, 5, log)
+
+    assert log["risk_gate_cutoff_ts_by_strategy_reason"][5]["daily_loss_limit"] == _dt("14:00")
+    assert log["daily_loss_limit_hit_timestamps_by_strategy"][5] == [
+        _dt("14:00"), _dt("16:00"),
+    ]
+    assert filtered == [entries[1]]
+    assert "suppressed 2 BT entries" in note
+    assert ("daily_loss_limit", _dt("16:00"), None) in M._permissible_gate_windows(log, 5)
 
 
 def test_earlier_lifecycle_stop_still_filters_later_dll_entries(monkeypatch):

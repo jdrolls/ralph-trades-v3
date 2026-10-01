@@ -2285,15 +2285,27 @@ def _permissible_gate_windows(log_info, strategy_id):
             log_info.get("graduation_disable_windows_by_strategy") or {}
         ).get(strategy_id, [])
     )
-    # DLL can recover intraday. Do not carry an earlier one-shot marker past
-    # another stop, but retain a new DLL hit after every other stop was released.
+    # DLL can recover intraday. Preserve its evidenced interval before the next
+    # independent stop transition, without carrying an old hit through that
+    # transition's release/reactivation. A later stop must not retroactively
+    # erase the earlier DLL, and a new DLL hit after release starts a new window.
     if strategy_id in log_info.get("daily_loss_limit_strategy_ids", set()):
-        cutoff = _risk_gate_cutoff_for_reason(log_info, strategy_id, "daily_loss_limit")
-        if cutoff is not None and all(
-            end is not None and _ts_naive(cutoff) >= _ts_naive(end)
-            for _, _, end in windows
-        ):
-            windows.append(("daily_loss_limit", cutoff, None))
+        cutoffs = (log_info.get("daily_loss_limit_hit_timestamps_by_strategy") or {}).get(
+            strategy_id
+        )
+        if cutoffs is None:
+            cutoff = _risk_gate_cutoff_for_reason(log_info, strategy_id, "daily_loss_limit")
+            cutoffs = [] if cutoff is None else [cutoff]
+        transitions = [
+            _ts_naive(boundary)
+            for _, start, end in windows
+            for boundary in (start, end)
+            if boundary is not None
+        ]
+        for cutoff in cutoffs:
+            later_transitions = [ts for ts in transitions if ts > _ts_naive(cutoff)]
+            end = min(later_transitions) if later_transitions else None
+            windows.append(("daily_loss_limit", cutoff, end))
     return windows
 
 
@@ -3390,6 +3402,12 @@ def _record_risk_gate_cutoff(
     by_reason = patterns.setdefault(
         "risk_gate_cutoff_ts_by_strategy_reason", defaultdict(dict)
     )[sid]
+    if reason == "daily_loss_limit":
+        hits = patterns.setdefault(
+            "daily_loss_limit_hit_timestamps_by_strategy", defaultdict(list)
+        )[sid]
+        if ts not in hits:
+            hits.append(ts)
     cur = by_reason.get(reason)
     if cur is None or ts < cur:
         by_reason[reason] = ts
