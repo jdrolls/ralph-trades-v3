@@ -80,6 +80,91 @@ def test_stop_filtered_counterfactual_feeds_parity_and_keeps_released_gap(window
             assert len(hard) == expected_gap
 
 
+@pytest.mark.parametrize("window_key", [
+    "operator_disable_windows_by_strategy",
+    "lifecycle_stop_windows_by_strategy",
+    "graduation_disable_windows_by_strategy",
+])
+@pytest.mark.parametrize("release_minute, covered", [(50, False), (60, False), (61, True)])
+def test_stop_replay_and_parity_use_configured_bar_close(window_key, release_minute, covered):
+    mod = load_post_market_audit_module()
+    sid = 2022
+    strategy = (sid, "orb", "ES.v.0", json.dumps({"base_timeframe": "15m"}), "SimCT-Test")
+    start = datetime(2026, 6, 22, 14)
+    end = start + timedelta(minutes=release_minute)
+    labels = (45,) if covered else (45, 60, 75)
+    entries = [{"time": start + timedelta(minutes=minute), "action": "Buy"} for minute in labels]
+    log = {window_key: {sid: [(start, end)]}}
+    filtered, _ = mod.apply_risk_gate_to_bt_entries(entries, sid, log, base_timeframe="15m")
+    assert filtered == ([] if covered else entries)
+    assessment, _ = mod._permissible_stop_assessment(strategy, entries, [], log, 1)
+    assert assessment == ("D_RISK_GATE" if covered else None)
+    category, _ = mod.classify_divergence(strategy, filtered, [], [], 1, log)
+    assert category == ("A_MATCH" if covered else "I_SUPPRESSION_DIVERGENCE")
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        records = mod.compute_signal_parity(
+            [strategy], {}, log, set(), date(2026, 6, 22), True,
+            bt_entry_counts={sid: len(filtered)}, bt_entry_map={sid: filtered},
+        )
+    _, findings = mod.render_signal_parity(records)
+    hard = [f for f in findings if f.get("subkind") == "expected_but_not_emitted"]
+    assert len(hard) == (0 if covered else 1)
+    if not covered:
+        assert hard[0]["count"] == 3
+
+
+def test_stop_replay_keeps_actual_fill_at_actionable_close():
+    mod = load_post_market_audit_module()
+    entries = [{"time": datetime(2026, 6, 22, 14, 45), "action": "Buy"}]
+    log = {"operator_disable_windows_by_strategy": {2022: [(None, None)]}}
+    live = [{"opened_at": datetime(2026, 6, 22, 15), "action": "Buy"}]
+    assert mod.apply_risk_gate_to_bt_entries(entries, 2022, log, live, base_timeframe="15m")[0] == entries
+
+
+@pytest.mark.parametrize("window_key", [
+    "operator_disable_windows_by_strategy",
+    "lifecycle_stop_windows_by_strategy",
+    "graduation_disable_windows_by_strategy",
+])
+def test_single_signal_after_stop_release_reaches_hard_parity(window_key):
+    mod = load_post_market_audit_module()
+    sid = 2022
+    strategy = (sid, "orb", "ES.v.0", {"base_timeframe": "15m"})
+    entries = [{"time": datetime(2026, 6, 22, 14, 45), "action": "Buy"}]
+    log = {window_key: {sid: [(datetime(2026, 6, 22, 14), datetime(2026, 6, 22, 14, 50))]}}
+    filtered, _ = mod.apply_risk_gate_to_bt_entries(entries, sid, log, base_timeframe="15m")
+    assert filtered == entries
+    assert mod._permissible_stop_assessment(strategy, entries, [], log, 1)[0] is None
+    # The legacy small-count variance label may remain, but this signal cannot
+    # become a quiet match or a stop attribution and must reach the HARD lane.
+    assert mod.classify_divergence(strategy, filtered, [], [], 1, log)[0] not in {"A_MATCH", "D_RISK_GATE"}
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        records = mod.compute_signal_parity(
+            [strategy], {}, log, set(), date(2026, 6, 22), True,
+            bt_entry_counts={sid: 1}, bt_entry_map={sid: filtered},
+        )
+    hard = [f for f in mod.render_signal_parity(records)[1] if f.get("subkind") == "expected_but_not_emitted"]
+    assert len(hard) == 1 and hard[0]["count"] == 1
+
+
+def test_signal_closing_at_operator_stop_start_is_covered():
+    mod = load_post_market_audit_module()
+    strategy = (2022, "orb", "ES.v.0", {"base_timeframe": "15m"})
+    entries = [{"time": datetime(2026, 6, 22, 14, 45), "action": "Buy"}]
+    log = {"operator_disable_windows_by_strategy": {2022: [(datetime(2026, 6, 22, 15), None)]}}
+    assert mod.apply_risk_gate_to_bt_entries(entries, 2022, log, base_timeframe="15m")[0] == []
+    assert mod._permissible_stop_assessment(strategy, entries, [], log, 1)[0] == "D_RISK_GATE"
+
+
+@pytest.mark.parametrize("params", ["{malformed", {"base_timeframe": "unknown"}])
+def test_stop_replay_cannot_infer_unknown_configured_timeframe(params):
+    mod = load_post_market_audit_module()
+    entries = [{"time": datetime(2026, 6, 22, 14, 45), "action": "Buy"}]
+    log = {"operator_disable_windows_by_strategy": {2022: [(None, None)]}}
+    assert mod.apply_risk_gate_to_bt_entries(entries, 2022, log, base_timeframe="unknown")[0] == entries
+    assert mod._permissible_stop_assessment((2022, "orb", "ES.v.0", params), entries, [], log, 1)[0] is None
+
+
 @pytest.mark.parametrize("timed", [True, False])
 def test_unrealized_dll_flatten_receipts_cannot_demote_earlier_submission_gaps(monkeypatch, timed):
     mod = load_post_market_audit_module()

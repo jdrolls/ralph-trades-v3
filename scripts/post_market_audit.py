@@ -2368,8 +2368,19 @@ def _permissible_gate_windows(log_info, strategy_id):
     return windows
 
 
+def _actionable_signal_time(bar_start, base_timeframe):
+    """Return the UTC-naive bar close when a labelled signal becomes knowable."""
+    minutes = TF_MINUTES.get(base_timeframe)
+    if minutes is None:
+        raise ValueError("unknown signal base timeframe")
+    start = _ts_naive(bar_start)
+    if pd.isna(start):
+        raise ValueError("missing signal bar-start timestamp")
+    return start + pd.Timedelta(minutes=minutes)
+
+
 def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=None,
-                                  timing_tolerance_secs=0):
+                                  timing_tolerance_secs=0, base_timeframe="1m"):
     """#761 Workstream A (A2 — replay live's logged gate events). Drop BT counterfactual
     entries that fall AFTER live's OWN logged risk-gate event for this strategy, so the
     backtest declines the same trades live's risk manager declined — bringing the BT up
@@ -2381,7 +2392,8 @@ def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=No
       * Reduces ONLY the BT count (entries), never live trades. A live-side bug
         (phantom/flip — classified off the live side) is untouched, and a missed signal
         BEFORE the cutoff is untouched. So a real divergence can never be masked.
-      * Cutoff is live's ACTUAL gate-fire timestamp; entries at/before it are kept.
+      * Compare the actionable bar close, not the preserved bar-start label,
+        with the stop's inclusive start and exclusive release timestamp.
 
     Permissible sources under the activation contract:
       1. explicit operator disable — session-wide only when positively logged.
@@ -2420,8 +2432,8 @@ def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=No
 
     def _matching_window(et):
         for reason, cutoff_start, cutoff_end in windows:
-            if (cutoff_start is None or et > _ts_naive(cutoff_start)) and (
-                cutoff_end is None or et <= _ts_naive(cutoff_end)
+            if (cutoff_start is None or et >= _ts_naive(cutoff_start)) and (
+                cutoff_end is None or et < _ts_naive(cutoff_end)
             ):
                 return reason, cutoff_start, cutoff_end
         return None
@@ -2429,9 +2441,13 @@ def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=No
     kept, suppressed = [], 0
     matched_windows = []
     for e in entries:
-        et = _ts_naive(e["time"])
-        window = _matching_window(et)
-        if window is not None and not _live_near(et):
+        try:
+            et = _ts_naive(e["time"])
+            actionable = _actionable_signal_time(e["time"], base_timeframe)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return entries, "stop replay unavailable: signal time or base timeframe is unknown; no entries suppressed"
+        window = _matching_window(actionable)
+        if window is not None and not (_live_near(et) or _live_near(actionable)):
             suppressed += 1            # live genuinely declined this in-gate-window signal
             matched_windows.append(window)
         else:
@@ -2501,8 +2517,11 @@ def _permissible_stop_assessment(
         _, _, unmatched_bt, _ = _map_bt_to_live(
             bt_entries, live_trades, timing_tolerance_secs
         )
-        unmatched_times = [_ts_naive(bt_entries[index]["time"]) for index in unmatched_bt]
-    except (KeyError, TypeError, ValueError):
+        unmatched_times = [
+            _actionable_signal_time(bt_entries[index]["time"], _base_timeframe_of_strategy(strategy, require_valid=True))
+            for index in unmatched_bt
+        ]
+    except (KeyError, TypeError, ValueError, OverflowError):
         return (
             None,
             "A permissible stop was positively logged, but its BT evidence is malformed; "
@@ -2511,8 +2530,8 @@ def _permissible_stop_assessment(
 
     def _covers(entry_time, window):
         _, start, end = window
-        return (start is None or entry_time > _ts_naive(start)) and (
-            end is None or entry_time <= _ts_naive(end)
+        return (start is None or entry_time >= _ts_naive(start)) and (
+            end is None or entry_time < _ts_naive(end)
         )
 
     if unmatched_times and all(
@@ -2676,25 +2695,26 @@ def apply_position_window_to_bt_entries(entries, live_trades, timing_tolerance_s
     )
 
 
-def _base_timeframe_of_strategy(strategy) -> str:
+def _base_timeframe_of_strategy(strategy, *, require_valid=False) -> str | None:
     """Read `base_timeframe` out of the strategy tuple's params blob (index [3]).
 
     load_live_data hands the params through as a JSON *string*; the parity unit
     fixtures use short tuples and plain dicts. Anything unreadable degrades to
-    "1m", which makes the #1481 actionable-time offset a no-op rather than a
-    wrong-by-a-bar comparison.
+    "1m" for legacy position matching. Stop coverage requests valid metadata;
+    an invalid declared timeframe or malformed params cannot establish coverage.
     """
     raw = strategy[3] if len(strategy) > 3 else None
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
         except (ValueError, TypeError):
-            return "1m"
+            return None if require_valid else "1m"
     if isinstance(raw, dict):
-        tf = raw.get("base_timeframe")
+        tf = raw.get("base_timeframe", "1m")
         if isinstance(tf, str) and tf in TF_MINUTES:
             return tf
-    return "1m"
+        return None if require_valid else "1m"
+    return None if require_valid and len(strategy) > 3 else "1m"
 
 
 # #1503 — maximum seconds between an `order_outcome_unknown` marker and the
@@ -10575,7 +10595,8 @@ def main() -> int:
             if entries:
                 _gate_tol = TF_MINUTES.get(params.get("base_timeframe", "1m"), 1) * 60 * 3
                 entries, gate_note = apply_risk_gate_to_bt_entries(
-                    entries, sid, log_info, live_trades, _gate_tol
+                    entries, sid, log_info, live_trades, _gate_tol,
+                    base_timeframe=params.get("base_timeframe", "1m"),
                 )
                 # #895/#1195 — model live's max_positions / position-holding:
                 # collapse signal-only BT re-entries strictly inside a proven live-held

@@ -31,7 +31,7 @@ M = load_post_market_audit_module()
 
 
 def _e(hhmm, action="Buy"):
-    """A BT entry at 2026-06-22 HH:MM:SS UTC."""
+    """A BT signal bar starting at HH:MM UTC; the default 1m bar closes a minute later."""
     return {"time": pd.Timestamp(f"2026-06-22 {hhmm}:00", tz="UTC"), "action": action}
 
 
@@ -449,14 +449,14 @@ def test_daily_loss_limit_suppresses_after_cutoff():
         "risk_gate_softblock_span_by_strategy": {},
     }
     out, note = M.apply_risk_gate_to_bt_entries(ENTRIES, 5, log)
-    # 14:00, 14:30, 15:00 kept (<= cutoff); 15:30, 16:00 dropped.
-    assert [str(e["time"].time()) for e in out] == ["14:00:00", "14:30:00", "15:00:00"]
-    assert "suppressed 2 BT entries" in note and "daily_loss_limit" in note
+    # Only 14:00 and 14:30 close before the stop; the 15:00 bar closes at 15:01.
+    assert [str(e["time"].time()) for e in out] == ["14:00:00", "14:30:00"]
+    assert "suppressed 3 BT entries" in note and "daily_loss_limit" in note
 
 
 def test_post_gate_bt_entry_with_nearby_live_is_kept_not_masked():
     # Proximity guard: live re-entered AFTER the gate (pnl recovery), so the post-gate BT
-    # entry at 15:30 must be KEPT (live took it) — only the truly-declined 16:00 is dropped.
+    # entry at 15:30 must be KEPT (live took it); the unfilled 15:00 and 16:00 are dropped.
     log = {
         "daily_loss_limit_strategy_ids": {5},
         "emergency_disabled_strategy_ids": set(),
@@ -465,18 +465,17 @@ def test_post_gate_bt_entry_with_nearby_live_is_kept_not_masked():
     }
     live = [_live("15:30")]
     out, note = M.apply_risk_gate_to_bt_entries(ENTRIES, 5, log, live, timing_tolerance_secs=180)
-    # 15:30 kept (live near); only 16:00 (no nearby live) dropped.
-    assert [str(e["time"].time()) for e in out] == ["14:00:00", "14:30:00", "15:00:00", "15:30:00"]
-    assert "suppressed 1 BT entry" in note
+    assert [str(e["time"].time()) for e in out] == ["14:00:00", "14:30:00", "15:30:00"]
+    assert "suppressed 2 BT entries" in note
 
 
-def test_daily_loss_limit_boundary_entry_at_cutoff_is_kept():
+def test_daily_loss_limit_signal_closing_at_stop_start_is_blocked():
     log = {
         "daily_loss_limit_strategy_ids": {5},
-        "risk_gate_cutoff_ts_by_strategy": {5: _dt("16:00")},  # == last entry
+        "risk_gate_cutoff_ts_by_strategy": {5: _dt("16:01")},  # last bar becomes actionable now
     }
     out, note = M.apply_risk_gate_to_bt_entries(ENTRIES, 5, log)
-    assert len(out) == 5 and note is None  # nothing strictly after => unchanged
+    assert out == ENTRIES[:-1] and "suppressed 1 BT entry" in note
 
 
 def test_daily_loss_limit_in_set_but_no_timestamp_does_not_suppress():
@@ -1365,7 +1364,7 @@ def test_log_based_timestampless_dll_is_evidence_gap_not_stop():
 
 
 def test_timestamped_stop_keeps_pre_stop_missing_submission_loud():
-    entries = [_e("14:00"), _e("14:30"), _e("15:00")]
+    entries = [_e("14:00"), _e("14:28"), _e("15:00")]
     log = {
         "daily_loss_limit_strategy_ids": {5},
         "risk_gate_cutoff_ts_by_strategy": {5: _dt("14:30")},
@@ -1420,7 +1419,7 @@ def test_explicit_operator_disable_with_timestamp_suppresses_after():
         "operator_disable_windows_by_strategy": {5: [(_dt("14:30"), None)]},
     }
     out, note = M.apply_risk_gate_to_bt_entries(ENTRIES, 5, log)
-    assert [str(e["time"].time()) for e in out] == ["14:00:00", "14:30:00"]
+    assert [str(e["time"].time()) for e in out] == ["14:00:00"]
     assert "operator_disable" in note
 
 
