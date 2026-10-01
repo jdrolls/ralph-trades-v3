@@ -233,6 +233,30 @@ def test_persisted_breaker_does_not_collapse_journal_marker_multiplicity():
     }
 
 
+@pytest.mark.parametrize("persisted, expected_markers", [
+    (datetime(2026, 6, 22, 14, 0, 0, 987654), 1),
+    (datetime(2026, 6, 22, 14, 10), 2),
+])
+def test_persisted_breaker_deduplicates_only_matching_journal_second(persisted, expected_markers):
+    journal = datetime(2026, 6, 22, 14)
+    sid = 278
+    log = {
+        "deprecated_policy_blocks_by_strategy": {
+            sid: {"max_drawdown_circuit_breaker": 1},
+        },
+        "journal_deprecated_policy_block_timestamps_by_strategy_reason": {
+            sid: {"max_drawdown_circuit_breaker": [journal]},
+        },
+    }
+    M.hydrate_persisted_max_drawdown_evidence(
+        _RiskEvidenceDb([(sid, persisted)]), date(2026, 6, 22), log
+    )
+    assert log["deprecated_policy_blocks_by_strategy"][sid] == {
+        "max_drawdown_circuit_breaker": expected_markers,
+    }
+    assert M.apply_risk_gate_to_bt_entries(ENTRIES, sid, log)[0] is ENTRIES
+
+
 def test_audit_day_persisted_breaker_does_not_override_configured_dll_risk_gate():
     db = _RiskEvidenceDb([(278, datetime(2026, 6, 22, 14, 0, 0))])
     log = {

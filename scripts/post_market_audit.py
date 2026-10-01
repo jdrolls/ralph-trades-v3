@@ -3523,14 +3523,18 @@ def hydrate_persisted_max_drawdown_evidence(db, target_date: date, log_info: dic
         # UTC calendar date. Only a breaker that actually fired in this audit
         # day is a current forensic marker; it still never filters BT entries.
         if audit_start <= event_utc <= audit_end:
-            same_day_journal_marker = any(
-                audit_start <= _to_utc_timestamp(timestamp).to_pydatetime() <= audit_end
+            # Journal timestamps have second precision; durable timestamps
+            # include microseconds. Match that shared precision, rather than
+            # discarding a different receipt merely because it is on this day.
+            matching_journal_receipt = any(
+                _to_utc_timestamp(timestamp).to_pydatetime().replace(microsecond=0)
+                == event_utc.replace(microsecond=0)
                 for timestamp in (journal_timestamps.get(sid, {}) or {}).get(reason, [])
             )
-            # A persisted row fills a missing current-day journal receipt, but
-            # never duplicates it. Journal multiplicity is already represented
-            # by the parser's counter and is deliberately left untouched.
-            if not same_day_journal_marker:
+            # Preserve a distinct durable evidence receipt. This is a marker
+            # count, not a claim about distinct trades, submissions, or events;
+            # receipts with no matching timestamp are not assumed identical.
+            if not matching_journal_receipt:
                 deprecated[sid][reason] += 1
     return added
 
