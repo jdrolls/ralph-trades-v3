@@ -1268,7 +1268,7 @@ def hydrate_eval_lifecycle_evidence(db, target_date, log_info):
     ).astimezone(pytz.utc)
     rows = db.execute(text("""
         SELECT ls.id, ls.created_at AT TIME ZONE 'UTC' AS assignment_created_at,
-               eat.triggered_at, eat.state, eat.completed_at, eat.passed_at
+               eat.triggered_at, eat.state, eat.completed_at, eat.passed_at, eat.id
         FROM eval_auto_transitions eat
         JOIN live_strategies ls
           ON ls.sim_account_id = eat.sim_account_id
@@ -1290,7 +1290,9 @@ def hydrate_eval_lifecycle_evidence(db, target_date, log_info):
     durable = defaultdict(list)
     invalid_sids = set()
     day_start, day_end = _ts_naive(start), _ts_naive(end)
-    for sid_raw, assignment_created_at, triggered_at, state, completed_at, passed_at in rows:
+    releases = log_info.get("lifecycle_release_times_by_transition", {})
+    for (sid_raw, assignment_created_at, triggered_at, state,
+         completed_at, passed_at, transition_id) in rows:
         sid = int(sid_raw)
         opened = max(_ts_naive(triggered_at), _ts_naive(assignment_created_at))
         if state in ("passed", "reconciled_below_target"):
@@ -1309,6 +1311,20 @@ def hydrate_eval_lifecycle_evidence(db, target_date, log_info):
             closed = _ts_naive(completed_at)
         else:
             closed = None
+        # A release can be the only journal receipt in this audit day. Match
+        # the durable transition, including its account siblings, rather than
+        # guessing from another hold on the same strategy.
+        release_times = [
+            _ts_naive(when) for when in releases.get(int(transition_id), [])
+            if _ts_naive(when) >= _ts_naive(triggered_at)
+        ]
+        if release_times:
+            journal_release = min(release_times)
+            if closed is None or journal_release < closed:
+                print(f"eval_lifecycle_release_conflict: strategy {sid} "
+                      f"transition {transition_id} journal release bounds durable hold",
+                      file=sys.stderr)
+                closed = journal_release
         if closed is not None:
             if closed <= day_start:
                 continue
@@ -1326,6 +1342,16 @@ def hydrate_eval_lifecycle_evidence(db, target_date, log_info):
         sid: [(opened, closed) for opened, closed in spans if closed is not None]
         for sid, spans in windows.items()
     }
+    # Legacy journal lines without an ID can only bound a same-day episode
+    # with both receipts. Identified releases were matched above; they must
+    # never close an unrelated durable transition merely because it overlaps.
+    episodes = log_info.get("lifecycle_stop_episodes_by_strategy", {})
+    anonymous_bounded = {
+        sid: [(opened, closed) for opened, closed, transition_id in episodes[sid]
+              if closed is not None and transition_id is None]
+        if sid in episodes else spans
+        for sid, spans in bounded_journal.items()
+    }
     windows.clear()
     windows.update({sid: spans for sid, spans in bounded_journal.items() if spans})
     for sid in invalid_sids:
@@ -1337,7 +1363,7 @@ def hydrate_eval_lifecycle_evidence(db, target_date, log_info):
         bounded = bounded_journal.get(sid, [])
         safe_spans = []
         for opened, closed in spans:
-            release_times = [journal_end for journal_start, journal_end in bounded
+            release_times = [journal_end for journal_start, journal_end in anonymous_bounded.get(sid, [])
                              if (opened is None or _ts_naive(journal_end) > _ts_naive(opened))
                              and (closed is None or journal_start is None
                                   or _ts_naive(journal_start) < _ts_naive(closed))]
@@ -3412,7 +3438,11 @@ def _record_lifecycle_stop_event(patterns: dict, sid: int, line: str, action: st
         ts = datetime.strptime(f"{tm.group(1)} {tm.group(2)}", "%Y-%m-%d %H:%M:%S")
     except ValueError:
         return
-    patterns["_lifecycle_stop_events_by_strategy"][sid].append((ts, action))
+    transition = re.search(r"transition_id=(\d+)", line)
+    transition_id = int(transition.group(1)) if transition else None
+    patterns["_lifecycle_stop_events_by_strategy"][sid].append((ts, action, transition_id))
+    if action == "release" and transition_id is not None:
+        patterns["lifecycle_release_times_by_transition"][transition_id].append(ts)
 
 
 def hydrate_persisted_max_drawdown_evidence(db, target_date: date, log_info: dict) -> int:
@@ -3577,6 +3607,8 @@ def parse_executor_logs(ssh_date_str, target_date=None):
         "operator_disabled_strategy_ids": set(),
         "lifecycle_stop_strategy_ids": set(),
         "lifecycle_stop_windows_by_strategy": {},
+        "lifecycle_stop_episodes_by_strategy": {},
+        "lifecycle_release_times_by_transition": defaultdict(list),
         "_lifecycle_stop_events_by_strategy": defaultdict(list),
         # Retain historical discretionary markers without allowing them to
         # justify a missing submission. Values are telemetry-line counts, not
@@ -4175,18 +4207,23 @@ def parse_executor_logs(ssh_date_str, target_date=None):
     patterns["_risk_reasons_aggregate"] = dict(risk_reasons)
 
     for sid, events in patterns.pop("_lifecycle_stop_events_by_strategy").items():
-        spans = []
-        opened = None
-        for when, action in sorted(events, key=lambda event: event[0]):
+        episodes = []
+        opened = {}
+        for when, action, transition_id in sorted(events, key=lambda event: event[0]):
             if action == "stop":
-                if opened is None:
-                    opened = when
-            elif opened is not None:
-                spans.append((opened, when))
-                opened = None
-        if opened is not None:
-            spans.append((opened, None))
-        patterns["lifecycle_stop_windows_by_strategy"][sid] = spans
+                # Pending-entry markers omit the transition ID. They add no
+                # new episode while an identified hold is already open.
+                if transition_id is None and any(key is not None for key in opened):
+                    continue
+                opened.setdefault(transition_id, when)
+            elif transition_id in opened:
+                episodes.append((opened.pop(transition_id), when, transition_id))
+        episodes.extend((when, None, transition_id) for transition_id, when in opened.items())
+        episodes.sort(key=lambda episode: episode[0])
+        patterns["lifecycle_stop_episodes_by_strategy"][sid] = episodes
+        patterns["lifecycle_stop_windows_by_strategy"][sid] = [
+            (start, end) for start, end, _transition_id in episodes
+        ]
 
     return patterns
 
