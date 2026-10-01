@@ -2274,11 +2274,9 @@ def _permissible_gate_windows(log_info, strategy_id):
             for start, end in lifecycle_windows.get(strategy_id, [])
         )
     elif strategy_id in log_info.get("lifecycle_stop_strategy_ids", set()):
-        windows.append((
-            "graduation_or_payout_lifecycle_stop",
-            _risk_gate_cutoff_for_reason(log_info, strategy_id, "lifecycle_stop"),
-            None,
-        ))
+        cutoff = _risk_gate_cutoff_for_reason(log_info, strategy_id, "lifecycle_stop")
+        if cutoff is not None:
+            windows.append(("graduation_or_payout_lifecycle_stop", cutoff, None))
     windows.extend(
         ("graduation_or_payout_lifecycle_stop", start, end)
         for start, end in (
@@ -3170,50 +3168,33 @@ def classify_strategy_log_based(strategy_id, strategy_type_id, instrument_id, li
             broker_rejection_count=len(rejections),
         )
 
-    # D: only explicit operator/lifecycle stops and configured DLL remain
-    # permissible under the activation contract. Historical maxDD markers are
-    # handled below as deprecated policy evidence, never as D_RISK_GATE.
-    operator_windows = log_info.get("operator_disable_windows_by_strategy") or {}
-    operator_still_disabled = any(
-        end is None for _, end in operator_windows.get(strategy_id, [])
-    )
-    if strategy_id in log_info.get("operator_disabled_strategy_ids", set()) and operator_still_disabled:
+    # Without a BT counterfactual, a mid-session stop cannot establish coverage
+    # of the whole audit day. Only a durable stop active from session start and
+    # never released can explain a silent day; observed activity remains loud.
+    windows = _permissible_gate_windows(log_info, strategy_id)
+    session_stop = next((reason for reason, start, end in windows
+                         if start is None and end is None), None)
+    if (
+        session_stop is not None
+        and live_count == 0
+        and not rejections
+        and not (log_info.get("signal_emit_by_strategy") or {}).get(strategy_id, 0)
+        and not (log_info.get("order_rejected_by_strategy") or {}).get(strategy_id, 0)
+    ):
+        label = {
+            "operator_disable": "explicit operator disable",
+            "graduation_or_payout_lifecycle_stop": "configured graduation/payout lifecycle stop",
+        }[session_stop]
         return _apply_historical_policy_veto_context(
-            "D_RISK_GATE", "explicit operator disable — entry stop is permitted",
-            (log_info.get("deprecated_policy_blocks_by_strategy") or {}).get(strategy_id, {}),
-            live_count=live_count,
-            broker_rejection_count=len(rejections),
-        )
-    lifecycle_windows = log_info.get("lifecycle_stop_windows_by_strategy")
-    graduation_windows = log_info.get("graduation_disable_windows_by_strategy")
-    lifecycle_still_active = (
-        lifecycle_windows is None
-        or any(end is None for _, end in lifecycle_windows.get(strategy_id, []))
-        or any(end is None for _, end in (graduation_windows or {}).get(strategy_id, []))
-    )
-    if strategy_id in log_info.get("lifecycle_stop_strategy_ids", set()) and lifecycle_still_active:
-        return _apply_historical_policy_veto_context(
-            "D_RISK_GATE", "configured graduation/payout lifecycle stop",
+            "D_RISK_GATE", f"{label} — durable stop active throughout the audit session",
             (log_info.get("deprecated_policy_blocks_by_strategy") or {}).get(strategy_id, {}),
             live_count=live_count,
             broker_rejection_count=len(rejections),
         )
 
-    # D: daily_loss_limit from log
+    # A DLL marker without a timestamp cannot even bound its own episode.
     dll_logged = strategy_id in log_info.get("daily_loss_limit_strategy_ids", set())
-    if dll_logged and _risk_gate_cutoff_for_reason(log_info, strategy_id, "daily_loss_limit") is not None:
-        return _apply_historical_policy_veto_context(
-            "D_RISK_GATE",
-            (
-                "daily_loss_limit hit (no new entries)"
-                if live_count == 0
-                else f"daily_loss_limit hit mid-session after {live_count} trade(s)"
-            ),
-            (log_info.get("deprecated_policy_blocks_by_strategy") or {}).get(strategy_id, {}),
-            live_count=live_count,
-            broker_rejection_count=len(rejections),
-        )
-    if dll_logged and live_count == 0:
+    if dll_logged and live_count == 0 and not any(reason == "daily_loss_limit" for reason, _, _ in windows):
         return _apply_historical_policy_veto_context(
             "I_SUPPRESSION_DIVERGENCE",
             "daily_loss_limit was logged, but its timestamp is unavailable; "
@@ -3227,6 +3208,12 @@ def classify_strategy_log_based(strategy_id, strategy_type_id, instrument_id, li
         category, explanation = (
             "UNKNOWN", "no trades and no permissible DLL/lifecycle stop evidence"
         )
+        if windows:
+            explanation = (
+                "no trades; documented stop window(s) "
+                f"({', '.join(sorted({reason for reason, _, _ in windows}))}) exist, but backtest submission "
+                "coverage is unavailable — no whole-session risk-gate attribution"
+            )
     else:
         # #571 Ask #3a — a would-be LIVE_NO_BT with an entry_suspect fill is a
         # stale-fill phantom → B_DATA_SOURCE. SCOPED to the LIVE_NO_BT path (below the

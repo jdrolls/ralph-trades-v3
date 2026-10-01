@@ -118,9 +118,13 @@ def test_persisted_prior_day_breach_preserves_configured_dll_risk_gate():
         278, "mr", "ES.v.0", [], [], log
     )
 
-    assert category == "D_RISK_GATE"
-    assert "daily_loss_limit hit" in detail
+    assert category == "UNKNOWN"
+    assert "daily_loss_limit" in detail
+    assert "backtest submission coverage is unavailable" in detail
     assert "HISTORICAL POLICY VETO" not in detail
+    assert M._permissible_stop_assessment(
+        (278, "mr", "ES.v.0"), [_e("15:00")], [], log, 1
+    )[0] == "D_RISK_GATE"
 
 
 def test_main_classification_seam_requires_timed_stop_before_retired_marker_is_excused():
@@ -241,8 +245,9 @@ def test_audit_day_persisted_breaker_does_not_override_configured_dll_risk_gate(
         278, "mr", "ES.v.0", [], [], log
     )
 
-    assert category == "D_RISK_GATE"
-    assert "daily_loss_limit hit" in detail
+    assert category == "I_SUPPRESSION_DIVERGENCE"
+    assert "daily_loss_limit" in detail
+    assert "backtest submission coverage is unavailable" in detail
     assert "[HISTORICAL POLICY VETO]" in detail
     assert "markers=1, not trades or submissions" in detail
 
@@ -485,6 +490,53 @@ def test_parser_retains_new_dll_after_release_without_extending_old_hit(monkeypa
     assert filtered == [entries[1]]
     assert "suppressed 2 BT entries" in note
     assert ("daily_loss_limit", _dt("16:00"), None) in M._permissible_gate_windows(log, 5)
+
+
+def test_log_based_dll_release_cannot_excuse_later_retired_veto(monkeypatch):
+    log = _parse_gate_logs(monkeypatch, """\
+2026-06-22 14:00:00 INFO src.live.risk daily_loss_limit_hit strategy_id=5
+2026-06-22 16:00:00 INFO src.live.executor eval_profit_take_flattened_awaiting_settlement strategy_id=5
+2026-06-22 17:00:00 INFO src.live.executor eval_profit_take_released_below_target strategy_id=5
+2026-06-22 18:00:00 ERROR src.live.risk max_drawdown_hit_disabling: strategy_id=5
+""")
+
+    filtered, _ = M.apply_risk_gate_to_bt_entries([_e("18:30")], 5, log)
+    category, detail = M.classify_strategy_log_based(5, "mr", "ES.v.0", [], [], log)
+
+    assert filtered == [_e("18:30")]
+    assert category == "I_SUPPRESSION_DIVERGENCE"
+    assert "backtest submission coverage is unavailable" in detail
+    assert "[HISTORICAL POLICY VETO]" in detail
+
+
+@pytest.mark.parametrize("window_key", [
+    "operator_disable_windows_by_strategy",
+    "lifecycle_stop_windows_by_strategy",
+    "graduation_disable_windows_by_strategy",
+])
+def test_log_based_mid_session_stop_does_not_claim_whole_day_coverage(window_key):
+    log = {window_key: {5: [(_dt("16:00"), None)]}}
+    category, detail = M.classify_strategy_log_based(5, "mr", "ES.v.0", [], [], log)
+    assert category == "UNKNOWN"
+    assert "no whole-session risk-gate attribution" in detail
+
+
+def test_log_based_durable_session_stop_requires_no_contradictory_activity():
+    log = {"operator_disable_windows_by_strategy": {5: [(None, None)]}}
+    category, detail = M.classify_strategy_log_based(5, "mr", "ES.v.0", [], [], log)
+    assert category == "D_RISK_GATE" and "throughout the audit session" in detail
+
+    log["signal_emit_by_strategy"] = {5: 1}
+    category, detail = M.classify_strategy_log_based(5, "mr", "ES.v.0", [], [], log)
+    assert category == "UNKNOWN"
+    assert "coverage is unavailable" in detail
+
+
+def test_untimed_lifecycle_marker_cannot_create_session_start_window():
+    log = {"lifecycle_stop_strategy_ids": {5}, "risk_gate_cutoff_ts_by_strategy": {}}
+    assert M._permissible_gate_windows(log, 5) == []
+    assert not M._strategy_had_risk_gate((5, "mr", "ES.v.0"), log)
+    assert M.classify_strategy_log_based(5, "mr", "ES.v.0", [], [], log)[0] == "UNKNOWN"
 
 
 def test_earlier_lifecycle_stop_still_filters_later_dll_entries(monkeypatch):
@@ -1176,6 +1228,8 @@ def test_logged_session_wide_operator_or_lifecycle_stop_is_risk_gate(stop_key, e
     log = {stop_key: {5}, "risk_gate_cutoff_ts_by_strategy": {}}
     if stop_key == "operator_disabled_strategy_ids":
         log["operator_disable_windows_by_strategy"] = {5: [(None, None)]}
+    else:
+        log["lifecycle_stop_windows_by_strategy"] = {5: [(None, None)]}
 
     category, detail = M.classify_divergence(
         (5, "mr", "ES.v.0"), entries, [], [], 1, log

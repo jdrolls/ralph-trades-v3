@@ -52,6 +52,34 @@ def _pos_map_with(sid: int, n: int) -> dict:
     return {sid: [{"action": "Buy"}] * n}
 
 
+@pytest.mark.parametrize("window_key", [
+    "operator_disable_windows_by_strategy",
+    "lifecycle_stop_windows_by_strategy",
+    "graduation_disable_windows_by_strategy",
+])
+def test_stop_filtered_counterfactual_feeds_parity_and_keeps_released_gap(window_key):
+    """Exercise the audit caller's stop replay -> parity -> rendered finding seam."""
+    mod = load_post_market_audit_module()
+    sid = 2022
+    start, end = datetime(2026, 6, 22, 14), datetime(2026, 6, 22, 15)
+    covered = [{"time": start + timedelta(minutes=m), "action": "Buy"}
+               for m in (10, 20, 30)]
+    released = {"time": end + timedelta(minutes=30), "action": "Buy"}
+    log = {window_key: {sid: [(start, end)]}}
+
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        for entries, expected_gap in ((covered, 0), (covered + [released], 1)):
+            filtered, _ = mod.apply_risk_gate_to_bt_entries(entries, sid, log)
+            records = mod.compute_signal_parity(
+                [_strategy_tuple(sid)], {}, log, set(), date(2026, 6, 22), True,
+                bt_entry_counts={sid: len(filtered)}, bt_entry_map={sid: filtered},
+            )
+            _, findings = mod.render_signal_parity(records)
+            assert records[0]["expected_but_not_emitted"] == expected_gap
+            hard = [f for f in findings if f.get("subkind") == "expected_but_not_emitted"]
+            assert len(hard) == expected_gap
+
+
 def _redirect_signal_parity_jsonl(tmp_path, monkeypatch) -> Path:
     jsonl_dir = tmp_path / "live" / "ralph-trades-v3" / "logs"
     jsonl_dir.mkdir(parents=True)
