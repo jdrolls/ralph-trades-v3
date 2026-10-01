@@ -80,6 +80,72 @@ def test_stop_filtered_counterfactual_feeds_parity_and_keeps_released_gap(window
             assert len(hard) == expected_gap
 
 
+@pytest.mark.parametrize("timed", [True, False])
+def test_unrealized_dll_flatten_receipts_cannot_demote_earlier_submission_gaps(monkeypatch, timed):
+    mod = load_post_market_audit_module()
+    sid = 2022
+    lines = "\n".join(
+        (f"2026-06-22 16:{minute:02d}:00 WARNING src.live.executor " if timed else "")
+        + f"daily_loss_limit_unrealized_hit: strategy_id={sid} — flattening"
+        for minute in (0, 5, 10)
+    )
+    result = mock.Mock(returncode=0, stdout=lines, stderr="")
+    monkeypatch.setattr("subprocess.run", lambda *_args, **_kwargs: result)
+    monkeypatch.setattr(mod, "_line_within_mt_day", lambda *_args: True)
+    log = mod.parse_executor_logs("2026-06-22", target_date=date(2026, 6, 22))
+    entries = [{"time": datetime(2026, 6, 22, hour, minute), "action": "Buy"}
+               for hour, minute in ((14, 0), (14, 30), (15, 0))]
+    filtered, _ = mod.apply_risk_gate_to_bt_entries(entries, sid, log)
+    assert filtered == entries
+    assert mod.classify_divergence((_strategy_tuple(sid)), filtered, [], [], 1, log)[0] == "I_SUPPRESSION_DIVERGENCE"
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        records = mod.compute_signal_parity(
+            [_strategy_tuple(sid)], {}, log, set(), date(2026, 6, 22), True,
+            bt_entry_counts={sid: len(filtered)}, bt_entry_map={sid: filtered},
+        )
+    assert records[0]["suppression_gates_fired"] == {"daily_loss_limit": 3}
+    assert records[0]["expected_gap_explainable"] is False
+    _, findings = mod.render_signal_parity(records)
+    hard = [f for f in findings if f.get("subkind") == "expected_but_not_emitted"]
+    assert len(hard) == 1 and hard[0]["count"] == 3
+    assert not any(f.get("kind") == "I_DEMOTED_RISK_GATE" for f in findings)
+
+
+def test_timed_configured_dll_stop_is_replayed_before_parity(monkeypatch):
+    mod = load_post_market_audit_module()
+    sid = 2022
+    result = mock.Mock(returncode=0, stdout=(
+        "2026-06-22 14:00:00 WARNING src.live.risk daily_loss_limit_hit strategy_id=2022"
+    ), stderr="")
+    monkeypatch.setattr("subprocess.run", lambda *_args, **_kwargs: result)
+    log = mod.parse_executor_logs("2026-06-22", target_date=date(2026, 6, 22))
+    entries = [{"time": datetime(2026, 6, 22, 15, minute), "action": "Buy"}
+               for minute in (0, 10, 20)]
+    filtered, _ = mod.apply_risk_gate_to_bt_entries(entries, sid, log)
+    assert filtered == []
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        records = mod.compute_signal_parity(
+            [_strategy_tuple(sid)], {}, log, set(), date(2026, 6, 22), True,
+            bt_entry_counts={sid: len(filtered)}, bt_entry_map={sid: filtered},
+        )
+    assert records[0]["expected_but_not_emitted"] == 0
+    assert not mod.render_signal_parity(records)[1]
+
+
+@pytest.mark.parametrize("bucket", ["expected_but_not_emitted", "emitted_but_not_executed"])
+def test_legacy_dll_explainable_boolean_cannot_hide_unmatched_submissions(bucket):
+    mod = load_post_market_audit_module()
+    rec = _expected_gap_record(2022, {"daily_loss_limit": 3}, "daily_loss_limit")
+    rec.update({"expected_gap_explainable": True, "emitted_gap_explainable": True,
+                "explainable": True, "expected_but_not_emitted": 0,
+                "emitted_but_not_executed": 0})
+    rec[bucket] = 3
+    _, findings = mod.render_signal_parity([rec])
+    hard = [f for f in findings if f.get("subkind") == bucket]
+    assert len(hard) == 1 and hard[0]["count"] == 3
+    assert not any(f.get("kind") == "I_DEMOTED_RISK_GATE" for f in findings)
+
+
 def _redirect_signal_parity_jsonl(tmp_path, monkeypatch) -> Path:
     jsonl_dir = tmp_path / "live" / "ralph-trades-v3" / "logs"
     jsonl_dir.mkdir(parents=True)

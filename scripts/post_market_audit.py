@@ -7878,8 +7878,12 @@ SUPPRESSION_GATE_ORDER = [
 # Category I finding so a broken deployment doesn't hide behind this gate.
 EXPLAINABLE_GATES = frozenset({
     "news_lockout",
-    "daily_loss_limit",
 })
+
+# A configured DLL entry stop is applied to the timed BT counterfactual by
+# apply_risk_gate_to_bt_entries before parity. The separately parsed unrealized
+# DLL marker reports a flatten attempt, not a rejected submission or a confirmed
+# close. Its aggregate count cannot explain either residual submission gap.
 
 # These legacy markers remain parsable so historical reports stay forensic,
 # but under the activation contract they are deprecated discretionary policy
@@ -9160,7 +9164,15 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
     for r in non_bench:
         if r["is_bench"]:
             continue
-        emitted_gap_explainable = r.get("emitted_gap_explainable", r["explainable"])
+        # Revalidate legacy booleans against current eligible receipt kinds.
+        # Old count-only DLL records must not suppress an emitted-gap finding.
+        emitted_gap_explainable = (
+            bool(r.get("emitted_gap_explainable", r["explainable"]))
+            and sum(int((r.get("suppression_gates_fired") or {}).get(name, 0))
+                    for name in EXPLAINABLE_GATES)
+            >= int(r.get("emitted_but_not_executed", 0))
+            and not _loud_firm_floor_config_gate(r.get("suppression_gates_fired"))
+        )
         if (
             r["emitted_but_not_executed"] >= 1
             and not emitted_gap_explainable

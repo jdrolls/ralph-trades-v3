@@ -200,13 +200,13 @@ def test_classify_divergence_suspect_does_not_mask_phantom_bug():
     )
 
 
-def test_log_based_suspect_does_not_mask_risk_gate():
-    """A suspect fill on an emergency-disabled strategy must stay D_RISK_GATE —
-    the log-based suspect gate only guards the LIVE_NO_BT path."""
+def test_retired_emergency_disable_does_not_mask_suspect_fill_evidence():
+    """A retired breaker ID cannot explain submissions or erase suspect-fill evidence."""
     audit = load_post_market_audit_module()
     live_trades = [_trade(action="Buy", pnl=4550.0, entry_suspect=True)]
-    cat, _ = audit.classify_strategy_log_based(
+    cat, detail = audit.classify_strategy_log_based(
         243, None, "GC.v.0", live_trades, [],
         {"emergency_disabled_strategy_ids": {243}},
     )
-    assert cat == "D_RISK_GATE", f"emergency-disable must NOT be masked; got {cat}"
+    assert cat == "B_DATA_SOURCE"
+    assert "suspect" in detail.lower()
