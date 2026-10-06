@@ -12,6 +12,7 @@ import asyncio
 import json
 import os
 import sys
+import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,6 +35,14 @@ PROBE_DELAY_SECONDS = 2
 BROKER_TIMEOUT_SECONDS = 30
 FLAT_TIMEOUT_SECONDS = 30
 POLL_SECONDS = 1
+# Bound the remaining path from a pre-buy safety check through the latest
+# bounded order/fill-confirmation attempt at which cleanup may be dispatched.
+# Include the final loop ownership query, cleanup ownership query, and gate
+# evaluation budget. The production gate itself keeps an additional 20-second
+# send buffer.
+PROBE_CLEANUP_WINDOW_SECONDS = 3 * BROKER_TIMEOUT_SECONDS + POLL_SECONDS
+OWNERSHIP_QUERY_TIMEOUT_SECONDS = 1
+GATE_EVALUATION_BUDGET_SECONDS = 2
 
 EXIT_OK = 0
 EXIT_ASSERTION_FAILED = 1
@@ -134,6 +143,120 @@ def _get_db() -> object:
     return get_db()
 
 
+def _get_ownership_db() -> object:
+    """Use a dedicated owner session with bounded lock/statement waits."""
+    engine_path = str(ENGINE_DIR)
+    if engine_path not in sys.path:
+        sys.path.insert(0, engine_path)
+    from src.database.connection import get_db_bounded
+    context = get_db_bounded(
+        statement_timeout=f"{OWNERSHIP_QUERY_TIMEOUT_SECONDS}s",
+        lock_timeout="250ms",
+    )
+    return _BoundedOwnershipContext(context)
+
+
+class _BoundedOwnershipSession:
+    """Pin the lease backend and make any failed assertion permanently sticky.
+
+    Never recover a failed ownership query for later probes or cleanup: that
+    could reconnect to a different backend after the session advisory lock was
+    lost. The only permitted next operation is release; an ambiguous acquire or
+    failed unlock invalidates the connection so PostgreSQL releases its lock.
+    """
+    def __init__(self, session: object) -> None:
+        self._session = session
+        self._backend_pid: int | None = None
+        self._failed = False
+        self._lock_acquired = False
+        self._unlocked = False
+        self._invalidated = False
+
+    @staticmethod
+    def _sql(statement: object) -> str:
+        return str(getattr(statement, "text", statement)).casefold()
+
+    @staticmethod
+    def _row_value(row: object, field: str) -> object:
+        mapping = getattr(row, "_mapping", None)
+        if mapping is not None and field in mapping:
+            return mapping[field]
+        return row[0]
+
+    def _invalidate(self) -> None:
+        if not self._invalidated:
+            self._invalidated = True
+            self._session.invalidate()
+
+    def execute(self, statement: object, parameters: dict[str, object] | None = None) -> object:
+        sql = self._sql(statement)
+        is_acquire = "pg_try_advisory_lock" in sql
+        is_unlock = "pg_advisory_unlock" in sql
+        is_backend = "pg_backend_pid" in sql
+        if self._failed and not is_unlock:
+            raise OwnershipError("SimRalph-Test ownership session was already lost")
+        try:
+            result = self._session.execute(statement, parameters)
+            if is_acquire or is_unlock or is_backend:
+                row = result.fetchone()
+                field = ("acquired" if is_acquire else "released" if is_unlock else "backend_pid")
+                value = self._row_value(row, field)
+                if is_acquire:
+                    self._lock_acquired = value is True
+                elif is_unlock:
+                    self._unlocked = value is True
+                else:
+                    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+                        raise OwnershipError("ownership backend pid was malformed")
+                    if self._backend_pid is None:
+                        self._backend_pid = value
+                    elif value != self._backend_pid:
+                        self._failed = True
+                        self._invalidate()
+                        raise OwnershipError("ownership session reconnected to a different PostgreSQL backend")
+                return _BufferedRow(value_row=row)
+            return result
+        except Exception:
+            self._failed = True
+            if is_acquire or is_unlock:
+                self._invalidate()
+            raise
+
+    def close(self) -> object:
+        return self._session.close()
+
+
+class _BufferedRow:
+    def __init__(self, value_row: object) -> None:
+        self._row = value_row
+        self._used = False
+
+    def fetchone(self) -> object:
+        if self._used:
+            return None
+        self._used = True
+        return self._row
+
+
+
+class _BoundedOwnershipContext:
+    def __init__(self, context: object) -> None:
+        self._context = context
+        self._wrapped: _BoundedOwnershipSession | None = None
+
+    def __enter__(self) -> _BoundedOwnershipSession:
+        session = self._context.__enter__()
+        self._wrapped = _BoundedOwnershipSession(session)
+        return self._wrapped
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> object:
+        if self._wrapped is not None and self._wrapped._lock_acquired and not self._wrapped._unlocked:
+            # Covers acquire-success followed by an assertion failure before
+            # SimRalphTestOwnership could return a lease object to its caller.
+            self._wrapped._invalidate()
+        return self._context.__exit__(exc_type, exc, tb)
+
+
 def _row_value(row: object, field: str) -> object:
     mapping = getattr(row, "_mapping", None)
     if mapping is None or field not in mapping:
@@ -197,6 +320,39 @@ def _position_root(position: object) -> str:
     return instrument.split(None, 1)[0].upper()
 
 
+def _exit_send_is_safe(instrument: str, now: datetime) -> bool:
+    """Use the production closeposition gate before opening a probe position.
+
+    A probe is not safe to start unless the exact same safety policy used by
+    ``CrossTradeTrader.flatten_position`` permits its cleanup at dispatch time.
+    This check deliberately does not weaken or bypass the executor's OCO guard.
+    """
+    engine_path = str(ENGINE_DIR)
+    if engine_path not in sys.path:
+        sys.path.insert(0, engine_path)
+    from src.live.session import cme_exit_send_safe
+
+    return cme_exit_send_safe(f"{instrument}.v.0", now)
+
+
+def _probe_cleanup_window_safe(
+    gate: Callable[[str, datetime], bool], instrument: str, now: datetime,
+) -> bool:
+    """Require cleanup to remain permitted through the bounded probe window."""
+    started = time.monotonic()
+    if not gate(instrument, now):
+        return False
+    if time.monotonic() - started > GATE_EVALUATION_BUDGET_SECONDS:
+        return False
+    latest_cleanup_dispatch = now + timedelta(seconds=(
+        PROBE_CLEANUP_WINDOW_SECONDS + 2 * OWNERSHIP_QUERY_TIMEOUT_SECONDS
+        + GATE_EVALUATION_BUDGET_SECONDS
+    ))
+    if not gate(instrument, latest_cleanup_dispatch):
+        return False
+    return time.monotonic() - started <= GATE_EVALUATION_BUDGET_SECONDS
+
+
 async def _bounded(awaitable: object, timeout: int) -> object:
     return await asyncio.wait_for(awaitable, timeout=timeout)  # type: ignore[arg-type]
 
@@ -256,11 +412,13 @@ async def _flatten_and_verify(
 async def probe_contract(
     trader: object, instrument: str, resolved_contract: str,
     *, ownership_checker: Callable[[], None] | None = None,
+    exit_send_safety: Callable[[str, datetime], bool] | None = None,
 ) -> PreflightResult:
     """Round-trip one contract while retaining exclusive Test-account ownership."""
     failure: Optional[str] = None
     ownership_failure: OwnershipError | None = None
     dispatched = False
+    cleanup_gate_refused = False
     initial_flat: bool | None = None
     flat: bool = False
     cleanup_note = ""
@@ -278,33 +436,55 @@ async def probe_contract(
             initial_flat = False
         else:
             initial_flat = True
-            # Mark dispatched before awaiting the broker: a timeout can have
-            # reached CrossTrade and must be cleaned up if ownership remains.
             assert_ownership()
-            dispatched = True
-            placed = await _bounded(trader.place_order(
-                account_name=TEST_ACCOUNT,
-                instrument_id=f"{instrument}.v.0",
-                action="Buy",
-                order_type="MARKET",
-                quantity=1,
-            ), BROKER_TIMEOUT_SECONDS)
-            error = getattr(placed, "error", None)
-            status = getattr(placed, "status", None)
-            if error or status not in {"Sent", "Working", "Filled"}:
-                failure = f"order rejected or outcome unknown: status={status!r} error={error!r}"
+            gate = exit_send_safety or _exit_send_is_safe
+            try:
+                cleanup_safe = _probe_cleanup_window_safe(
+                    gate, instrument, datetime.now(timezone.utc),
+                )
+            except Exception as exc:  # noqa: BLE001 — unknown gate state must not create exposure
+                cleanup_safe = False
+                failure = (
+                    f"CME exit-send safety gate unavailable ({type(exc).__name__}); "
+                    "probe order was not sent"
+                )
+            if not cleanup_safe:
+                # Do not create exposure during a session window in which the
+                # production cleanup path could refuse to send closeposition.
+                cleanup_gate_refused = True
+                if not failure:
+                    failure = (
+                        "CME exit-send safety gate does not cover the bounded probe-to-cleanup window; "
+                        "probe order was not sent"
+                    )
             else:
-                deadline = asyncio.get_running_loop().time() + BROKER_TIMEOUT_SECONDS
-                confirmed = False
-                while asyncio.get_running_loop().time() < deadline:
-                    assert_ownership()
-                    positions = await _open_positions(trader)
-                    if any(_position_root(position) == instrument for position in positions):
-                        confirmed = True
-                        break
-                    await asyncio.sleep(POLL_SECONDS)
-                if not confirmed:
-                    failure = "market order was sent but no broker position was confirmed"
+                # Mark dispatched before awaiting the broker: a timeout can
+                # have reached CrossTrade and must be cleaned up if ownership
+                # remains.
+                dispatched = True
+                placed = await _bounded(trader.place_order(
+                    account_name=TEST_ACCOUNT,
+                    instrument_id=f"{instrument}.v.0",
+                    action="Buy",
+                    order_type="MARKET",
+                    quantity=1,
+                ), BROKER_TIMEOUT_SECONDS)
+                error = getattr(placed, "error", None)
+                status = getattr(placed, "status", None)
+                if error or status not in {"Sent", "Working", "Filled"}:
+                    failure = f"order rejected or outcome unknown: status={status!r} error={error!r}"
+                else:
+                    deadline = asyncio.get_running_loop().time() + BROKER_TIMEOUT_SECONDS
+                    confirmed = False
+                    while asyncio.get_running_loop().time() < deadline:
+                        assert_ownership()
+                        positions = await _open_positions(trader)
+                        if any(_position_root(position) == instrument for position in positions):
+                            confirmed = True
+                            break
+                        await asyncio.sleep(POLL_SECONDS)
+                    if not confirmed:
+                        failure = "market order was sent but no broker position was confirmed"
     except OwnershipError as exc:
         ownership_failure = exc
         failure = str(exc)
@@ -328,6 +508,8 @@ async def probe_contract(
         return PreflightResult(instrument, resolved_contract, "failed", "flat_verification", detail, True, False)
     if ownership_failure is not None:
         return PreflightResult(instrument, resolved_contract, "failed", "ownership", detail, True, True)
+    if cleanup_gate_refused:
+        return PreflightResult(instrument, resolved_contract, "failed", "cleanup_safety", detail, False, True)
     if failure:
         return PreflightResult(instrument, resolved_contract, "failed", "broker_acceptance", failure, True, True)
     return PreflightResult(instrument, resolved_contract, "passed", probed=True, flat_verified=True)
@@ -421,16 +603,30 @@ def run_preflight(
             # Contention is an explicit failed probe and deliberately constructs
             # no CrossTrade client, hence makes zero broker order calls.
             try:
-                ownership = acquire_simralph_test_ownership(_get_db)
-            except OwnershipError as exc:
+                ownership = acquire_simralph_test_ownership(_get_ownership_db)
+            except Exception as exc:
                 results.extend(PreflightResult(
-                    item.instrument, item.resolved_contract, "failed", "ownership", str(exc), False, None,
+                    item.instrument, item.resolved_contract, "failed", "ownership",
+                    f"SimRalph-Test ownership acquisition failed ({type(exc).__name__})",
+                    False, None,
                 ) for item in pending)
             else:
                 try:
                     results.extend(asyncio.run(_probe_all(db, pending, ownership)))
                 finally:
-                    ownership.release()
+                    try:
+                        ownership.release()
+                    except Exception as exc:
+                        # Keep the probe's critical flat-verification result if
+                        # the lease transaction timed out and explicit unlock
+                        # cannot run. The bounded session invalidates itself on
+                        # an ambiguous unlock, releasing the session lock.
+                        results.extend(PreflightResult(
+                            item.instrument, item.resolved_contract, "failed",
+                            "ownership_release",
+                            f"SimRalph-Test ownership release failed ({type(exc).__name__})",
+                            False, None,
+                        ) for item in pending)
     return sorted(results, key=lambda result: result.instrument)
 
 
