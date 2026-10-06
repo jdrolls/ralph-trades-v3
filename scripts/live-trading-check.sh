@@ -149,6 +149,20 @@ log_critical() {
     fi
 }
 
+# log_warning: strong, durable diagnostic that intentionally does NOT append to
+# CRITICAL_FAILURES. Used where an observable model risk needs an immediate alert
+# but must not refuse activation of an otherwise authorized strategy.
+log_warning() {
+    local gate_id="$1"
+    local summary="$2"
+    local ts
+    ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    printf '[%s] WARNING %s — %s\n' "$ts" "$gate_id" "$summary" >> "$HEALTH_LOG" 2>/dev/null || true
+    ALERTS="${ALERTS}${gate_id} WARNING: ${summary}\n"
+    ALL_OK=false
+    send_telegram "<b>⚠️ Ralph WARNING — ${gate_id}</b>%0A${summary}" || true
+}
+
 # Timestamp for "last 30 min" log filtering
 THIRTY_MIN_AGO=$(date -u -d '30 minutes ago' '+%Y-%m-%d %H:%M' 2>/dev/null || date -u -v-30M '+%Y-%m-%d %H:%M' 2>/dev/null || echo "")
 
@@ -1210,18 +1224,18 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
     # between the entry fill and the protective-stop acceptance, so the resolved stop
     # lands on the WRONG side of the market and NinjaTrader rejects it as
     # stop-through-market — leaving the position naked until reconcile (root cause of
-    # #574). The refresh_bench enroll/promote guards (#653) prevent NEW sub-floor deploys;
-    # this runtime canary CRITICALs any ENABLED seat (live OR bench — the issue is explicit
-    # that a sub-floor bench seat is a real placement bug, not churn) whose winner sl_ticks
-    # is below its per-instrument floor (instrument_sl_floor view).
+    # #574). refresh_bench records fresh #653 floor evidence during enrollment/promotion;
+    # this runtime canary emits a strong WARNING for any ENABLED seat (live OR bench) whose
+    # winner sl_ticks is below its per-instrument floor (instrument_sl_floor view). The floor
+    # is a model-derived broker stop-through-market rejection-risk diagnostic, NOT a refusal
+    # to activate an otherwise authorized configured strategy.
     #
-    # FAIL-CLOSED on every uncertainty so the canary can never under-report: a winner whose
-    # sl_ticks is not a JSON number, OR an instrument with NO floor row (missing from the
-    # view / pess NULL), is flagged just like a true sub-floor seat. Distinct from Gate 13
-    # (session window) — this is the tightness-vs-latency placement gate.
+    # Unknown sl_ticks/floor and SQL-read failure remain observable WARNING diagnostics (never
+    # false OK), with the measured values preserved. Distinct from Gate 13 (session window) —
+    # this is the tightness-vs-latency placement signal. It intentionally does not increment
+    # CRITICAL_FAILURES, so Gate 14 alone cannot fail pre-market.
     #
-    # Fail-closed on psql error (same anti-pattern guard as Gates 7-9, 11, 12, 13). The
-    # distinctive `instrument_sl_floor` substring lets the stub harness route this query.
+    # The distinctive `instrument_sl_floor` substring lets the stub harness route this query.
     GATE14_PSQL_RC=0
     GATE14_SUBFLOOR_RAW=$(psql $DB_ARGS -F'|' -c \
         "SELECT ls.id,
@@ -1248,22 +1262,22 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
          ORDER BY ls.id" 2>&1) || GATE14_PSQL_RC=$?
 
     if (( GATE14_PSQL_RC != 0 )); then
-        log_critical "GATE_14" \
-            "psql query for sub-floor stop-loss seats failed (rc=$GATE14_PSQL_RC). Cannot verify per-instrument stop-loss floor — refusing to pass."
+        log_warning "GATE_14" \
+            "psql query for model-derived stop-loss-floor risk failed (rc=$GATE14_PSQL_RC). Floor risk is unavailable (not OK); authorized strategies remain subject to all non-model readiness gates."
     else
         # Pipe-delimited rows: id|sim_leader|role|instrument|sl_ticks|min_sl_ticks.
         # Require a pipe to count a real row (filters the bare "0" sentinel from stubs).
         GATE14_SUBFLOOR=$(echo "$GATE14_SUBFLOOR_RAW" | grep -v '^$' | grep '|' || true)
         if [[ -z "$GATE14_SUBFLOOR" ]]; then
-            echo "Gate 14 OK: 0 enabled seats below their per-instrument stop-loss floor"
+            echo "Gate 14 OK: 0 enabled seats with model-floor stop-through-market rejection risk"
         else
             GATE14_COUNT=$(echo "$GATE14_SUBFLOOR" | wc -l | tr -d ' ')
             # Format: "ls.id=303 on RTY.v.0 role=bench sl=5 floor=10; ..."
             GATE14_DETAIL=$(echo "$GATE14_SUBFLOOR" | awk -F'|' '{
                 printf "ls.id=%s on %s role=%s sl=%s floor=%s; ", $1, $4, $3, $5, $6
             }' | sed 's/; $//')
-            log_critical "GATE_14" \
-                "${GATE14_COUNT} enabled seat(s) below their per-instrument stop-loss floor (#653): ${GATE14_DETAIL}. A sub-floor stop risks broker stop-through-market rejection -> naked position (#574). Recovery: retire or re-parametrize the stop to >= the instrument floor (instrument_sl_floor), or accept the risk via refresh_bench --allow-sub-floor."
+            log_warning "GATE_14" \
+                "${GATE14_COUNT} enabled seat(s) have model-floor stop-through-market rejection risk (#653): ${GATE14_DETAIL}. A sub-floor or unavailable floor risks broker rejection -> naked position (#574). Diagnostic only: authorized strategies remain active; review configured stop/quantity/session and broker rejection visibility."
         fi
     fi
     # ========== End Gate 14 ==========

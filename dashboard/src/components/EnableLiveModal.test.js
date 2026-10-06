@@ -108,6 +108,22 @@ describe('EnableLiveModal markup', () => {
     expect(html).toContain('type="button"');
   });
 
+  test('risk-limit copy distinguishes blank limits on new and existing assignments', () => {
+    const html = renderModal({
+      id: 'w-risk',
+      name: 'orb-NQ',
+      contract_size: 1,
+      instrument_id: 'NQ.v.0',
+    });
+    expect(html).toContain('placeholder="optional — leave unset"');
+    expect(html).toContain('On a new assignment, leave a limit blank to keep it absent.');
+    expect(html).toContain('Where a reactivation path supports an existing assignment, omitted fields preserve its configured limits.');
+    expect(html).toContain('A positive per-seat Daily Loss Limit remains Ralph');
+    expect(html).toContain('enforced internal money-path breaker until explicitly changed.');
+    expect(html).toContain('Trailing drawdown is stored for reference and telemetry, not an additional firm-floor or Ralph entry veto.');
+    expect(html).toContain('Broker and firm restrictions still apply.');
+  });
+
   test('SI.v.0 fractional size uses mini step and shows exact SIL quantity', () => {
     const html = renderModal({
       id: 'w2',

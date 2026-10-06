@@ -260,6 +260,13 @@ def _strat_full() -> SimpleNamespace:
 async def test_take_flattens_but_never_graduates_or_db_disables() -> None:
     exe = _exe_full(broker="tradovate")
     strat = _strat_full()
+    # The real successful ledger close clears the in-memory position. Keep the
+    # mock's side effect so this test can assert the resulting flat state.
+    def close_position(closing_strategy, *_args):
+        closing_strategy.current_position = 0
+        return True
+
+    exe._close_position.side_effect = close_position
     cm, db = _mock_get_db()
     exe._start_eval_settlement_confirmation = MagicMock()
     with patch("src.live.executor.get_db", return_value=cm), patch(

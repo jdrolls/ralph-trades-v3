@@ -63,6 +63,7 @@ case "\$SQL" in
     *"AS headroom"*) ROUTE="gate9_cliff" ;;
     # issue #488: Gate 12 unverified real-seat canary — distinctive NOT IN list.
     *"NOT IN ('execution_verified','grandfathered')"*) ROUTE="unverified_real_seat" ;;
+    *"instrument_sl_floor"*) ROUTE="gate14_floor" ;;
     # Gate 7 (issue #223) active-instrument list — distinct from inactive_syms
     # (active = false). Lets a test stage a clean parquet cache so Gate 7 passes.
     *"active = true"*) ROUTE="active_instruments" ;;
@@ -78,6 +79,10 @@ case "\$SQL" in
     *"instruments"*"active = false"*) ROUTE="inactive_syms" ;;
 esac
 RESP_FILE="\$FIXTURE_DIR/\$ROUTE"
+if [[ "\$ROUTE" == "gate14_floor" && -f "\$FIXTURE_DIR/gate14_psql_error" ]]; then
+    printf '%s\n' 'ERROR: connection refused' >&2
+    exit 7
+fi
 if [[ -n "\$ROUTE" && -f "\$RESP_FILE" ]]; then
     cat "\$RESP_FILE"
 elif [[ "\$ROUTE" == "silent_strategies" || "\$ROUTE" == "gate9_cliff" ]]; then
@@ -174,6 +179,9 @@ EOF
 
 run_test() {
     local name="$1"
+    if [[ -n "${RALPH_HEALTH_TEST_FILTER:-}" && "$name" != *"$RALPH_HEALTH_TEST_FILTER"* ]]; then
+        return
+    fi
     local fixture_kv="$2"           # newline-separated key=value (route=response)
     local expected_exit="$3"
     local expected_grep="$4"        # regex that MUST appear in script's stderr+stdout
@@ -877,6 +885,43 @@ gate9_cliff=996|SimRalph-97|NQ.v.0|bb_squeeze|-2100|2000|-100|CRITICAL|test" \
     "1" \
     "prev" \
     "1"
+
+# ---- Test 22-24: Gate 14 warnings from the real pre-market script never veto ----
+# Stage every other hard gate clean. The psql stub routes the actual Gate 14 query,
+# and run_test asserts the process exit rather than a copied exit-code classifier.
+GATE14_CLEAN_FIXTURE="enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=10
+runs_1h=50
+runs_24h=300"
+run_test \
+    "Gate 14 measured sub-floor stays WARNING and exits 0 (#2022)" \
+    "$GATE14_CLEAN_FIXTURE
+gate14_floor=303|SimRalph-44|bench|RTY.v.0|5|10" \
+    0 \
+    "GATE_14 WARNING:.*sl=5 floor=10" \
+    "" "1" "prev" "1" \
+    "CRITICAL gate failures|CRITICAL GATE_14|GATE_14:"
+
+run_test \
+    "Gate 14 unknown floor stays WARNING and exits 0 (#2022)" \
+    "$GATE14_CLEAN_FIXTURE
+gate14_floor=999|SimRalph-9|live|ZZ.v.0|3|NULL" \
+    0 \
+    "GATE_14 WARNING:.*floor=NULL" \
+    "" "1" "prev" "1" \
+    "CRITICAL gate failures|CRITICAL GATE_14|GATE_14:"
+
+run_test \
+    "Gate 14 psql failure stays WARNING and exits 0 (#2022)" \
+    "$GATE14_CLEAN_FIXTURE
+gate14_psql_error=1" \
+    0 \
+    "GATE_14 WARNING:.*risk failed \(rc=7\)" \
+    "" "1" "prev" "1" \
+    "CRITICAL gate failures|CRITICAL GATE_14|GATE_14:"
 
 # ---- Summary ----
 echo

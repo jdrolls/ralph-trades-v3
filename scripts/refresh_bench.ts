@@ -120,10 +120,9 @@ interface CliOptions {
   wipeBench: boolean;
   // Issue #488 / PRD §9.6 — auto-bump evictions are opt-in; free-seat fills remain allowed.
   autoBumpEvict: boolean;
-  // Issue #653 — per-instrument minimum stop-loss floor gate. When false (default), any
-  // enroll/promote of a winner whose sl_ticks is below its instrument floor (or whose
-  // floor is unknown) is REJECTED fail-closed. --allow-sub-floor is the explicit operator
-  // override (logs loudly) for a deliberate sub-floor deploy.
+  // Issue #653 — retained CLI compatibility only. instrument_sl_floor is a broker-rejection
+  // risk signal, not an activation veto for an otherwise authorized strategy; all paths log
+  // the measured risk and proceed through their normal readiness gates.
   allowSubFloor: boolean;
   // Verification cohort pinning — deliberately clustered seats that picker/auto-bump must ignore.
   verificationCohortWinners: string[];
@@ -428,7 +427,27 @@ export interface ReservedSliceSummary {
   composition: ReservedSliceComposition[];
 }
 
-interface EnrollmentResult {
+export type ModelFloorRiskReason =
+  | 'sl_floor_unknown'
+  | 'sl_ticks_unknown'
+  | 'sub_sl_floor'
+  // #2022 — the optional instrument_sl_floor telemetry query itself failed. This is
+  // distinct from a successful lookup whose value is unknown, and is never a veto.
+  | 'sl_floor_lookup_failed';
+
+/**
+ * Non-blocking broker stop-through-market rejection-risk evidence captured from
+ * the fresh `instrument_sl_floor` read. Optional to preserve existing enrollment
+ * JSON consumers; present only on an enrolled result whose model-floor check was
+ * risky. `null` is an explicit unknown, never an omitted measured value.
+ */
+export interface ModelFloorRiskDiagnostic {
+  reason: ModelFloorRiskReason;
+  sl_ticks: number | null;
+  floor: number | null;
+}
+
+export interface EnrollmentResult {
   firm: string;
   phase: Phase;
   winner_id: string;
@@ -436,6 +455,8 @@ interface EnrollmentResult {
   bench_row_id: number;
   status: 'enrolled' | 'skipped' | 'deferred';
   reason?: string;
+  /** Present for enrolled authorized strategies with a non-blocking model-floor risk. */
+  model_floor_risk?: ModelFloorRiskDiagnostic;
 }
 
 interface RotationResult {
@@ -475,6 +496,8 @@ interface PromotionDelta {
   winner_id: string;
   promoted: boolean;
   reason: string;
+  /** Non-blocking model-floor telemetry risk; null fields are JSON-safe unknowns. */
+  model_floor_risk?: ModelFloorRiskDiagnostic;
 }
 
 interface RefreshSummary {
@@ -993,10 +1016,9 @@ Options:
   --confirm                    Required for first-run initial bench seeding
   --first-run                  Initial bench seeding mode (pairs with --confirm)
   --allow-roll-test            Permit enrollment of a winner with contract roll in next 14d (ISC-46 override)
-  --allow-sub-floor            Issue #653 — permit enroll/promote of a winner whose sl_ticks is below its
-                               per-instrument stop-loss floor (instrument_sl_floor). Default is fail-closed:
-                               sub-floor (or unknown-floor) winners are withheld (stop-through-market reject
-                               risk). DANGEROUS — only for a deliberate operator override; logs loudly.
+  --allow-sub-floor            Deprecated compatibility flag. instrument_sl_floor is always logged as a
+                               stop-through-market rejection-risk diagnostic; it does not veto an otherwise
+                               authorized enrollment or promotion.
   --force                      Permit per-firm bench size > 4 (ISC-37 override; logs loudly)
   --re-enroll <winner_id>      Re-enroll a previously-retired winner manually (ISC-50)
   --max-bench-per-firm <N>     Override config (rare; logs warning)
@@ -3942,32 +3964,49 @@ async function enrollFirm(
 }
 
 /**
- * Issue #653 — per-instrument minimum stop-loss floor check (fail-closed).
+ * Issue #653 — per-instrument stop-loss floor risk read.
  *
  * Does a FRESH DB read of the winner's sl_ticks and its instrument's floor from the
  * `instrument_sl_floor` view (computed from instruments.slippage_pessimistic_ticks) — it
- * does NOT trust any field carried on the candidate, mirroring the #630 vintage gate's
- * bypass-proof posture. Fail-CLOSED on EVERY uncertainty:
- *   - floor unknown (instrument missing from the view / pess NULL)  -> 'sl_floor_unknown'
- *   - sl_ticks not a JSON number on the winner                      -> 'sl_ticks_unknown'
- *   - sl_ticks < floor                                              -> 'sub_sl_floor'
- * A too-tight stop on a fast instrument is rejected at the broker as stop-through-market
- * (#653/#574); blocking the deploy is the safe default. `ok:true` ONLY when sl_ticks is a
- * number AND a floor exists AND sl_ticks >= floor.
+ * does NOT trust any candidate-carried field. The verdict is deliberately conservative:
+ * an unknown floor, unknown sl_ticks, or sub-floor stop is observable broker
+ * stop-through-market rejection risk. It is a diagnostic, not an enrollment or promotion
+ * veto: configured stops/quantity/session and every other readiness gate remain authoritative.
  */
 /**
- * Pure sl-floor decision seam (exported for unit testing; mirrors tryEnrollSessionReason).
- * Fail-CLOSED on every uncertainty — a non-number sl_ticks or an unknown floor blocks just
- * like a true sub-floor value. `ok:true` ONLY when both are finite numbers and slTicks >= floor.
+ * Pure sl-floor risk decision seam (exported for unit testing). `ok:true` means no measured
+ * model-floor risk; `ok:false` identifies the risk that callers must log explicitly during
+ * candidate evaluation, before continuing through unrelated readiness gates.
  */
+type SlFloorVerdict =
+  | { ok: true }
+  | { ok: false; reason: ModelFloorRiskReason };
+
 export function slFloorVerdict(
   slTicks: number | null,
   floor: number | null,
-): { ok: boolean; reason?: 'sl_floor_unknown' | 'sl_ticks_unknown' | 'sub_sl_floor' } {
+): SlFloorVerdict {
   if (floor === null || !Number.isFinite(floor)) return { ok: false, reason: 'sl_floor_unknown' };
   if (slTicks === null || !Number.isFinite(slTicks)) return { ok: false, reason: 'sl_ticks_unknown' };
   if (slTicks < floor) return { ok: false, reason: 'sub_sl_floor' };
   return { ok: true };
+}
+
+type SlFloorCheck = SlFloorVerdict & {
+  slTicks: number | null;
+  floor: number | null;
+};
+
+/** Translate a fresh floor read into JSON-safe enrolled-result evidence. */
+function modelFloorRiskDiagnostic(check: SlFloorCheck): ModelFloorRiskDiagnostic | undefined {
+  if (check.ok) return undefined;
+  return { reason: check.reason, sl_ticks: check.slTicks, floor: check.floor };
+}
+
+function finiteNumberOrNull(value: number | null | undefined): number | null {
+  if (value === null || value === undefined) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
 /**
@@ -4043,19 +4082,35 @@ async function checkExactTargetLaneCap(
 async function checkSlFloor(
   sql: Sql,
   winnerId: string,
-): Promise<{ ok: boolean; reason?: string; slTicks: number | null; floor: number | null }> {
-  const rows = await sql<{ sl_ticks: number | null; floor: number | null }[]>`
-    SELECT (CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
-                 THEN (w.parameters->>'sl_ticks')::numeric
-                 ELSE NULL END)        AS sl_ticks,
-           f.min_sl_ticks              AS floor
-      FROM winners w
-      LEFT JOIN instrument_sl_floor f ON f.instrument_id = w.instrument_id
-     WHERE w.id = ${winnerId}
-  `;
+): Promise<SlFloorCheck> {
+  // This optional telemetry lookup is deliberately the ONLY operation caught here.
+  // All four callers invoke it with the ordinary client before their own transactional
+  // writes (tryEnrollOne starts its transaction later), so a failed SELECT cannot leave
+  // a caller-owned transaction aborted. Do not pass a transaction-bound tag here: in
+  // PostgreSQL its failed statement would abort that transaction even when caught.
+  let rows: Array<{ sl_ticks: number | null; floor: number | null }>;
+  try {
+    rows = await sql<{ sl_ticks: number | null; floor: number | null }[]>`
+      SELECT (CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
+                   THEN (w.parameters->>'sl_ticks')::numeric
+                   ELSE NULL END)        AS sl_ticks,
+             f.min_sl_ticks              AS floor
+        FROM winners w
+        LEFT JOIN instrument_sl_floor f ON f.instrument_id = w.instrument_id
+       WHERE w.id = ${winnerId}
+    `;
+  } catch {
+    // Bounded, credential-safe visibility: error text can contain connection/query
+    // details, so retain neither it nor the candidate id. Callers add their normal
+    // candidate/promotion context and continue through unrelated readiness gates.
+    console.warn('[#2022] WARNING model-floor lookup failed; treating model-floor telemetry as unknown and nonblocking.');
+    return { ok: false, reason: 'sl_floor_lookup_failed', slTicks: null, floor: null };
+  }
   const row = rows[0];
-  const slTicks = row?.sl_ticks == null ? null : Number(row.sl_ticks);
-  const floor = row?.floor == null ? null : Number(row.floor);
+  // External numeric values are normalized before they enter a JSON summary: NaN
+  // and non-finite values become the explicit unknown `null` diagnostic.
+  const slTicks = finiteNumberOrNull(row?.sl_ticks);
+  const floor = finiteNumberOrNull(row?.floor);
   const verdict = slFloorVerdict(slTicks, floor);
   return { ...verdict, slTicks, floor };
 }
@@ -4256,7 +4311,7 @@ async function enrollCandidateIntoVerifiedFreeSeat(
   return benchRowId;
 }
 
-async function tryEnrollOne(
+export async function tryEnrollOne(
   sql: Sql,
   opts: CliOptions,
   cand: Candidate,
@@ -4273,22 +4328,19 @@ async function tryEnrollOne(
     return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'missing_training_end_date' };
   }
 
-  // Issue #653 — per-instrument minimum stop-loss floor (fail-closed deploy gate).
-  // tryEnrollOne is the AUTHORITATIVE choke point every AUTOMATED new-enrollment path
-  // routes through, so the floor check lives HERE (bypass-proof, fresh DB read). A
-  // sub-floor / unknown-floor winner would place a stop the broker rejects as
-  // stop-through-market (#653/#574) — withhold unless the operator passes
-  // --allow-sub-floor (logged loudly).
+  // Issue #653 — fresh model-floor read. This is intentionally diagnostic rather
+  // than a veto: an otherwise authorized configured strategy must continue to the
+  // normal enrollment gates, while the broker stop-through-market rejection risk is
+  // explicit for operators and downstream summaries.
+  let modelFloorRisk: ModelFloorRiskDiagnostic | undefined;
   {
     const fl = await checkSlFloor(sql, cand.winner_id);
-    if (!fl.ok) {
-      if (!opts.allowSubFloor) {
-        return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: fl.reason };
-      }
+    modelFloorRisk = modelFloorRiskDiagnostic(fl);
+    if (modelFloorRisk !== undefined) {
       console.warn(
-        `⚠️  [#653] --allow-sub-floor OVERRIDE: enrolling winner ${cand.winner_id} on ${cand.instrument_id} ` +
-        `despite ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}). ` +
-        `Stop-through-market reject risk accepted by operator.`,
+        `⚠️  [#653] WARNING model-floor risk (candidate evaluation before remaining enrollment gates): winner=${cand.winner_id} on ${cand.instrument_id} ` +
+        `has ${modelFloorRisk.reason} (sl_ticks=${modelFloorRisk.sl_ticks ?? 'NULL'} floor=${modelFloorRisk.floor ?? 'UNKNOWN'}). ` +
+        `Broker stop-through-market rejection risk remains observable and nonblocking; this candidate may still be skipped by configured stop/quantity/session or other readiness gates.`,
       );
     }
   }
@@ -4402,12 +4454,20 @@ async function tryEnrollOne(
 
   if (opts.dryRun) {
     emitDrySql(opts, 'ENROLL bench row + enable bench live_strategy', { firm, phase, winner_id: cand.winner_id, sim_account_id: seat });
-    return { firm, phase, winner_id: cand.winner_id, sim_account_id: seat, bench_row_id: -1, status: 'enrolled', reason: 'dry-run' };
+    return {
+      firm, phase, winner_id: cand.winner_id, sim_account_id: seat, bench_row_id: -1,
+      status: 'enrolled', reason: 'dry-run',
+      ...(modelFloorRisk === undefined ? {} : { model_floor_risk: modelFloorRisk }),
+    };
   }
 
   const benchRowId = await enrollCandidateIntoVerifiedFreeSeat(sql, cand, firm, seat, enrollmentOptions);
 
-  return { firm, phase, winner_id: cand.winner_id, sim_account_id: seat, bench_row_id: benchRowId, status: 'enrolled' };
+  return {
+    firm, phase, winner_id: cand.winner_id, sim_account_id: seat, bench_row_id: benchRowId,
+    status: 'enrolled',
+    ...(modelFloorRisk === undefined ? {} : { model_floor_risk: modelFloorRisk }),
+  };
 }
 
 interface VerificationSeat {
@@ -4517,20 +4577,15 @@ async function runEnrollVerificationCohort(sql: Sql, opts: CliOptions, summary: 
         process.stdout.write(`verification-cohort skip winner=${winnerId} reason=blown_within_30d\n`);
         continue;
       }
-      // Issue #653 — per-instrument stop-loss floor (fail-closed). This manual cohort
-      // path INSERTs a bench seat without routing through tryEnrollOne, so the floor
-      // check is enforced here too. Overridable via --allow-sub-floor (bench/sim only).
-      {
-        const fl = await checkSlFloor(sql, winnerId);
-        if (!fl.ok) {
-          if (!opts.allowSubFloor) {
-            const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: fl.reason };
-            summary.enrollments.push(res);
-            process.stdout.write(`verification-cohort skip winner=${winnerId} reason=${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'})\n`);
-            continue;
-          }
-          console.warn(`⚠️  [#653] --allow-sub-floor OVERRIDE: verification-cohort enrolling winner=${winnerId} despite ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}).`);
-        }
+      // Issue #653 — fresh floor evidence is a broker-rejection-risk diagnostic,
+      // not a refusal to activate this explicitly authorized cohort strategy.
+      const modelFloorRisk = modelFloorRiskDiagnostic(await checkSlFloor(sql, winnerId));
+      if (modelFloorRisk !== undefined) {
+        console.warn(
+          `⚠️  [#653] WARNING model-floor risk (verification-cohort candidate evaluation before remaining enrollment gates): winner=${winnerId} ` +
+          `has ${modelFloorRisk.reason} (sl_ticks=${modelFloorRisk.sl_ticks ?? 'NULL'} floor=${modelFloorRisk.floor ?? 'UNKNOWN'}). ` +
+          `Broker stop-through-market rejection risk remains observable and nonblocking; this candidate may still be skipped by later readiness gates.`,
+        );
       }
 
       const laneCap = await checkExactTargetLaneCap(sql, winnerId);
@@ -4571,7 +4626,11 @@ async function runEnrollVerificationCohort(sql: Sql, opts: CliOptions, summary: 
           max_drawdown: maxdd,
           verification_pin: true,
         });
-        const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: seat.id, bench_row_id: -1, status: 'enrolled', reason: 'dry-run' };
+        const res: EnrollmentResult = {
+          firm, phase: 'eval', winner_id: winnerId, sim_account_id: seat.id, bench_row_id: -1,
+          status: 'enrolled', reason: 'dry-run',
+          ...(modelFloorRisk === undefined ? {} : { model_floor_risk: modelFloorRisk }),
+        };
         summary.enrollments.push(res);
         process.stdout.write(`verification-cohort dry-run winner=${winnerId} firm=${firm} seat=${seat.id}\n`);
         continue;
@@ -4584,7 +4643,11 @@ async function runEnrollVerificationCohort(sql: Sql, opts: CliOptions, summary: 
         maxDrawdown: maxdd,
       });
 
-      const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: seat.id, bench_row_id: benchRowId, status: 'enrolled' };
+      const res: EnrollmentResult = {
+        firm, phase: 'eval', winner_id: winnerId, sim_account_id: seat.id, bench_row_id: benchRowId,
+        status: 'enrolled',
+        ...(modelFloorRisk === undefined ? {} : { model_floor_risk: modelFloorRisk }),
+      };
       summary.enrollments.push(res);
       process.stdout.write(`verification-cohort enrolled winner=${winnerId} firm=${firm} bench_row=${benchRowId} seat=${seat.id}\n`);
     } catch (e) {
@@ -5191,7 +5254,7 @@ export function planDepthStackEnrollment(input: {
  * Returns process exit code: 0 success, 3 refused (non-retired row exists or guards failed),
  * 5 internal error.
  */
-async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRollTest: boolean, allowSubFloor: boolean): Promise<number> {
+async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRollTest: boolean): Promise<number> {
   // Step 1: refuse if a non-retired row exists for this winner_id.
   const live = await sql<{ id: number; status: string }[]>`
     SELECT id, status FROM forward_test_bench
@@ -5241,17 +5304,16 @@ async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRol
   }
   const instrumentId = wRow[0].instrument_id;
 
-  // Issue #653 — per-instrument stop-loss floor (fail-closed). --re-enroll INSERTs a
-  // bench seat without routing through tryEnrollOne, so the floor check is enforced
-  // here too. Overridable via --allow-sub-floor (bench/sim only).
+  // Issue #653 — fresh floor evidence remains visible but cannot veto an
+  // explicitly authorized re-enrollment; all non-model readiness guards below remain.
   {
     const fl = await checkSlFloor(sql, winnerId);
     if (!fl.ok) {
-      if (!allowSubFloor) {
-        process.stderr.write(`refresh_bench: --re-enroll refused — winner ${winnerId} ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}); re-parametrize the stop to >= the floor or pass --allow-sub-floor\n`);
-        return 3;
-      }
-      console.warn(`⚠️  [#653] --allow-sub-floor OVERRIDE: --re-enroll winner=${winnerId} despite ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}).`);
+      console.warn(
+        `⚠️  [#653] WARNING model-floor risk (re-enrollment candidate evaluation before remaining enrollment gates): winner=${winnerId} ` +
+        `has ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}). ` +
+        `Broker stop-through-market rejection risk remains observable and nonblocking; this candidate may still be refused by later readiness gates.`,
+      );
     }
   }
 
@@ -6030,27 +6092,22 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
 
   for (const row of eligible) {
     try {
-      // Issue #653 — per-instrument minimum stop-loss floor (fail-closed). A bench row
-      // that edge-validated + execution-verified can still carry a sub-floor stop the
-      // broker would reject as stop-through-market on a fast instrument (#653/#574).
-      // WITHHOLD promotion UNCONDITIONALLY on sub-floor / unknown-floor — putting a
-      // sub-floor stop on a LIVE seat is never a casual override (the --allow-sub-floor
-      // escape hatch is enroll-only, i.e. bench/sim, never promote-to-live). Fresh DB
-      // read, bypass-proof.
-      const fl = await checkSlFloor(sql, row.winner_id);
-      if (!fl.ok) {
+      // Issue #653 — fresh model-floor read. A sub-floor or unknown floor is an
+      // observable broker stop-through-market rejection risk, NOT a refusal to
+      // activate an otherwise authorized strategy. Keep the measured values in both
+      // the warning and PromotionDelta reason, then proceed through the normal guarded
+      // promotion path (all non-model readiness gates remain intact).
+      const modelFloorRisk = modelFloorRiskDiagnostic(await checkSlFloor(sql, row.winner_id));
+      const floorRiskNote = modelFloorRisk === undefined
+        ? ''
+        : `; WARNING model_floor_risk=${modelFloorRisk.reason}(sl_ticks=${modelFloorRisk.sl_ticks ?? 'NULL'} floor=${modelFloorRisk.floor ?? 'UNKNOWN'})`;
+      if (modelFloorRisk !== undefined) {
         console.warn(
-          `[promote] WITHHELD sub-floor live_strategy_id=${row.id} winner_id=${row.winner_id} ` +
-            `on ${row.instrument_id}: ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}). ` +
-            `Stop-through-market reject risk (#653). Re-parametrize the stop to >= the floor before promoting.`,
+          `[promote] WARNING model-floor risk (candidate evaluation before dry-run/guarded promotion decision) ` +
+            `live_strategy_id=${row.id} winner_id=${row.winner_id} on ${row.instrument_id}: ` +
+            `${modelFloorRisk.reason} (sl_ticks=${modelFloorRisk.sl_ticks ?? 'NULL'} floor=${modelFloorRisk.floor ?? 'UNKNOWN'}). ` +
+            `Broker stop-through-market rejection risk remains observable and nonblocking; dry-run or promote_live_strategy may still decline this candidate.`,
         );
-        summary.promotions.push({
-          live_strategy_id: row.id,
-          winner_id: row.winner_id,
-          promoted: false,
-          reason: fl.reason ?? 'sub_sl_floor',
-        });
-        continue;
       }
       // #599/#635 deploy-gate verdict: non-RTH best_session is HELD RTH-ONLY unless a
       // passing Gate-C slippage record clears the slippage leg. The seat still promotes
@@ -6098,7 +6155,10 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
           live_strategy_id: row.id,
           winner_id: row.winner_id,
           promoted: false,
-          reason: capReason ? `dry-run: would skip — ${capReason}${heldNote}` : `dry-run${heldNote}`,
+          reason: capReason
+            ? `dry-run: would skip — ${capReason}${floorRiskNote}${heldNote}`
+            : `dry-run${floorRiskNote}${heldNote}`,
+          ...(modelFloorRisk === undefined ? {} : { model_floor_risk: modelFloorRisk }),
         });
         continue;
       }
@@ -6114,7 +6174,8 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
           live_strategy_id: promotedRow.id,
           winner_id: row.winner_id,
           promoted: promotedRow.promoted,
-          reason: `${promotedRow.reason}${heldNote}`,
+          reason: `${promotedRow.reason}${floorRiskNote}${heldNote}`,
+          ...(modelFloorRisk === undefined ? {} : { model_floor_risk: modelFloorRisk }),
         });
       }
     } catch (e) {
@@ -7152,7 +7213,7 @@ async function main(): Promise<number> {
   if (opts.reEnrollWinnerId) {
     const sql = await makeClient();
     try {
-      const exitCode = await reEnrollOne(sql, opts.reEnrollWinnerId, opts.dryRun, opts.allowRollTest, opts.allowSubFloor);
+      const exitCode = await reEnrollOne(sql, opts.reEnrollWinnerId, opts.dryRun, opts.allowRollTest);
       return exitCode;
     } finally {
       try { await sql.end({ timeout: 5 }); } catch { /* ignore */ }

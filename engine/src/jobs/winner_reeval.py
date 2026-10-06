@@ -33,6 +33,9 @@ log = logging.getLogger(__name__)
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 TELEGRAM_HTTP_TIMEOUT = 10
+# Bound the daily stop-floor page: a bad floor-data refresh can affect many
+# winners, but it must never turn one scheduled run into a Telegram flood.
+STOP_FLOOR_ALERT_SAMPLE_CAP = 10
 
 
 def _get_db():
@@ -999,7 +1002,7 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
 async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
     """Re-evaluate all live-enabled winners.
 
-    Adds two H10/#836 behaviors on top of the observe-only re-backtest:
+    Adds three behaviors on top of the observe-only re-backtest:
 
       * Telegram on degradation_flag TRANSITIONS (a winner that was not degraded
         on its prior eval and is now flagged) — degradation is no longer silent.
@@ -1012,6 +1015,9 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
             There is no auto-removal path on a money seat, at any threshold.
           - SIM-ONLY seats keep the legacy orphan-safe ``demote_live_strategy()``
             disable (#83 open-position guard intact).
+      * A retroactive model stop-floor detector. A sub-floor winner is logged and
+        paged for an operator decision only; it NEVER disables a seat, demotes a
+        strategy, or mutates the winner (#2022).
     """
     settings = settings or get_settings()
 
@@ -1120,88 +1126,79 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
             len(insufficient), len(winner_ids) - len(eval_errors),
         )
 
-    # ── Retroactive sl_floor enforcement (#1401) ──
-    # Independent of ralph_degradation_auto_disable because sub-floor sl_ticks is a
-    # structural safety violation, not a performance judgment.
-    #
-    # _auto_disable_winner handles role='live' seats with the #1325 money-seat guard.
-    # Bench seats (role='bench') are NOT covered by _auto_disable_winner — handle
-    # them in a separate step using demote_live_strategy directly.
-    sl_floor_disabled_seats = []
-    sl_floor_deferred_seats = []
-    sl_floor_blocked_winners = []
+    # ── Retroactive model stop-floor observation (#1401, #2022) ──
+    # A sub-floor sl_ticks value is a model guardrail violation, not evidence that a
+    # currently enabled strategy must be changed without an operator. Keep it loud,
+    # but do not route it through _auto_disable_winner(), demote_live_strategy(), or
+    # assignment eligibility. Those mutations remain reserved for their independent
+    # degradation/authorization/broker-protection paths.
+    sl_floor_enabled_seats = []
+    sl_floor_alert_details = []
     if sl_floor_violators:
-        with _get_db() as db:
-            for wid, floor_min in sl_floor_violators:
-                reason = f"sub_floor_sl_ticks (instrument_sl_floor={floor_min} ticks)"
-                # Handle role='live' seats (with #1325 money-seat protection)
-                outcome = _auto_disable_winner(db, wid, reason)
-                sl_floor_disabled_seats.extend(
-                    (sid, wid) for sid in outcome.get("disabled", [])
+        for wid, floor_min in sl_floor_violators:
+            try:
+                # Keep this optional observation in its own transaction. A failed
+                # PostgreSQL SELECT aborts its transaction; catching it only after
+                # the context exits prevents one violator from poisoning later
+                # lookups or the independent degradation/auto-disable paths.
+                with _get_db() as db:
+                    seats = db.execute(
+                        text(
+                            "SELECT id FROM live_strategies"
+                            " WHERE winner_id = :wid"
+                            "   AND is_enabled = TRUE"
+                            " ORDER BY id"
+                        ),
+                        {"wid": wid},
+                    ).fetchall()
+                    seat_ids = [
+                        str(seat[0] if not hasattr(seat, "id") else seat.id)
+                        for seat in seats
+                    ]
+            except Exception as exc:  # noqa: BLE001
+                # The alert still goes out when the optional seat lookup fails.
+                seat_ids = None
+                log.error(
+                    "winner_reeval_sl_floor_seat_lookup_failed: winner=%s err=%s",
+                    wid, exc,
                 )
-                for sid, defer_reason in outcome.get("deferred", []):
-                    sl_floor_deferred_seats.append((sid, wid, defer_reason))
-                for sid, err in outcome.get("errors", []):
-                    log.error(
-                        "sl_floor_disable_error: seat=%s winner=%s err=%s",
-                        sid, wid, err,
-                    )
-                # Also handle bench seats (_auto_disable_winner only targets live)
-                bench_seats = db.execute(
-                    text(
-                        "SELECT id FROM live_strategies"
-                        " WHERE winner_id = :wid"
-                        "   AND role = 'bench'"
-                        "   AND is_enabled = TRUE"
-                    ),
-                    {"wid": wid},
-                ).fetchall()
-                for bs in bench_seats:
-                    bid = bs[0] if not hasattr(bs, "id") else bs.id
-                    try:
-                        row = db.execute(
-                            text(
-                                "SELECT id, demoted, reason FROM demote_live_strategy("
-                                ":id, :ts, :vd, :rs, NULL, NULL, NULL, NULL, NULL, :actor)"
-                            ),
-                            {
-                                "id": bid,
-                                "ts": "quarantined",
-                                "vd": "hard_degradation",
-                                "rs": f"{reason} (bench)",
-                                "actor": "winner_reeval",
-                            },
-                        ).fetchone()
-                        db.commit()
-                        if row is not None and row[1]:
-                            sl_floor_disabled_seats.append((bid, wid))
-                            log.warning(
-                                "sl_floor_bench_disable: seat=%s winner=%s %s",
-                                bid, wid, row[2],
-                            )
-                        else:
-                            defer_reason = row[2] if row is not None else "no-op"
-                            sl_floor_deferred_seats.append((bid, wid, defer_reason))
-                    except Exception as exc:
-                        log.error(
-                            "sl_floor_bench_disable_error: seat=%s winner=%s err=%s",
-                            bid, wid, exc,
-                        )
-        if sl_floor_deferred_seats:
-            for sid, wid, defer_reason in sl_floor_deferred_seats:
-                log.warning(
-                    "sl_floor_disable_deferred: seat=%s winner=%s reason=%s",
-                    sid, wid, defer_reason,
-                )
-        if sl_floor_disabled_seats:
-            send_telegram(
-                "🔧 Ralph retroactive sl_floor enforcement: disabled seat(s) on "
-                "sub-floor sl_ticks (instrument_sl_floor violation)\n"
-                + "\n".join(
-                    f"seat={s} winner={w}" for (s, w) in sl_floor_disabled_seats
-                ),
-                no_telegram,
+
+            if seat_ids is None:
+                seat_note = "enabled_seats=unavailable (lookup failed)"
+            elif seat_ids:
+                seat_note = f"enabled_seats={', '.join(seat_ids)}"
+                sl_floor_enabled_seats.extend((wid, sid) for sid in seat_ids)
+            else:
+                seat_note = "enabled_seats=(none)"
+            log.warning(
+                "winner_reeval_model_stop_floor_violation: winner=%s "
+                "instrument_sl_floor=%s %s — operator action required; "
+                "no strategy or winner was changed automatically (#2022)",
+                wid, floor_min, seat_note,
             )
+            if len(sl_floor_alert_details) < STOP_FLOOR_ALERT_SAMPLE_CAP:
+                sl_floor_alert_details.append(
+                    f"winner={wid}; instrument_sl_floor={floor_min} ticks; {seat_note}"
+                )
+
+        omitted_violators = len(sl_floor_violators) - len(sl_floor_alert_details)
+        alert_lines = [
+            "🚨 Ralph MODEL STOP-FLOOR VIOLATIONS — operator action required",
+            f"total_violators={len(sl_floor_violators)}",
+            "sample:",
+            *sl_floor_alert_details,
+        ]
+        if omitted_violators:
+            alert_lines.append(
+                f"... {omitted_violators} additional violator(s) omitted"
+            )
+        alert_lines.extend(
+            [
+                "No enabled strategy or winner was changed automatically.",
+                "Review the stop floor and decide manually.",
+            ]
+        )
+        send_telegram("\n".join(alert_lines), no_telegram)
 
     # Telegram on degradation transitions (observe surface — no mutation).
     for wid, reasons in transitions:
@@ -1313,8 +1310,13 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
         # #1325 — money seats left running, and winners barred from new assignment.
         "sl_floor_violators": len(sl_floor_violators),
         "sl_floor_violator_ids": [w for (w, _m) in sl_floor_violators],
-        "sl_floor_disabled_seats": len(sl_floor_disabled_seats),
-        "sl_floor_disabled_seat_ids": [s for (s, _w) in sl_floor_disabled_seats],
+        # #2022: model stop-floor detections are observation-only. Keep the
+        # established disabled fields at zero for summary consumers, and expose the
+        # enabled seats surfaced to the operator separately.
+        "sl_floor_disabled_seats": 0,
+        "sl_floor_disabled_seat_ids": [],
+        "sl_floor_enabled_seats": len(sl_floor_enabled_seats),
+        "sl_floor_enabled_seat_ids": [s for (_w, s) in sl_floor_enabled_seats],
         "money_seats_kept": len(kept_total),
         "money_seats_kept_ids": [s for (_w, s, _r) in kept_total],
         "assignment_blocked": len(blocked_total),
