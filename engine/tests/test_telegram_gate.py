@@ -23,6 +23,13 @@ from src.live._alert_audit import ACTION_DROP, ACTION_IMMEDIATE, SOURCE_RISK
 from src.live.executor import StrategyExecutor
 
 
+@pytest.fixture(autouse=True)
+def _fresh_latch():
+    gate.reset_suppression_latch()
+    yield
+    gate.reset_suppression_latch()
+
+
 # ---------------------------------------------------------------------------
 # Pure gate
 # ---------------------------------------------------------------------------
@@ -370,3 +377,174 @@ def test_risk_unloaded_page_critical_mode_sends(monkeypatch):
 
     post.assert_called_once()
     assert risk_fire.call_args.kwargs["delivery_action"] == ACTION_IMMEDIATE
+
+
+# ---------------------------------------------------------------------------
+# Review fixes: suppression latch + gate-before-credentials
+# ---------------------------------------------------------------------------
+
+
+def test_latch_records_one_row_per_window_and_expires(monkeypatch):
+    monkeypatch.setenv(gate.ENV_VAR, "off")
+    fire = MagicMock()
+    monkeypatch.setattr(gate, "record_fire", fire)
+    clock = [1000.0]
+    monkeypatch.setattr(gate.time, "monotonic", lambda: clock[0])
+
+    for _ in range(5):
+        assert gate.suppress_if_gated("a", "s", severity="CRITICAL", latch_seconds=60) is True
+    assert fire.call_count == 1
+    # A different subject is a different incident.
+    assert gate.suppress_if_gated("a", "t", severity="CRITICAL", latch_seconds=60) is True
+    assert fire.call_count == 2
+    clock[0] += 61
+    assert gate.suppress_if_gated("a", "s", severity="CRITICAL", latch_seconds=60) is True
+    assert fire.call_count == 3
+    # Unlatched callers keep one row per fire.
+    gate.suppress_if_gated("b", "s", severity="CRITICAL")
+    gate.suppress_if_gated("b", "s", severity="CRITICAL")
+    assert fire.call_count == 5
+
+
+def test_latch_never_blocks_an_allowed_send(monkeypatch):
+    monkeypatch.setenv(gate.ENV_VAR, "off")
+    monkeypatch.setattr(gate, "record_fire", MagicMock())
+    gate.suppress_if_gated("a", "s", severity="CRITICAL", latch_seconds=600)
+    monkeypatch.setenv(gate.ENV_VAR, "critical")
+    assert gate.suppress_if_gated("a", "s", severity="CRITICAL", latch_seconds=600) is False
+
+
+def _no_creds(monkeypatch):
+    monkeypatch.setattr(config_module, "get_settings", lambda: SimpleNamespace(
+        telegram_bot_token="", telegram_chat_id="",
+    ))
+
+
+@pytest.mark.asyncio
+async def test_two_consecutive_suppressed_deadline_pages_write_one_drop_row(monkeypatch, http, fires):
+    monkeypatch.setenv(gate.ENV_VAR, "off")
+    import src.live._alert_dedup as dedup
+    monkeypatch.setattr(dedup, "has_fired_once", AsyncMock(return_value=False))
+    record_once = AsyncMock()
+    monkeypatch.setattr(dedup, "record_fired_once", record_once)
+    ex = _executor()
+
+    for _ in range(2):
+        assert await ex._notify_flatten_deadline_missed(
+            _strategy(), "NQ SEP26", "position remained open",
+            alert_class="entry_identity_unresolved",
+        ) is True
+
+    assert http.posts == []
+    fires.executor.assert_not_called()
+    assert fires.gate.call_count == 1
+    assert fires.gate.call_args.args[0] == "entry_identity_unresolved_safety"
+    assert fires.gate.call_args.kwargs["delivery_action"] == ACTION_DROP
+    record_once.assert_not_awaited()  # suppressed is never recorded as delivered
+
+
+@pytest.mark.asyncio
+async def test_two_consecutive_suppressed_cross_close_safety_pages_write_one_drop_row(monkeypatch, http, fires):
+    monkeypatch.setenv(gate.ENV_VAR, "off")
+    import src.live._alert_dedup as dedup
+    monkeypatch.setattr(dedup, "has_fired_once", AsyncMock(return_value=False))
+    record_once = AsyncMock()
+    monkeypatch.setattr(dedup, "record_fired_once", record_once)
+    ex = _executor()
+
+    for _ in range(2):
+        assert await ex._notify_flatten_cross_close_blocked(
+            _strategy(), "NQ SEP26", "session_close",
+        ) is True
+
+    assert http.posts == []
+    fires.executor.assert_not_called()
+    assert fires.gate.call_count == 1
+    record_once.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_post_session_stuck_retry_ticks_write_one_drop_row(monkeypatch, fires):
+    monkeypatch.setenv(gate.ENV_VAR, "off")
+    import src.live._alert_dedup as dedup
+    monkeypatch.setattr(dedup, "has_fired_once", AsyncMock(return_value=False))
+    ex = _executor()
+    ex.broker = "crosstrade"
+    ex._send_telegram = AsyncMock(return_value=True)
+
+    for n in range(5):
+        await ex._notify_post_session_flatten_stuck(_strategy(), "NQ SEP26", 10 + n)
+
+    ex._send_telegram.assert_not_awaited()
+    assert fires.gate.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_recovery_suppressed_off_without_creds_is_handled_not_an_error(monkeypatch, caplog):
+    import logging
+
+    import src.live._alert_dedup as dedup
+
+    monkeypatch.setenv(gate.ENV_VAR, "off")
+    _no_creds(monkeypatch)
+    gate_fire, exec_fire = MagicMock(), MagicMock()
+    monkeypatch.setattr(gate, "record_fire", gate_fire)
+    monkeypatch.setattr(executor_module, "record_fire", exec_fire)
+    monkeypatch.setattr(dedup, "has_fired_once", AsyncMock(return_value=False))
+    ex = _executor()
+    ex._send_telegram = AsyncMock(return_value=False)
+    monkeypatch.setattr(ex, "_orphan_alert_subject", lambda s: f"{s.id}", raising=False)
+    monkeypatch.setattr(executor_module.asyncio, "sleep", AsyncMock())
+
+    with caplog.at_level(logging.WARNING):
+        assert await ex._notify_recovery_suppressed(_strategy(), "NQ SEP26", "why") is True
+        # The retry wrapper must stop after the first (handled) attempt.
+        await ex._retry_recovery_suppressed_page(
+            _strategy(), "NQ SEP26", "why", require_delivery=True,
+        )
+
+    assert "page_unavailable" not in caplog.text
+    assert "missing" not in caplog.text.lower()
+    exec_fire.assert_not_called()
+    assert gate_fire.call_count == 1  # second attempt latched, no second row
+    ex._send_telegram.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cross_close_blocked_off_without_creds_is_handled_not_an_error(monkeypatch, caplog):
+    import logging
+
+    monkeypatch.setenv(gate.ENV_VAR, "off")
+    _no_creds(monkeypatch)
+    gate_fire, exec_fire = MagicMock(), MagicMock()
+    monkeypatch.setattr(gate, "record_fire", gate_fire)
+    monkeypatch.setattr(executor_module, "record_fire", exec_fire)
+    ex = _executor()
+
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            assert await ex._notify_flatten_cross_close_blocked(
+                _strategy(), "NQ SEP26", "post_session",
+            ) is True
+
+    assert "missing_credentials" not in caplog.text
+    exec_fire.assert_not_called()
+    assert gate_fire.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_recovery_suppressed_all_mode_without_creds_keeps_legacy_failure(monkeypatch, caplog):
+    """Allowed sends keep the credentials requirement exactly as before."""
+    import logging
+
+    monkeypatch.setenv(gate.ENV_VAR, "all")
+    _no_creds(monkeypatch)
+    exec_fire = MagicMock()
+    monkeypatch.setattr(executor_module, "record_fire", exec_fire)
+    ex = _executor()
+    monkeypatch.setattr(ex, "_orphan_alert_subject", lambda s: f"{s.id}", raising=False)
+
+    with caplog.at_level(logging.CRITICAL):
+        assert await ex._notify_recovery_suppressed(_strategy(), "NQ SEP26", "why") is False
+    assert "page_unavailable" in caplog.text
+    assert exec_fire.call_args.kwargs["delivery_action"] == ACTION_DROP

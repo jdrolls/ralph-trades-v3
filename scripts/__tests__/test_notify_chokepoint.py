@@ -407,3 +407,32 @@ def test_log_only_records_telegram_suppressed_reason(monkeypatch):
     assert rc == 0
     assert rows[0]["delivery_action"] == "drop"
     assert rows[0]["payload"]["telegram_suppressed"] == "mode=off"
+
+
+@pytest.mark.parametrize(
+    "mode, severity, expected_action, suppressed",
+    [
+        ("off", "CRITICAL", "drop", "mode=off"),
+        ("critical", "WARNING", "drop", "mode=critical"),
+        ("critical", "CRITICAL", "immediate", None),
+        ("all", "WARNING", "immediate", None),
+    ],
+)
+def test_dedup_rejection_keeps_return_value_and_audits_drop_when_mode_suppresses(
+    monkeypatch, mode, severity, expected_action, suppressed,
+):
+    """#2104 review: a dedup-rejected alert still returns False (pre-#2104, every
+    mode), but the row says drop when the mode would have suppressed it anyway."""
+    monkeypatch.setenv("RALPH_TELEGRAM_MODE", mode)
+    rows, sent = _record(monkeypatch)
+    monkeypatch.setattr(notify_module, "should_fire", lambda *args: False)
+
+    assert notify_module.notify(
+        "dup", "s", severity, "body", source="test", dedup_minutes=5,
+    ) is False
+
+    assert sent == []
+    assert len(rows) == 1
+    assert rows[0]["delivered"] is False
+    assert rows[0]["delivery_action"] == expected_action
+    assert rows[0]["payload"].get("telegram_suppressed") == suppressed

@@ -67,7 +67,11 @@ from src.live._alert_audit import (
     audited_send,
     record_fire,
 )
-from src.live._telegram_gate import suppress_if_gated, transport_allows as _transport_allows
+from src.live._telegram_gate import (
+    SUPPRESSION_LATCH_DAY_SECONDS,
+    suppress_if_gated,
+    transport_allows as _transport_allows,
+)
 from src.live.session import (
     ET as _SESSION_ET,
     SessionConfig,
@@ -11242,6 +11246,28 @@ class StrategyExecutor:
             return await self._notify_session_cross_close_safety_page(
                 strategy, ct_instrument, source, acct, base,
             )
+        msg = (
+            "🚨 <b>Flatten refused — cross-close risk (#906)</b>\n\n"
+            f"A <b>{html.escape(str(source))}</b> safety flatten for strategy "
+            f"{html.escape(str(strategy.id))} on "
+            f"<b>{html.escape(str(strategy.broker_account_name or 'unknown'))}</b> / "
+            f"{html.escape(str(ct_instrument))} was REFUSED: "
+            "≥2 loaded seats share this broker account + instrument, so an account-wide "
+            "<code>closeposition</code> would cross-close a sibling seat's live position.\n\n"
+            "The position was left as-is and the order kept pending (post-session). "
+            "Diversification doctrine forbids two seats on one PA account+instrument — "
+            "resolve the shared-account config, then flatten manually if needed."
+        )
+        # #2104: the mode gate runs BEFORE the credentials check and the 6h
+        # should_fire reservation — muted Telegram without credentials is not an
+        # error. The 6h latch stands in for that reservation so the retry loop
+        # writes one drop row per window, not one per tick.
+        if suppress_if_gated(
+            "flatten_cross_close_blocked", f"{acct}:{base}",
+            severity=SEVERITY_CRITICAL, message=msg,
+            latch_seconds=360 * 60.0,
+        ):
+            return True
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
@@ -11258,26 +11284,7 @@ class StrategyExecutor:
                 "flatten_cross_close_blocked", f"{acct}:{base}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
             )
             return True
-        msg = (
-            "🚨 <b>Flatten refused — cross-close risk (#906)</b>\n\n"
-            f"A <b>{html.escape(str(source))}</b> safety flatten for strategy "
-            f"{html.escape(str(strategy.id))} on "
-            f"<b>{html.escape(str(strategy.broker_account_name or 'unknown'))}</b> / "
-            f"{html.escape(str(ct_instrument))} was REFUSED: "
-            "≥2 loaded seats share this broker account + instrument, so an account-wide "
-            "<code>closeposition</code> would cross-close a sibling seat's live position.\n\n"
-            "The position was left as-is and the order kept pending (post-session). "
-            "Diversification doctrine forbids two seats on one PA account+instrument — "
-            "resolve the shared-account config, then flatten manually if needed."
-        )
         delivered = False
-        if suppress_if_gated(
-            "flatten_cross_close_blocked", f"{acct}:{base}",
-            severity=SEVERITY_CRITICAL, message=msg,
-        ):
-            # #2104: handled, not failed — keep the 6h dedup reservation so the
-            # retry loop does not re-fire a suppressed page every tick.
-            return True
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
@@ -11371,8 +11378,12 @@ class StrategyExecutor:
         )
         if suppress_if_gated(
             alert_type, subject, severity=SEVERITY_CRITICAL, message=msg,
+            latch_seconds=SUPPRESSION_LATCH_DAY_SECONDS,
         ):
-            # #2104: a mode-suppressed page is handled, not failed — no retry loop.
+            # #2104: a mode-suppressed page is handled, not failed, so callers stop
+            # retrying. The gate's episode latch (subject is per-day) writes ONE
+            # drop row per incident; repeats return True with no row. Durable
+            # dedup (record_fired_once) stays success-only — nothing was delivered.
             self._finish_session_safety_page_attempt(attempt_key, delivered=True)
             return True
         try:
@@ -11482,7 +11493,9 @@ class StrategyExecutor:
         )
         if suppress_if_gated(
             alert_type, subject, severity=SEVERITY_CRITICAL, message=msg,
+            latch_seconds=SUPPRESSION_LATCH_DAY_SECONDS,
         ):
+            # #2104: latched — the 5s retry loop must not re-audit every tick.
             return
         delivered = await self._send_telegram(msg)
         record_fire(
@@ -12317,8 +12330,12 @@ class StrategyExecutor:
         delivered = False
         if suppress_if_gated(
             alert_type, subject, severity=SEVERITY_CRITICAL, message=msg,
+            latch_seconds=SUPPRESSION_LATCH_DAY_SECONDS,
         ):
-            # #2104: a mode-suppressed page is handled, not failed — no retry loop.
+            # #2104: a mode-suppressed page is handled, not failed, so callers stop
+            # retrying. The gate's episode latch (subject is per-day) writes ONE
+            # drop row per incident; repeats return True with no row. Durable
+            # dedup (record_fired_once) stays success-only — nothing was delivered.
             self._finish_session_safety_page_attempt(attempt_key, delivered=True)
             return True
         try:
@@ -12437,6 +12454,7 @@ class StrategyExecutor:
         if not suppress_if_gated(
             "orphan_quarantine", subject,
             severity=SEVERITY_CRITICAL, message=msg,
+            latch_seconds=SUPPRESSION_LATCH_DAY_SECONDS,
         ):
             delivered = await self._send_telegram(msg)
             record_fire(
@@ -12562,6 +12580,7 @@ class StrategyExecutor:
         )
         if suppress_if_gated(
             "session_close_safety", subject, severity=SEVERITY_CRITICAL, message=msg,
+            latch_seconds=SUPPRESSION_LATCH_DAY_SECONDS,
         ):
             # #2104: handled (not failed) so the bounded retry loop stops here.
             return True
@@ -12641,6 +12660,15 @@ class StrategyExecutor:
             "manually; reconcile the ledger, and clear quarantine only after broker "
             "flatness and order cleanup are confirmed."
         )
+        # #2104: the mode gate runs BEFORE the credentials requirement — with
+        # Telegram muted, missing credentials are expected, not a page failure,
+        # and returning handled stops _retry_recovery_suppressed_page.
+        if suppress_if_gated(
+            "orphan_recovery_suppressed", self._orphan_alert_subject(strategy),
+            severity=SEVERITY_CRITICAL, message=msg,
+            latch_seconds=SUPPRESSION_LATCH_DAY_SECONDS,
+        ):
+            return True
         from src.config import get_settings
         settings = get_settings()
         if not settings.telegram_bot_token or not settings.telegram_chat_id:
@@ -12669,11 +12697,6 @@ class StrategyExecutor:
             # not suppress the only operator notification.
             already_sent = False
         if already_sent:
-            return True
-        if suppress_if_gated(
-            alert_type, subject, severity=SEVERITY_CRITICAL, message=msg,
-        ):
-            # #2104: handled (not failed) so the unbounded retry loop stops here.
             return True
         try:
             delivered = await self._send_telegram(msg)
@@ -16592,6 +16615,7 @@ class StrategyExecutor:
         if not suppress_if_gated(
             "orphan_recovery_exhausted", subject,
             severity=SEVERITY_CRITICAL, message=msg,
+            latch_seconds=SUPPRESSION_LATCH_DAY_SECONDS,
         ):
             delivered = await self._send_telegram(msg)
             record_fire(

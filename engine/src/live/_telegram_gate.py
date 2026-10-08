@@ -26,6 +26,7 @@ import asyncio
 import logging
 import os
 import threading
+import time
 
 from src.live._alert_audit import (
     ACTION_DROP,
@@ -45,6 +46,44 @@ _MODES = frozenset({MODE_OFF, MODE_CRITICAL, MODE_ALL})
 
 _announced = False
 _announce_lock = threading.Lock()
+
+#: Episode latch for suppressed pages whose callers retry or re-fire until a
+#: page is *delivered* (their durable dedup is success-only). Without it a
+#: muted page would be re-audited on every tick — the shape of the 174k-row
+#: `entry_identity_unresolved_safety` flood. Keyed (alert_type, subject_id) ->
+#: monotonic expiry. In-memory only: a restart re-audits an open incident once,
+#: and nothing here ever marks an alert as delivered.
+SUPPRESSION_LATCH_DAY_SECONDS = 24 * 3600.0
+_LATCH_MAX_KEYS = 4096
+_latched: dict[tuple[str, str], float] = {}
+_latch_lock = threading.Lock()
+
+
+def _latch_active(key: tuple[str, str], now: float) -> bool:
+    with _latch_lock:
+        expiry = _latched.get(key)
+        if expiry is not None and now < expiry:
+            return True
+        _latched.pop(key, None)
+        return False
+
+
+def _latch_set(key: tuple[str, str], now: float, seconds: float) -> None:
+    with _latch_lock:
+        if len(_latched) >= _LATCH_MAX_KEYS:
+            for stale in [k for k, exp in _latched.items() if exp <= now]:
+                del _latched[stale]
+            if len(_latched) >= _LATCH_MAX_KEYS:
+                # Still full of live incidents: evict the soonest-expiring one so
+                # memory stays bounded; worst case is one extra audit row.
+                del _latched[min(_latched, key=_latched.__getitem__)]
+        _latched[key] = now + seconds
+
+
+def reset_suppression_latch() -> None:
+    """Test hook / mode-change hook: forget every latched suppression."""
+    with _latch_lock:
+        _latched.clear()
 
 
 def telegram_mode() -> str:
@@ -110,6 +149,7 @@ def suppress_if_gated(
     payload: dict | None = None,
     outcome: str | None = None,
     loop: asyncio.AbstractEventLoop | None = None,
+    latch_seconds: float | None = None,
 ) -> bool:
     """Return True when the send must be skipped; the DROP row is already written.
 
@@ -118,11 +158,25 @@ def suppress_if_gated(
     still yields exactly one `alert_fires` row. `outcome` is left NULL by default:
     with Telegram off the ledger IS the alert surface, so a suppressed page must
     stay actionable for the downstream routines that read it.
+
+    `latch_seconds` (opt-in) is for callers that re-fire the same incident until
+    a page is delivered: the first suppression of an (alert_type, subject_id)
+    writes the DROP row, repeats inside the window return True with no row.
     """
     try:
         if telegram_allowed(severity):
             return False
         mode = telegram_mode()
+        if latch_seconds:
+            key = (str(alert_type), str(subject_id))
+            now = time.monotonic()
+            if _latch_active(key, now):
+                log.debug(
+                    "telegram_suppressed_latched: alert_type=%s subject_id=%s",
+                    alert_type, subject_id,
+                )
+                return True
+            _latch_set(key, now, float(latch_seconds))
         log.debug(
             "telegram_suppressed_by_mode: alert_type=%s subject_id=%s severity=%s mode=%s",
             alert_type, subject_id, severity, mode,

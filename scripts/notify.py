@@ -378,6 +378,13 @@ def notify(
     if effective_action is DeliveryAction.IMMEDIATE:
         if dedup_minutes is not None:
             fire_now = should_fire(alert_type, subject_id, dedup_minutes)
+        if not fire_now and not telegram_allowed(severity_text):
+            # Issue #2104: a dedup rejection keeps its pre-#2104 return value
+            # (False / CLI exit 1, in every mode), but when the mode would have
+            # suppressed this alert anyway nothing was ever going to be sent, so
+            # the audit row records a drop rather than an immediate attempt.
+            envelope["telegram_suppressed"] = f"mode={telegram_mode()}"
+            effective_action = DeliveryAction.DROP
         if fire_now and not dry_run:
             if not telegram_allowed(severity_text):
                 # Issue #2104: the owner-level delivery switch. Still audited —
