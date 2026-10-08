@@ -4,6 +4,7 @@ Ralph Trades V3 - Configuration Module
 Loads settings from environment variables with validation.
 """
 
+import logging
 import os
 from typing import Literal
 
@@ -158,6 +159,34 @@ class Settings(BaseSettings):
             "they WOULD have blocked, so widening the scope is decided on a per-entry rate, not a per-probe one."
         ),
     )
+    ralph_stale_tick_entry_gate_fleet_min_probes: int = Field(
+        default=20,
+        description=(
+            "#2115: block an out-of-scope stale-tick suspect only after this many consecutive "
+            "probes; 0 disables the fleet-wide long-freeze arm. On 2026-10-07, probes 2–9 "
+            "would have blocked 15/105 out-of-scope entries with zero NT rejections, while the "
+            "2026-10-08 NT freeze reached 89 probes. Probes run about every 30s, so 20 is about 10 minutes."
+        ),
+    )
+    @field_validator("ralph_stale_tick_entry_gate_fleet_min_probes", mode="before")
+    @classmethod
+    def _fleet_min_probes_fail_open(cls, value):
+        """#2115: a malformed additive fleet threshold must disable only that arm."""
+        if isinstance(value, bool):
+            logging.getLogger(__name__).warning(
+                "ralph_stale_tick_entry_gate_fleet_min_probes_invalid: value=%r — fleet arm disabled",
+                value,
+            )
+            return 0
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            logging.getLogger(__name__).warning(
+                "ralph_stale_tick_entry_gate_fleet_min_probes_invalid: value=%r — fleet arm disabled",
+                value,
+            )
+            return 0
+
     ralph_stale_tick_persistence_probes: int = Field(
         default=2,
         description="#571: require this many consecutive stale-tick detector probes for a root before sending the observe-only Telegram alert",

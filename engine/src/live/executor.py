@@ -4900,8 +4900,11 @@ class StrategyExecutor:
              (``_STALE_TICK_EVAL_MAX_AGE_S``). If ``_check_stale_ticks`` stopped
              running, the last verdict expires instead of gating forever.
           5. The contract's root is in ``ralph_stale_tick_entry_gate_roots``
-             (default ``GC,MGC``). An out-of-scope root stays observe-only and
-             logs ``stale_tick_entry_gate_would_block`` — the per-ENTRY would-be
+             (default ``GC,MGC``), OR its persisted suspect count reaches
+             ``ralph_stale_tick_entry_gate_fleet_min_probes`` (default 20; 0
+             disables this #2115 long-freeze fleet arm). Below that threshold an
+             out-of-scope root stays observe-only and logs
+             ``stale_tick_entry_gate_would_block`` — the per-ENTRY would-be
              block rate #1437 asks for, which a per-probe alarm count cannot give.
 
         Exits and flattens are never gated: this is called only from the entry
@@ -4921,6 +4924,18 @@ class StrategyExecutor:
                 strategy.id, exc,
             )
             return None
+        try:
+            fleet_min_probes = int(
+                getattr(settings, "ralph_stale_tick_entry_gate_fleet_min_probes", 20)
+            )
+        except (TypeError, ValueError, OverflowError):
+            # A malformed #2115 setting must only disable its additive fleet arm,
+            # never widen the existing scoped gate into a fleet-wide block.
+            fleet_min_probes = 0
+            log.warning(
+                "stale_tick_entry_gate_fleet_config_invalid: strategy_id=%d — fleet arm disabled",
+                strategy.id,
+            )
         if not enabled:
             return None
 
@@ -4971,6 +4986,13 @@ class StrategyExecutor:
         root = normalize_root(contract)
         instrument = strategy.live_instrument_id or strategy.instrument_id
         if not fleet_wide and root not in scope:
+            if fleet_min_probes > 0 and probes_seen >= fleet_min_probes:
+                log.warning(
+                    "stale_tick_entry_gate_block_fleet: strategy_id=%d instrument=%s nt_contract=%s "
+                    "root=%s probes=%d min_probes=%d",
+                    strategy.id, instrument, contract, root, probes_seen, fleet_min_probes,
+                )
+                return "stale_tick_suspect"
             log.warning(
                 "stale_tick_entry_gate_would_block: strategy_id=%d instrument=%s nt_contract=%s "
                 "root=%s probes=%d — observe-only (root outside gate scope %s); entry ALLOWED",
