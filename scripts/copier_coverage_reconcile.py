@@ -827,16 +827,34 @@ def _required_text(row: object, name: str) -> str:
     return value.strip()
 
 
+def repair_eligible_seats(seats: Sequence[Seat]) -> list[Seat]:
+    """Narrow loader seats to those automated copier repair may act on (#2099).
+
+    ``load_db_state`` returns every money seat for detection; the desired-state
+    planner refuses seats without execution evidence, so mutation callers must
+    pass their seats through this filter first.
+    """
+    return [seat for seat in seats if seat.execution_status in _ELIGIBLE_EXECUTION_STATUSES]
+
+
 def load_db_state() -> tuple[
-    list[Seat], list[FirmInstrumentPolicy], dict[tuple[str, str], str], frozenset[str]
+    list[Seat], list[FirmInstrumentPolicy], dict[tuple[str, str], str]
 ]:
     """Read only the bounded reconciliation facts through the engine DB mechanism.
 
-    Returns seats, disallowed policies, recent executions, and the normalized
-    names of every non-blown prop follower (eligible status) for the orphan
-    escalation in ``evaluate``.  Seats are NOT filtered on execution_status —
-    see ``_ELIGIBLE_EXECUTION_STATUSES`` for the detection/mutation split (#2099).
+    Stable three-value contract (``copier-desired-repair-wrapper.sh`` unpacks
+    it).  Seats are NOT filtered on execution_status — see
+    ``_ELIGIBLE_EXECUTION_STATUSES`` for the detection/mutation split (#2099).
     """
+    seats, policies, recent, _ = load_db_state_with_followers()
+    return seats, policies, recent
+
+
+def load_db_state_with_followers() -> tuple[
+    list[Seat], list[FirmInstrumentPolicy], dict[tuple[str, str], str], frozenset[str]
+]:
+    """``load_db_state`` plus the normalized names of every non-blown prop
+    follower (eligible status), for the orphan escalation in ``evaluate``."""
     from sqlalchemy import create_engine, text
 
     seats_sql = text("""
@@ -1161,7 +1179,7 @@ def main() -> int:
         observed_at = datetime.now(timezone.utc)
         xml_text = args.xml_file.read_text(encoding="utf-8") if args.xml_file else fetch_xml(args.nt_host)
         tabs = parse_copier_tabs(xml_text)
-        seats, policies, recent, active_followers = load_db_state()
+        seats, policies, recent, active_followers = load_db_state_with_followers()
         if args.check_seat:
             executor_contract = resolve_executor_contract(
                 args.check_instrument, ref_date=observed_at,

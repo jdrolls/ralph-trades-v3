@@ -53,8 +53,10 @@ python3 - <<'PY' > "$SEATS_JSON"
 import json, sys
 from pathlib import Path
 sys.path.insert(0, str(Path("..") / "scripts"))
-from copier_coverage_reconcile import load_db_state
+from copier_coverage_reconcile import load_db_state, repair_eligible_seats
 seats, _, _ = load_db_state()
+# Coverage loads pending seats too (#2099); repair only acts on execution-verified ones.
+seats = repair_eligible_seats(seats)
 print(json.dumps([
     {
         "live_strategy_id": s.live_strategy_id, "master": s.master, "instrument_id": s.instrument_id,

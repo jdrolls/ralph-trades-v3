@@ -305,7 +305,7 @@ def test_loader_indexes_continuous_and_month_contracts_by_canonical_root(
         SimpleNamespace(get_db=lambda: fake_db),
     )
 
-    _, _, recent, _ = load_db_state()
+    _, _, recent = load_db_state()
 
     assert recent == {
         ("simcttradeify2", "MNQ"): "MNQ.v.0",
@@ -396,7 +396,7 @@ def test_loader_includes_pending_seats_and_active_prop_followers(
         sys.modules, "src.database.connection", SimpleNamespace(get_db=lambda: fake_db),
     )
 
-    seats, _, _, active_followers = load_db_state()
+    seats, _, _, active_followers = MODULE.load_db_state_with_followers()
 
     assert [(item.live_strategy_id, item.execution_status) for item in seats] == [("1315", "pending")]
     # Coverage must not filter on execution evidence: the executor trades any
@@ -406,6 +406,19 @@ def test_loader_includes_pending_seats_and_active_prop_followers(
     assert "pfa.status IN ('eval', 'eval_passed', 'pa_active', 'funded')" in fake_db.sql[0]
     assert "status IN ('eval', 'eval_passed', 'pa_active', 'funded')" in fake_db.sql[3]
     assert active_followers == frozenset({"apex2573690000066", "bx10309011"})
+
+
+def test_repair_eligible_seats_drops_pending_execution_seats() -> None:
+    """The 30s repair wrapper filters loader output before build_desired_state (#2099)."""
+    verified = eligible_seat()
+    pending = eligible_seat(execution_status="pending")
+    assert MODULE.repair_eligible_seats([verified, pending]) == [verified]
+
+
+def test_repair_wrapper_keeps_three_value_loader_contract_and_filters_seats() -> None:
+    wrapper = (Path(MODULE.__file__).resolve().parent / "copier-desired-repair-wrapper.sh").read_text()
+    assert "seats, _, _ = load_db_state()" in wrapper
+    assert "seats = repair_eligible_seats(seats)" in wrapper
 
 
 def test_desired_state_still_rejects_pending_execution_seats() -> None:
