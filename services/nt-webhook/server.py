@@ -24,8 +24,24 @@ Optional env:
     RALPH_NT_WEBHOOK_MAX_HANDLERS         — concurrent request workers (default 16)
     RALPH_NT_WEBHOOK_EXECUTION_RESERVED   — slots reserved for /fills + /order_update
                                           (default 8; telemetry max = MAX - this)
-    RALPH_NT_WEBHOOK_DB_POOL_MIN          — pooled DB connections min (default 1)
     RALPH_NT_WEBHOOK_DB_POOL_MAX          — pooled DB connections max (default MAX_HANDLERS)
+    RALPH_NT_WEBHOOK_DB_POOL_MIN          — pooled DB connections kept warm (default DB_POOL_MAX;
+                                          psycopg2 CLOSES every connection above minconn on
+                                          putconn, so a low min means a fresh scram-auth
+                                          connect per concurrent request — issue #2097)
+    RALPH_NT_WEBHOOK_ACCEPT_WAIT_SEC      — how long the accept loop waits for a free handler
+                                          before shedding 503 handler_capacity (default 3;
+                                          0 = shed immediately, the pre-#2097 behaviour)
+    RALPH_NT_WEBHOOK_LISTEN_BACKLOG       — kernel listen backlog (default 256)
+
+Admission (issue #2097). The path is unknown until a handler reads the request
+line, so the accept loop must never decide by path. When every handler is busy
+it now applies BACKPRESSURE — it stops accepting and lets connections queue in
+the kernel backlog — for up to ACCEPT_WAIT_SEC, instead of instantly answering
+503 path=? (which silently dropped /fills and /order_update during the
+/account_snapshot burst at second :41). Lane caps are enforced after routing:
+telemetry beyond TELEMETRY_MAX is rejected in ~1ms, so a burst cannot hold the
+EXECUTION_RESERVED handlers, and the backlog drains to the critical POSTs.
 """
 import hmac
 import json
@@ -34,6 +50,7 @@ import os
 import socket
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from concurrent.futures import ThreadPoolExecutor
@@ -67,6 +84,21 @@ def _positive_int(name, default):
     return value
 
 
+def _non_negative_float(name, default):
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        print(f"ERROR: {name} must be a non-negative number", file=sys.stderr)
+        sys.exit(1)
+    if value < 0:
+        print(f"ERROR: {name} must be a non-negative number", file=sys.stderr)
+        sys.exit(1)
+    return value
+
+
 def _positive_float(name, default):
     raw = os.environ.get(name)
     if raw is None or raw == "":
@@ -90,10 +122,16 @@ if EXECUTION_RESERVED > MAX_HANDLERS:
     sys.exit(1)
 TELEMETRY_MAX = MAX_HANDLERS - EXECUTION_RESERVED
 DB_POOL_MAX = _positive_int("RALPH_NT_WEBHOOK_DB_POOL_MAX", MAX_HANDLERS)
-DB_POOL_MIN = _positive_int("RALPH_NT_WEBHOOK_DB_POOL_MIN", 1)
+# Warm pool by default (#2097): psycopg2's pool keeps at most `minconn` idle
+# connections and closes the rest on putconn, so min=1 paid a TCP + scram-sha-256
+# connect for every concurrent request — the per-request cost that let the :41
+# snapshot burst pin all handlers.
+DB_POOL_MIN = _positive_int("RALPH_NT_WEBHOOK_DB_POOL_MIN", DB_POOL_MAX)
 if DB_POOL_MIN > DB_POOL_MAX:
     print("ERROR: RALPH_NT_WEBHOOK_DB_POOL_MIN cannot exceed DB_POOL_MAX", file=sys.stderr)
     sys.exit(1)
+ACCEPT_WAIT_SEC = _non_negative_float("RALPH_NT_WEBHOOK_ACCEPT_WAIT_SEC", 3.0)
+LISTEN_BACKLOG = _positive_int("RALPH_NT_WEBHOOK_LISTEN_BACKLOG", 256)
 
 EXECUTION_PATHS = frozenset({"/fills", "/order_update"})
 TELEMETRY_PATHS = frozenset({"/tick_heartbeat", "/account_snapshot"})
@@ -114,23 +152,47 @@ class Admission:
         self.max_handlers = max_handlers
         self.telemetry_max = telemetry_max
         self._lock = threading.Lock()
+        self._slot_freed = threading.Condition(self._lock)
         self.total = 0
         self.telemetry = 0
         self.peak_total = 0
         self.peak_telemetry = 0
+        self.accept_waits = 0
+        self.accept_shed = 0
 
     def try_enter_worker(self):
-        with self._lock:
-            if self.total >= self.max_handlers:
-                return False
+        return self.enter_worker(0)
+
+    def enter_worker(self, timeout):
+        """Take a handler slot, waiting up to `timeout` seconds for one to free.
+
+        Called from the single accept thread, so waiting here is deliberate
+        backpressure: new connections stay in the kernel listen backlog until a
+        handler frees, rather than being answered 503 before their path is known.
+        """
+        deadline = None
+        with self._slot_freed:
+            while self.total >= self.max_handlers:
+                if deadline is None:
+                    if timeout <= 0:
+                        self.accept_shed += 1
+                        return False
+                    self.accept_waits += 1
+                    deadline = time.monotonic() + timeout
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.accept_shed += 1
+                    return False
+                self._slot_freed.wait(remaining)
             self.total += 1
             if self.total > self.peak_total:
                 self.peak_total = self.total
             return True
 
     def leave_worker(self):
-        with self._lock:
+        with self._slot_freed:
             self.total -= 1
+            self._slot_freed.notify()
 
     def try_enter_telemetry(self):
         with self._lock:
@@ -206,6 +268,7 @@ class BoundedWebhookServer(ThreadingHTTPServer):
         max_handlers=None,
         execution_reserved=None,
         read_timeout=None,
+        accept_wait=None,
         pool=None,
     ):
         self.max_handlers = MAX_HANDLERS if max_handlers is None else max_handlers
@@ -214,6 +277,12 @@ class BoundedWebhookServer(ThreadingHTTPServer):
             raise ValueError("execution_reserved cannot exceed max_handlers")
         self.telemetry_max = self.max_handlers - self.execution_reserved
         self.read_timeout = READ_TIMEOUT_SEC if read_timeout is None else read_timeout
+        self.accept_wait = ACCEPT_WAIT_SEC if accept_wait is None else accept_wait
+        if self.accept_wait < 0:
+            raise ValueError("accept_wait cannot be negative")
+        # Read by socketserver.server_activate() -> listen(); must be set before
+        # super().__init__ binds. The :41 snapshot burst is ~140 connects.
+        self.request_queue_size = LISTEN_BACKLOG
         self.pool = pool
         self.admission = Admission(self.max_handlers, self.telemetry_max)
         self._executor = ThreadPoolExecutor(
@@ -222,7 +291,9 @@ class BoundedWebhookServer(ThreadingHTTPServer):
         super().__init__(server_address, RequestHandlerClass)
 
     def process_request(self, request, client_address):
-        if not self.admission.try_enter_worker():
+        # Path-blind stage: never shed on the first busy instant (#2097). Wait for
+        # a handler; only a pool stuck for the whole accept_wait is shed.
+        if not self.admission.enter_worker(self.accept_wait):
             self._send_backlog_and_close(request, "handler_capacity")
             return
         try:
@@ -254,7 +325,10 @@ class BoundedWebhookServer(ThreadingHTTPServer):
             self.shutdown_request(request)
         except Exception:
             pass
-        log.warning("ingestion_backlogged path=? reason=%s", reason)
+        log.warning(
+            "ingestion_backlogged path=? reason=%s accept_wait=%s accept_shed_total=%d",
+            reason, self.accept_wait, self.admission.accept_shed,
+        )
 
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
@@ -1054,13 +1128,17 @@ def main():
     server = BoundedWebhookServer((BIND_HOST, BIND_PORT), Handler)
     log.info(
         "ralph-nt-webhook listening on %s:%d max_handlers=%d execution_reserved=%d "
-        "telemetry_max=%d read_timeout=%s db_pool_max=%d",
+        "telemetry_max=%d read_timeout=%s accept_wait=%s listen_backlog=%d "
+        "db_pool_min=%d db_pool_max=%d",
         BIND_HOST,
         BIND_PORT,
         server.max_handlers,
         server.execution_reserved,
         server.telemetry_max,
         server.read_timeout,
+        server.accept_wait,
+        server.request_queue_size,
+        DB_POOL_MIN,
         DB_POOL_MAX,
     )
     try:

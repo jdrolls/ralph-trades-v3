@@ -53,7 +53,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ── Configuration ──────────────────────────────────────────────────────
         // Bump ADDON_VERSION on every recompile so the deploy step can visually
         // confirm the new DLL loaded (look for the version string in NT Output).
-        private const string ADDON_VERSION   = "v2026-09-22-issue2001-ambiguous-cutover-409";
+        private const string ADDON_VERSION   = "v2026-10-08-issue2097-critical-post-retry";
         // TODO: replace with value of RALPH_NT_WEBHOOK_TOKEN from ralph-live .env
         private const string AUTH_TOKEN      = "ba73e9204e28040cae9de0903aa8fdd55760c6e6cabb99e9f8c7a45ced8f10a1";
         // Endpoints target ralph-live (money-path box since the dora split).
@@ -778,36 +778,90 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         private async Task PostFillAsync(string json, string account, string instrument, long startMs)
         {
-            string url = WEBHOOK_PRIMARY;
-            try
-            {
-                var content  = new StringContent(json, Encoding.UTF8, "application/json");
-                var response = await _http.PostAsync(url, content).ConfigureAwait(false);
-                long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
-                Log($"POSTED account={account} instrument={instrument} status={(int)response.StatusCode} latency={ms}ms url={url}");
-                WarnIfAmbiguousCutover((int)response.StatusCode, account, instrument);
-                WarnIfAuthFailure((int)response.StatusCode, "fills");
-                return;
-            }
-            catch (Exception ex)
-            {
-                Log($"POST_RETRY account={account} instrument={instrument} primary_err={ex.Message} trying fallback");
-            }
+            int status = await PostCriticalWithRetryAsync(
+                "POST", WEBHOOK_PRIMARY, WEBHOOK_FALLBACK, json,
+                $"account={account} instrument={instrument}", startMs).ConfigureAwait(false);
+            WarnIfAmbiguousCutover(status, account, instrument);
+            WarnIfAuthFailure(status, "fills");
+            if (status < 0 || IsRetryableStatus(status))
+                Log($"POST_FAILED account={account} instrument={instrument} final_status={status} — fill is in CSV only; " +
+                    "backfill with scripts/backfill_nt_fills_from_csv.py (issue #2097)");
+        }
 
-            // Fallback: direct Tailscale IP (in case MagicDNS isn't routing on this machine)
-            url = WEBHOOK_FALLBACK;
+        // ── Critical POST retry (issue #2097, runs on threadpool) ─────────────
+        // The webhook sheds load with 503 (and 408 on slow reads). A 503 is a
+        // normal HTTP response, not an exception, so the old code logged
+        // "POSTED status=503" and dropped the fill forever. Retry 408/429/5xx with
+        // bounded jittered backoff on the primary (~7.75s nominal), then one last
+        // try on the fallback URL. A network exception switches the remaining
+        // attempts to the fallback immediately (old MagicDNS behaviour).
+        // Idempotent server-side: /fills is unique on execution_id (native
+        // nt:{len}:{account}:{ExecutionId}); /order_update on
+        // (account, order_id, order_state, nt_time). Pure async — Task.Delay,
+        // never Thread.Sleep — and only ever reached via Task.Run, so NT's event
+        // thread is never blocked.
+        private static readonly int[] CRITICAL_RETRY_DELAYS_MS = { 0, 250, 500, 1000, 2000, 4000 };
+        private const int CRITICAL_FALLBACK_DELAY_MS = 2000;
+        private static readonly Random _retryJitter = new Random();
+        private static readonly object _retryJitterLock = new object();
+
+        private static bool IsRetryableStatus(int status)
+        {
+            return status == 408 || status == 429 || (status >= 500 && status <= 599);
+        }
+
+        private static int Jittered(int delayMs)
+        {
+            if (delayMs <= 0) return 0;
+            lock (_retryJitterLock)
+            {
+                // ±25% so the :41 snapshot-burst victims do not retry in lockstep.
+                return (int)(delayMs * (0.75 + 0.5 * _retryJitter.NextDouble()));
+            }
+        }
+
+        // Returns the final HTTP status, or -1 if every attempt threw.
+        private async Task<int> PostCriticalWithRetryAsync(
+            string tag, string primaryUrl, string fallbackUrl, string json, string context, long startMs)
+        {
+            string url = primaryUrl;
+            int status = -1;
+            for (int attempt = 0; attempt < CRITICAL_RETRY_DELAYS_MS.Length; attempt++)
+            {
+                if (attempt > 0)
+                    await Task.Delay(Jittered(CRITICAL_RETRY_DELAYS_MS[attempt])).ConfigureAwait(false);
+                status = await TryPostOnceAsync(tag, url, json, context, startMs, attempt).ConfigureAwait(false);
+                if (status >= 0 && !IsRetryableStatus(status)) return status;
+                if (status < 0) url = fallbackUrl;
+            }
+            if (url != fallbackUrl)
+            {
+                await Task.Delay(Jittered(CRITICAL_FALLBACK_DELAY_MS)).ConfigureAwait(false);
+                status = await TryPostOnceAsync(tag, fallbackUrl, json, context, startMs,
+                                                CRITICAL_RETRY_DELAYS_MS.Length).ConfigureAwait(false);
+            }
+            return status;
+        }
+
+        private async Task<int> TryPostOnceAsync(string tag, string url, string json, string context, long startMs, int attempt)
+        {
             try
             {
-                var content  = new StringContent(json, Encoding.UTF8, "application/json");
-                var response = await _http.PostAsync(url, content).ConfigureAwait(false);
-                long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
-                Log($"POSTED(fallback) account={account} instrument={instrument} status={(int)response.StatusCode} latency={ms}ms url={url}");
-                WarnIfAmbiguousCutover((int)response.StatusCode, account, instrument);
-                WarnIfAuthFailure((int)response.StatusCode, "fills");
+                using (var content = new StringContent(json, Encoding.UTF8, "application/json"))
+                using (var response = await _http.PostAsync(url, content).ConfigureAwait(false))
+                {
+                    int status = (int)response.StatusCode;
+                    long ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
+                    string suffix = url == WEBHOOK_FALLBACK || url == ORDER_FALLBACK ? "(fallback)" : "";
+                    string verb = IsRetryableStatus(status) ? $"{tag}_RETRYABLE" : $"{tag}ED{suffix}";
+                    Log($"{verb} {context} status={status} attempt={attempt} latency={ms}ms url={url}");
+                    return status;
+                }
             }
             catch (Exception ex)
             {
-                Log($"POST_FAILED account={account} instrument={instrument} err={ex.Message} — fill is in CSV only");
+                Log($"{tag}_RETRY {context} attempt={attempt} err={ex.Message} url={url} switching to fallback");
+                return -1;
             }
         }
 
@@ -815,34 +869,12 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         private async Task PostOrderEventAsync(string json, string account, string orderId, long startMs)
         {
-            string url = ORDER_PRIMARY;
-            try
-            {
-                var content  = new StringContent(json, Encoding.UTF8, "application/json");
-                var response = await _http.PostAsync(url, content).ConfigureAwait(false);
-                long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
-                Log($"ORDER_POSTED account={account} order_id={orderId} status={(int)response.StatusCode} latency={ms}ms url={url}");
-                WarnIfAuthFailure((int)response.StatusCode, "order_update");
-                return;
-            }
-            catch (Exception ex)
-            {
-                Log($"ORDER_POST_RETRY account={account} order_id={orderId} primary_err={ex.Message} trying fallback");
-            }
-
-            url = ORDER_FALLBACK;
-            try
-            {
-                var content  = new StringContent(json, Encoding.UTF8, "application/json");
-                var response = await _http.PostAsync(url, content).ConfigureAwait(false);
-                long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
-                Log($"ORDER_POSTED(fallback) account={account} order_id={orderId} status={(int)response.StatusCode} latency={ms}ms url={url}");
-                WarnIfAuthFailure((int)response.StatusCode, "order_update");
-            }
-            catch (Exception ex)
-            {
-                Log($"ORDER_POST_FAILED account={account} order_id={orderId} err={ex.Message} — order event dropped");
-            }
+            int status = await PostCriticalWithRetryAsync(
+                "ORDER_POST", ORDER_PRIMARY, ORDER_FALLBACK, json,
+                $"account={account} order_id={orderId}", startMs).ConfigureAwait(false);
+            WarnIfAuthFailure(status, "order_update");
+            if (status < 0 || IsRetryableStatus(status))
+                Log($"ORDER_POST_FAILED account={account} order_id={orderId} final_status={status} — order event dropped");
         }
 
         // ── Helpers ───────────────────────────────────────────────────────────

@@ -277,3 +277,19 @@ Run the shell harness before deployment:
 bash scripts/__tests__/nt_csv_hop_recovery.test.sh
 bash scripts/__tests__/ship_nt_csv_to_ralph_live.test.sh
 ```
+
+## Related: the per-fill audit CSV (not the Grid CSV)
+
+`RalphFillsExporter.cs` also appends every execution, **before** POSTing it, to
+`Documents\NinjaTrader 8\outputs\RalphFills-YYYYMMDD.csv` on `nt-windows` (UTC date of the
+write; no header; `timestamp,account,instrument,side,quantity,price,order_id,execution_id`).
+It is the durable record when a `/fills` POST is lost. The reconciler's `nt_fill_webhook_gap`
+page (#2097) points at the attended re-POST tool:
+
+```bash
+# on ralph-live, repo root — dry-run first, then add --apply
+engine/.venv/bin/python3 scripts/backfill_nt_fills_from_csv.py --date YYYYMMDD --order-id <nt-order-id>
+```
+
+It fetches the CSV over `ssh nt-windows`, rebuilds the addon's exact payload, skips rows
+already in `nt_executions` in any id form, and POSTs through the webhook. See gotcha #122.

@@ -44,6 +44,14 @@ ORPHAN_ALERT_THRESHOLD = int(os.environ.get("RECONCILE_ORPHAN_ALERT_THRESHOLD", 
 # arrive milliseconds apart. Fills within this window with a matched sibling are linked
 # to the same position rather than classified as orphans.
 PARTIAL_FILL_WINDOW_SECONDS = int(os.environ.get("RECONCILE_PARTIAL_FILL_WINDOW_SECONDS", "2"))
+# Issue #2097: a `Filled` nt_order_events row with no nt_executions row means the
+# addon's /fills POST was lost (e.g. shed 503 by the webhook). The executor then
+# sees broker_flat_without_native_exit forever and quarantines the seat.
+FILL_GAP_GRACE_SECONDS = int(os.environ.get("RECONCILE_FILL_GAP_GRACE_SECONDS", "60"))
+FILL_GAP_LOOKBACK_HOURS = int(os.environ.get("RECONCILE_FILL_GAP_LOOKBACK_HOURS", "48"))
+# More gaps than this in one pass = the webhook (not one fill) is down: one
+# CRITICAL summary instead of a page per order.
+FILL_GAP_INDIVIDUAL_MAX = int(os.environ.get("RECONCILE_FILL_GAP_INDIVIDUAL_MAX", "10"))
 
 logging.basicConfig(
     level=os.environ.get("RECONCILER_LOG_LEVEL", "INFO"),
@@ -1421,6 +1429,146 @@ def reconcile_entry_finality_observe() -> None:
         )
 
 
+# Issue #2097 — Filled order events whose execution never reached nt_executions.
+# Match by (account, order_id) — verified 1:1 against 3,426 Filled events on
+# ralph-live (2026-10-08): order_id formats are identical across both tables and
+# SUM(quantity) equals the Filled quantity in every matched case. Detached
+# reconnect replays carry order_id='' (#1354). Such a row counts only when it is
+# unambiguously attributable to THIS Filled event: same instrument, same side
+# (order_action Buy/BuyToCover -> 'Long', Sell/SellShort -> 'Short'; verified
+# vocabulary on ralph-live 2026-10-08), inside the window, and inside the window
+# of NO other Filled event on the same account/instrument/side. Otherwise one
+# replay row could "prove" several fills. `<` (not `<>`) flags a partially-missing
+# fill without paging on over-counts. Bounded by lookback so historical gaps do
+# not page forever; nt_time bounds on x let idx_nt_executions_account_time work.
+_FILL_SIDE_SQL = (
+    "CASE {a} WHEN 'Buy' THEN 'Long' WHEN 'BuyToCover' THEN 'Long' "
+    "WHEN 'Sell' THEN 'Short' WHEN 'SellShort' THEN 'Short' END"
+)
+FILL_WEBHOOK_GAP_SQL = """
+SELECT o.id, o.account, o.instrument, o.order_id, o.order_name, o.order_action,
+       COALESCE(o.quantity, 1)  AS filled_quantity,
+       COALESCE(m.quantity, 0)  AS executed_quantity,
+       o.nt_time, o.received_at
+  FROM nt_order_events o
+  LEFT JOIN LATERAL (
+        SELECT SUM(x.quantity) AS quantity
+          FROM nt_executions x
+         WHERE x.account = o.account
+           AND x.nt_time BETWEEN o.nt_time - interval '1 hour'
+                             AND o.nt_time + interval '1 hour'
+           AND (x.order_id = o.order_id
+                OR (COALESCE(x.order_id, '') = ''
+                    AND x.instrument = o.instrument
+                    AND x.side = {o_side}
+                    AND x.nt_time BETWEEN o.nt_time - interval '5 seconds'
+                                      AND o.nt_time + interval '30 seconds'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM nt_order_events o2
+                         WHERE o2.id <> o.id
+                           AND o2.order_state = 'Filled'
+                           AND o2.account = o.account
+                           AND o2.instrument = o.instrument
+                           AND {o2_side} = {o_side}
+                           AND x.nt_time BETWEEN o2.nt_time - interval '5 seconds'
+                                             AND o2.nt_time + interval '30 seconds')))
+  ) m ON TRUE""".format(o_side=_FILL_SIDE_SQL.format(a="o.order_action"),
+                        o2_side=_FILL_SIDE_SQL.format(a="o2.order_action")) + """
+ WHERE o.order_state = 'Filled'
+   AND o.nt_time >= %(now)s - make_interval(hours => %(lookback_hours)s)
+   AND o.nt_time <= %(now)s - make_interval(secs => %(grace_seconds)s)
+   AND COALESCE(m.quantity, 0) < COALESCE(o.quantity, 1)
+ ORDER BY o.nt_time
+"""
+
+
+def find_fill_webhook_gaps(cur, now=None):
+    """Return Filled order events older than the grace with no matching execution."""
+    cur.execute(FILL_WEBHOOK_GAP_SQL, {
+        "now": now or datetime.now(timezone.utc),
+        "lookback_hours": FILL_GAP_LOOKBACK_HOURS,
+        "grace_seconds": FILL_GAP_GRACE_SECONDS,
+    })
+    return cur.fetchall()
+
+
+def _default_notify():
+    scripts_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../scripts"))
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from notify import notify
+    return notify
+
+
+def alert_fill_webhook_gaps(gaps, notify_fn=None, now=None):
+    """Page each gap once via the notify chokepoint; returns pages attempted.
+
+    Dedup is the chokepoint's alert_dedup table keyed on account:order_id with a
+    window longer than the lookback, so a gap pages exactly once while the query
+    can still see it. Backfilling the execution closes the gap (the ack).
+    """
+    if not gaps:
+        return 0
+    notify_fn = notify_fn or _default_notify()
+    now = now or datetime.now(timezone.utc)
+    source = "services/nt-webhook/reconciler.py"
+    dedup_minutes = FILL_GAP_LOOKBACK_HOURS * 60 + 24 * 60
+    for gap in gaps:
+        log.warning(
+            "fill_webhook_gap: order_event_id=%s account=%s instrument=%s order_id=%s "
+            "filled_qty=%s executed_qty=%s nt_time=%s — Filled order event has no "
+            "nt_executions row; /fills POST lost (#2097)",
+            gap["id"], gap["account"], gap["instrument"], gap["order_id"],
+            gap["filled_quantity"], gap["executed_quantity"], gap["nt_time"],
+        )
+    if len(gaps) > FILL_GAP_INDIVIDUAL_MAX:
+        accounts = sorted({g["account"] for g in gaps})
+        msg = (
+            "🚨 <b>NT fill webhook gap storm</b>\n\n"
+            f"{len(gaps)} Filled order events in the last {FILL_GAP_LOOKBACK_HOURS}h have no "
+            f"nt_executions row (accounts: {', '.join(accounts[:15])}).\n"
+            "The NT webhook is likely shedding or down — check "
+            "<code>journalctl --user -u ralph-nt-webhook</code> for ingestion_backlogged, "
+            "then backfill with scripts/backfill_nt_fills_from_csv.py (#2097)."
+        )
+        notify_fn("nt_fill_webhook_gap_storm", "bulk", "CRITICAL", msg,
+                  source=source, dedup_minutes=60, parse_mode="HTML", timeout=10)
+        return 1
+    for gap in gaps:
+        nt_time = gap["nt_time"]
+        csv_date = nt_time.strftime("%Y%m%d") if hasattr(nt_time, "strftime") else "YYYYMMDD"
+        msg = (
+            "⚠️ <b>NT fill missing from nt_executions</b>\n\n"
+            f"Account: {gap['account']}  Instrument: {gap['instrument']}\n"
+            f"Order: <code>{gap['order_id']}</code> Filled at {nt_time} "
+            f"(qty {gap['filled_quantity']}, recorded {gap['executed_quantity']})\n"
+            "The addon's /fills POST never landed — the executor will see "
+            "broker_flat_without_native_exit and quarantine the seat.\n"
+            "Backfill (on ralph-live, dry-run first):\n"
+            f"<code>scripts/backfill_nt_fills_from_csv.py --date {csv_date} "
+            f"--order-id {gap['order_id']}</code> (#2097)"
+        )
+        notify_fn("nt_fill_webhook_gap", f"{gap['account']}:{gap['order_id']}", "WARNING", msg,
+                  source=source, dedup_minutes=dedup_minutes, parse_mode="HTML", timeout=10)
+    return len(gaps)
+
+
+def reconcile_fill_webhook_gaps():
+    """Read-only backstop; failures are logged and never break the reconciler."""
+    try:
+        conn = psycopg2.connect(DB_DSN)
+        try:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                gaps = find_fill_webhook_gaps(cur)
+            conn.rollback()
+        finally:
+            conn.close()
+        alert_fill_webhook_gaps(gaps)
+    except Exception:
+        log.exception("fill_webhook_gap_check_failed: #2097 backstop unavailable this pass")
+
+
 if __name__ == "__main__":
     reconcile_once()
     reconcile_entry_finality_observe()
+    reconcile_fill_webhook_gaps()
