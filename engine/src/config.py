@@ -8,7 +8,7 @@ import os
 from typing import Literal
 
 from pydantic_settings import BaseSettings
-from pydantic import Field
+from pydantic import Field, field_validator
 from functools import lru_cache
 
 
@@ -537,6 +537,38 @@ class Settings(BaseSettings):
     # Default 10 preserves existing behavior; NT would use a different value
     # (e.g. 20). Configurable via RALPH_IBKR_CLIENT_ID env var.
     ralph_ibkr_client_id: int = Field(default=10)
+
+    # Issue #2083: IBKR keepUpToDate keeps revising 1m bar T for a few seconds
+    # after T+60s; its FINAL value arrives together with has_new_bar for T+1.
+    # The feed therefore treats the trailing buffered bar as final only once a
+    # successor bar is appended — or, fallback for thin instruments where no
+    # successor may come, once wall-clock >= T + 60s + this grace.
+    ralph_ibkr_bar_final_grace_seconds: float = Field(
+        default=10.0,
+        description=(
+            "#2083: seconds past a 1m bar's close before the IBKR feed treats a "
+            "trailing bar with no successor as final (thin-instrument fallback). "
+            "#2112: clamped to [2, 30] (out-of-range values clamp to the bound "
+            "with a warning); a non-numeric/non-finite value falls back to 10"
+        ),
+    )
+
+    @field_validator("ralph_ibkr_bar_final_grace_seconds", mode="before")
+    @classmethod
+    def _grace_seconds_fail_safe(cls, value):
+        """#2112: a garbage env value must never stop Settings construction
+        (that would keep the executor from starting). Anything that does not
+        parse to a finite float becomes the 10s default; range clamping stays
+        in the feed reader (``ibkr_feed._bar_final_grace_seconds``)."""
+        import math
+
+        if isinstance(value, bool):
+            return 10.0
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return 10.0
+        return parsed if math.isfinite(parsed) else 10.0
 
     # #1591: canonical IBKR health is a fail-closed NEW-ENTRY predicate. The
     # executor persists the maintenance latch and must observe this many wholly

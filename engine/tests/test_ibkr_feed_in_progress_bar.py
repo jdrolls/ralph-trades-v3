@@ -11,7 +11,8 @@ above the band). The backtester only ever sees completed bars, so this is pure
 live-vs-backtest divergence — a textbook execution-fidelity failure.
 
 The fix in ``IBKRFeed.get_bars()`` drops the trailing in-progress bar by default.
-A 1m bar timestamped ``T`` is considered complete once wall-clock UTC ≥ T+60s.
+A 1m bar timestamped ``T`` is considered complete once wall-clock UTC ≥ T+60s
+(tightened by issue #2083: a trailing bar with no successor needs T+60s+grace).
 Callers can opt back in with ``include_in_progress=True`` (currently no caller
 does — all paths benefit from completed-bars-only semantics).
 """
@@ -93,9 +94,11 @@ def test_in_progress_bar_excluded_by_default():
 def test_completed_last_bar_included():
     """If the last bar's minute is fully past, it is a completed bar and stays.
 
-    Scenario: buffer ends at 16:30 UTC; wall-clock is 16:31:05 UTC (1m 5s past
-    the start of the 16:30 minute). The 16:30 bar is complete (16:30-16:30:59)
-    and must appear in the output.
+    Scenario: buffer ends at 16:30 UTC; wall-clock is 16:31:11 UTC. With no
+    successor bar appended, issue #2083 requires T+60s+grace (default 10s)
+    before the trailing bar counts as final; 71s have elapsed, so the 16:30
+    bar must appear in the output. (Pre-#2083 this used 16:31:05 — 5s past
+    the minute is now still provisional; see test_2083_ibkr_final_bar.py.)
     """
     timestamps = [
         datetime(2026, 5, 14, 16, 28),
@@ -104,7 +107,7 @@ def test_completed_last_bar_included():
     ]
     feed = _make_feed_with_bars("ES.v.0", timestamps)
 
-    now = datetime(2026, 5, 14, 16, 31, 5, tzinfo=timezone.utc)
+    now = datetime(2026, 5, 14, 16, 31, 11, tzinfo=timezone.utc)
     with patch.object(ibkr_feed_module, "datetime") as mock_dt:
         mock_dt.now.return_value = now
         mock_dt.side_effect = lambda *args, **kwargs: datetime(*args, **kwargs)
