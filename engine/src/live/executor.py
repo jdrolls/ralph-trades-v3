@@ -14359,11 +14359,20 @@ class StrategyExecutor:
             return
         self._dll_spawn(self._flush_daily_loss_latch_inserts(), "dll-latch-insert")
 
-    def _queue_dll_close_reason_stamp(self, strategy) -> None:
-        """Secondary signal, OFF the urgent path: stamp the flattened position's
-        close_reason later on the latch executor. Never raises, never blocks."""
+    def _queue_dll_close_reason_stamp(self, strategy, position_id: Optional[int]) -> None:
+        """Secondary signal, OFF the urgent path: stamp the EXACT live_positions
+        row this DLL flatten closed, later, on the latch executor. Without an
+        exact id nothing is stamped (the latch table is the primary store) —
+        there is no fallback to a historical row. Never raises, never blocks."""
         try:
-            self._dll_stamp_pending()[strategy.id] = (datetime.utcnow(), self._dll_trade_date())
+            if position_id is None:
+                log.warning(
+                    "dll_close_reason_stamp_skipped: strategy_id=%s reason=no_exact_position_id "
+                    "— latch table remains the durable record",
+                    getattr(strategy, "id", None),
+                )
+                return
+            self._dll_stamp_pending()[strategy.id] = (int(position_id), self._dll_trade_date())
         except Exception as e:  # noqa: BLE001
             log.error("dll_close_reason_stamp_queue_failed: strategy_id=%s error=%s",
                       getattr(strategy, "id", None), e)
@@ -14398,29 +14407,31 @@ class StrategyExecutor:
             )
 
     def _stamp_dll_close_reasons(self, stamps: list) -> None:
-        """Bounded: stamp the position open when each DLL flatten fired.
-        Overwrites only NULL or the generic 'flatten' stamp, never a more
-        specific attribution."""
+        """Bounded: stamp each exact (strategy_id, position_id) the DLL flatten
+        closed. Overwrites only NULL or the generic 'flatten' stamp that
+        _close_position wrote for that same close — never another row and never
+        a more specific attribution."""
         from sqlalchemy import text
 
         with get_db_bounded(
             statement_timeout=PRE_SEND_STATEMENT_TIMEOUT,
             lock_timeout=PRE_SEND_LOCK_TIMEOUT,
         ) as db:
-            for sid, fired_at in stamps:
+            for sid, pos_id in stamps:
                 db.execute(
                     text("""
                         UPDATE live_positions
                         SET close_reason = :reason
-                        WHERE id = (
-                            SELECT id FROM live_positions
-                            WHERE live_strategy_id = :sid AND opened_at <= :fired_at
-                            ORDER BY opened_at DESC
-                            LIMIT 1
-                        )
-                        AND (close_reason IS NULL OR close_reason = 'flatten')
+                        WHERE id = :pos_id
+                          AND live_strategy_id = :sid
+                          AND (close_reason IS NULL OR close_reason = :generic)
                     """),
-                    {"reason": _CLOSE_REASON_DLL_FLATTEN, "sid": sid, "fired_at": fired_at},
+                    {
+                        "reason": _CLOSE_REASON_DLL_FLATTEN,
+                        "pos_id": pos_id,
+                        "sid": sid,
+                        "generic": _EXIT_KIND_FLATTEN,
+                    },
                 )
 
     def _query_daily_loss_latches(self, today: date) -> tuple[set[int], set[int]]:
@@ -14496,7 +14507,7 @@ class StrategyExecutor:
         if not pending:
             return
         batch = dict(pending)
-        stamps = [(sid, fired_at) for sid, (fired_at, _d) in batch.items()]
+        stamps = [(sid, pos_id) for sid, (pos_id, _d) in batch.items()]
         try:
             ran, _ = await self._run_dll_latch_op("stamp", self._stamp_dll_close_reasons, stamps)
         except asyncio.CancelledError:
@@ -14737,18 +14748,21 @@ class StrategyExecutor:
                         _flatten_ok = True
 
                     if _flatten_ok:
-                        # #2143: secondary durable DLL attribution, queued on the
-                        # latch executor — never run inline here, so the next
-                        # seat's flatten is not delayed. Startup hydration reads
-                        # it to re-arm the latch after a restart.
-                        self._queue_dll_close_reason_stamp(_s)
                         _bars = self.md_feed.get_bars(_s.instrument_id, limit=1)
                         _exit = float(_bars.iloc[-1]["Close"]) if not _bars.empty else 0.0
                         _exit, _verified_exit = self._flatten_booking_price(_s, _exit)
+                        _s._last_closed_position_id = None
                         if self._close_position(
                             _s, _exit, _EXIT_KIND_FLATTEN, _verified_exit,
                         ):
                             _s._last_entry_bar_time = None
+                            # #2143: secondary durable DLL attribution on the
+                            # exact row _close_position just closed, queued on
+                            # the latch executor — never run inline here, so the
+                            # next seat's flatten is not delayed.
+                            self._queue_dll_close_reason_stamp(
+                                _s, getattr(_s, "_last_closed_position_id", None),
+                            )
                     else:
                         # V4.1.16: DLL-triggered flatten failed at the broker.
                         # Quarantine — DO NOT zero current_position or write
@@ -23616,6 +23630,12 @@ class StrategyExecutor:
         # helper preserves a specific naked_bracket_remediation stamp against this
         # generic exit_kind.
         self._stamp_position_close_reason(strategy, exit_kind, pos_id=pos.id)
+        # #2143: in-memory record of the exact row this call closed, so the DLL
+        # protective flatten can attribute THAT row (and only it) off-path.
+        try:
+            strategy._last_closed_position_id = int(pos.id)
+        except Exception:  # noqa: BLE001 — attribution must never affect a close
+            pass
 
         # Issue #975: a follower can partially fill a source-position exit after
         # the source has already closed. Check at T+5/T+15 through the tracked

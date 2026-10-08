@@ -62,6 +62,7 @@ class _LatchDB:
         self.fail_reads = False
         self.insert_gate: threading.Event | None = None  # set => inserts hang until released
         self.stamped: list[int] = []
+        self.stamped_positions: list[tuple[int, int]] = []
         self.stamp_delay = 0.0
         self.insert_calls = 0
 
@@ -79,7 +80,8 @@ def _install_db(ex, db: _LatchDB):
     def _stamp(stamps):
         if db.stamp_delay:
             time.sleep(db.stamp_delay)
-        db.stamped.extend(sid for sid, _f in stamps)
+        db.stamped.extend(sid for sid, _pos in stamps)
+        db.stamped_positions.extend(stamps)
 
     def _query(today):
         if db.fail_reads:
@@ -112,6 +114,7 @@ def _executor(strategies, db: _LatchDB | None = None):
         strategy.current_position = 0
         strategy.daily_pnl = -10.0
         strategy.unrealized_pnl = 0.0
+        strategy._last_closed_position_id = 20000 + strategy.id  # exact closed row
         return True
 
     ex._flatten_with_verify = _fake_flatten
@@ -169,7 +172,7 @@ def test_replay_2026_10_08_flatten_then_reentry_is_blocked(caplog):
     with caplog.at_level(logging.WARNING, logger=ex_mod.log.name):
         _flatten_and_drain(ex)
     assert ex.flatten_calls == [1315]
-    assert ex.db.stamped == [1315]  # secondary stamp, off the urgent path
+    assert ex.db.stamped_positions == [(1315, 21315)]  # exact row, off the urgent path
     assert (1315, _today_et()) in ex.db.latches  # durable row written
     assert s.current_position == 0 and s.daily_pnl == -10.0
     assert _msgs(caplog, "daily_loss_latch_set: strategy_id=1315")
@@ -544,7 +547,7 @@ def test_latch_db_ops_run_in_bounded_transactions(monkeypatch):
     ex = ex_mod.StrategyExecutor.__new__(ex_mod.StrategyExecutor)
     ex._insert_daily_loss_latch_rows([(1315, TODAY, "protective_flatten", {}), (1326, TODAY, "can_trade", {})])
     ex._query_daily_loss_latches(TODAY)
-    ex._stamp_dll_close_reasons([(1315, datetime(2026, 10, 8, 16, 18))])
+    ex._stamp_dll_close_reasons([(1315, 22589)])
     assert calls == [("5s", "2s")] * 3
     inserts = [q for q in session.sql if "INSERT INTO live_daily_loss_latches" in q]
     assert len(inserts) == 1  # one batched statement for both rows
@@ -702,3 +705,71 @@ def test_rollover_never_drops_a_current_or_newer_latch():
     assert ex._daily_loss_latches == {1315: TOMORROW, 7: TODAY}
     ex._clear_stale_daily_loss_latches(TOMORROW)
     assert ex._daily_loss_latches == {1315: TOMORROW}
+
+
+# ---- Sol round-5: stamp only the exact row the DLL flatten closed ----
+
+def test_sol_r5_no_exact_position_id_means_no_stamp(caplog):
+    """Sol probe: runtime had no matching open ledger row. The broker flatten
+    succeeded, but no exact id is known -> nothing is stamped (an Oct-7 row must
+    never be rewritten); the latch itself is still set and persisted."""
+    s = _strategy()
+    ex = _executor([s])
+
+    def _close_without_row(strategy, exit_price, exit_kind, verified):
+        strategy.current_position = 0
+        return True  # closed state, but no ledger row identified
+
+    ex._close_position = _close_without_row
+    with caplog.at_level(logging.WARNING, logger=ex_mod.log.name):
+        _flatten_and_drain(ex)
+    assert ex.db.stamped_positions == []
+    assert _msgs(caplog, "dll_close_reason_stamp_skipped: strategy_id=1315")
+    assert ex._daily_loss_latched(s)
+    assert (1315, _today_et()) in ex.db.latches
+
+
+def test_failed_close_is_never_stamped():
+    s = _strategy()
+    ex = _executor([s])
+    ex._close_position = lambda *a, **k: False
+    _flatten_and_drain(ex)
+    assert ex.db.stamped_positions == []
+    assert ex._daily_loss_latched(s)
+
+
+def test_stale_closed_position_id_is_not_reused():
+    s = _strategy()
+    s._last_closed_position_id = 999  # left over from an earlier close
+    ex = _executor([s])
+
+    def _close_without_row(strategy, exit_price, exit_kind, verified):
+        strategy.current_position = 0
+        return True
+
+    ex._close_position = _close_without_row
+    _flatten_and_drain(ex)
+    assert ex.db.stamped_positions == []
+
+
+def test_stamp_sql_targets_exact_row_only(monkeypatch):
+    session = _RecordingSession()
+
+    @contextmanager
+    def _bounded(statement_timeout=None, lock_timeout=None):
+        yield session
+
+    monkeypatch.setattr(ex_mod, "get_db_bounded", _bounded)
+    ex = ex_mod.StrategyExecutor.__new__(ex_mod.StrategyExecutor)
+    ex._stamp_dll_close_reasons([(1315, 22589)])
+    sql = " ".join(session.sql[0].split())
+    assert "WHERE id = :pos_id AND live_strategy_id = :sid" in sql
+    assert "opened_at" not in sql and "ORDER BY" not in sql  # no historical fallback
+    assert session.params[0] == {
+        "reason": "daily_loss_limit_flatten", "pos_id": 22589, "sid": 1315, "generic": "flatten",
+    }
+
+
+def test_close_position_records_exact_closed_row_id():
+    src = inspect.getsource(ex_mod.StrategyExecutor._close_position)
+    assert "strategy._last_closed_position_id = int(pos.id)" in src
