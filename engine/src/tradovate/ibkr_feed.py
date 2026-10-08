@@ -122,6 +122,69 @@ _LIVE_BARS_TIMEFRAME = "1m"
 LIVE_BARS_SNAPSHOT_VERSION = "v5.2.5-live-bars-session-snapshot"
 
 
+# Issue #2083: fallback finality grace for a trailing bar with no successor
+# (overridden by Settings.ralph_ibkr_bar_final_grace_seconds).
+DEFAULT_BAR_FINAL_GRACE_SECONDS = 10.0
+
+
+def _bar_final_grace_seconds() -> float:
+    """Configured ``ralph_ibkr_bar_final_grace_seconds``; fails safe to default.
+
+    Only a real finite, non-negative number is honored. Anything else — a
+    missing setting, a MagicMock from a polluted test module, a bool, NaN, a
+    negative value — returns the default so the grace can never silently
+    shrink (which would let a provisional bar back into signal evaluation).
+    """
+    try:
+        from src.config import get_settings
+
+        value = getattr(
+            get_settings(),
+            "ralph_ibkr_bar_final_grace_seconds",
+            DEFAULT_BAR_FINAL_GRACE_SECONDS,
+        )
+    except Exception:
+        return DEFAULT_BAR_FINAL_GRACE_SECONDS
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return DEFAULT_BAR_FINAL_GRACE_SECONDS
+    value = float(value)
+    if not math.isfinite(value) or value < 0:
+        return DEFAULT_BAR_FINAL_GRACE_SECONDS
+    return value
+
+
+def _drop_provisional_trailing_bar(bars: list[dict], now_utc: datetime) -> list[dict]:
+    """Issue #2083: the single bar-finality rule for signal-facing reads.
+
+    Shared by ``IBKRFeed.get_bars`` (default ``include_in_progress=False``) and
+    the session-close ``snapshot_md_feed_to_live_bars`` so both always agree.
+
+    A buffered 1m bar is FINAL iff a successor bar has been appended after it.
+    Every bar except ``bars[-1]`` therefore qualifies — and ``_on_bar_update``
+    guarantees those carry IBKR's final values (the completed bar delivered
+    with ``has_new_bar`` overwrites its buffered intra-bar copy).
+
+    ``bars[-1]`` has no successor yet. IBKR keepUpToDate keeps revising bar T
+    for a few seconds after T+60s and delivers its final value only together
+    with the successor, so wall-clock ≥ T+60s is NOT proof of finality (the
+    2026-10-01 strategy-913 entry was decided on such a provisional close).
+    Fallback for thin instruments where no successor may arrive: the trailing
+    bar is accepted once wall-clock ≥ T + 60s + grace.
+
+    Returns ``bars`` unchanged or ``bars[:-1]``. Never mutates the input.
+    """
+    if not bars:
+        return bars
+    last_ts = bars[-1]["timestamp"]
+    # `_bar_to_dict` normalizes timestamps to UTC-naive datetime.
+    if isinstance(last_ts, pd.Timestamp):
+        last_ts = last_ts.to_pydatetime()
+    final_after_s = 60.0 + _bar_final_grace_seconds()
+    if (now_utc - last_ts).total_seconds() < final_after_s:
+        return bars[:-1]
+    return bars
+
+
 def _in_ibkr_maintenance_window() -> bool:
     """True if the current time falls inside the IBKR Gateway nightly
     maintenance window (23:45–00:15 ET).
@@ -243,8 +306,13 @@ class IBKRFeed:
         that vanishes once the bar completes. The backtester only ever sees
         completed bars, so this is pure live-vs-backtest divergence.
 
-        Completion rule: a 1m bar timestamped ``T`` covers the interval
-        ``[T, T+60s)``. The bar is complete iff wall-clock UTC ≥ T+60s.
+        Completion rule (issue #2083, supersedes the original T+60s rule): a
+        1m bar timestamped ``T`` covers ``[T, T+60s)``, but IBKR keeps revising
+        it for a few seconds after T+60s and delivers its FINAL value together
+        with the successor bar. The trailing bar is therefore returned only
+        once a successor has been appended — or, fallback for thin
+        instruments, once wall-clock ≥ T+60s+``ralph_ibkr_bar_final_grace_seconds``.
+        See ``_drop_provisional_trailing_bar``.
 
         Set ``include_in_progress=True`` only for diagnostic/monitoring code
         that needs the current tick (e.g., stale-bar watchdog, price-lookup
@@ -258,18 +326,12 @@ class IBKRFeed:
         # V4.1.41 (issue #243): drop the in-progress bar before honoring `limit`.
         # Otherwise `bars[-limit:]` may include the partial bar AND silently
         # short the caller by one completed bar (limit=500 -> 499 completed).
+        # Issue #2083: finality is decided by the shared helper (successor
+        # appended, or T+60s+grace fallback) — identical to the snapshot writer.
         if not include_in_progress and bars:
-            last_ts = bars[-1]["timestamp"]
-            # `_bar_to_dict` normalizes timestamps to UTC-naive datetime.
-            # If timestamp is a pd.Timestamp, coerce to datetime for comparison.
-            if isinstance(last_ts, pd.Timestamp):
-                last_ts = last_ts.to_pydatetime()
-            now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
-            # 1m bar [T, T+60s) is complete once now_utc >= T+60s.
-            if (now_utc - last_ts).total_seconds() < 60:
-                bars = bars[:-1]
-                if not bars:
-                    return pd.DataFrame()
+            bars = _drop_provisional_trailing_bar(bars, self._now_utc_naive())
+            if not bars:
+                return pd.DataFrame()
 
         recent = bars[-limit:]
 
@@ -579,6 +641,26 @@ class IBKRFeed:
             completed_bar = bars[-2] if len(bars) >= 2 else None
             current_bar = bars[-1]
             buf = self._bars[instrument_id]
+
+            # Issue #2083: the completed bar arrives here with IBKR's FINAL
+            # values, which can differ from the last intra-bar update the
+            # buffer holds (strategy 913: buffered close 4201.6, final 4201.4).
+            # Write it back BEFORE appending the successor so the buffer holds
+            # final values for every completed bar — that is what makes
+            # "has a successor" a valid finality proof in get_bars().
+            if completed_bar is not None:
+                completed_dict = self._bar_to_dict(completed_bar)
+                if not buf:
+                    buf.append(completed_dict)
+                elif buf[-1]["timestamp"] == completed_dict["timestamp"]:
+                    buf[-1] = completed_dict
+                elif buf[-1]["timestamp"] < completed_dict["timestamp"]:
+                    # The buffer never saw this minute (e.g. no intra-bar
+                    # update reached us); add it so it isn't a silent hole.
+                    buf.append(completed_dict)
+                # else: completed bar is OLDER than buf[-1] — never rewrite or
+                # reorder already-settled history from a rollover callback.
+
             current_bar_dict = self._bar_to_dict(current_bar)
             buf.append(current_bar_dict)
 
@@ -1094,15 +1176,10 @@ class IBKRFeed:
         if not buf:
             return
 
-        # Mirror get_bars() default: drop the trailing in-progress 1m bar so the
-        # snapshot reflects only completed bars (== what signal-eval saw).
-        records = list(buf)
-        last_ts = records[-1]["timestamp"]
-        if isinstance(last_ts, pd.Timestamp):
-            last_ts = last_ts.to_pydatetime()
-        now_utc = self._now_utc_naive()
-        if (now_utc - last_ts).total_seconds() < 60:
-            records = records[:-1]
+        # Mirror get_bars() default via the SAME finality helper (#2083): drop
+        # the trailing provisional 1m bar so the snapshot reflects only final
+        # bars (== what signal-eval saw).
+        records = _drop_provisional_trailing_bar(list(buf), self._now_utc_naive())
         if not records:
             return
 

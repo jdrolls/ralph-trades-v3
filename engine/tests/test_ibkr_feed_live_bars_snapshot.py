@@ -352,7 +352,8 @@ def test_completed_last_bar_is_snapshotted():
     feed = _seed_feed("ES.v.0", bars)
     fake_db = _FakeDB()
 
-    now = datetime(2026, 5, 22, 16, 2, 5)  # past 16:01:59 → 16:01 complete
+    # #2083: no successor → final only at T+60s+grace (default 10s).
+    now = datetime(2026, 5, 22, 16, 2, 11)  # 16:01 + 71s → 16:01 final
     with _patch_now(now), _patch_get_db(fake_db):
         feed.snapshot_md_feed_to_live_bars("ES.v.0")
 

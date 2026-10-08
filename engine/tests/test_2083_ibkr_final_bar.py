@@ -1,0 +1,414 @@
+"""Tests for issue #2083: signal evaluation must use IBKR's FINAL 1m bar.
+
+Incident (2026-10-01, strategy 913 micro_scalp GC 15m-from-1m): the executor
+decided at 17:15:03.60 UTC on 1m bar 17:14 with close 4201.6. IBKR's final
+value for that bar — delivered at 17:15:05.36 together with ``has_new_bar=True``
+for 17:15 — was 4201.4, which flips ``entry_long@17:00`` to False. The
+post-market backtest correctly showed zero signals; live entered long.
+
+Two defects:
+
+1. ``get_bars`` (and the session-close snapshot) treated bar ``T`` as final as
+   soon as wall-clock ≥ T+60s. IBKR keepUpToDate keeps revising ``T`` for a few
+   seconds after that; the final value only arrives with the successor bar.
+2. On ``has_new_bar`` the feed persisted ``bars[-2]`` (the final ``T``) to
+   ``live_bars`` but never wrote it back into the in-memory buffer, so
+   ``buf[-1]`` could keep a stale intra-bar value for ``T`` even after the
+   successor arrived.
+
+Fix contract pinned here:
+
+* the buffer always holds final values for every completed bar;
+* the trailing buffered bar is final only once a successor is appended, or —
+  fallback for thin instruments with no successor — wall-clock ≥ T + 60s +
+  ``ralph_ibkr_bar_final_grace_seconds`` (default 10s);
+* ``get_bars`` and the snapshot writer share that one rule;
+* the executor merely DELAYS the decision until the final bar is visible —
+  the candidate bar is evaluated exactly once, on final values, never skipped.
+"""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pandas as pd
+import pytest
+
+from src.tradovate import ibkr_feed as ibkr_feed_module
+from src.tradovate.ibkr_feed import IBKRFeed
+
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+
+def _bar(ts: datetime, close: float) -> dict:
+    """Internal bar-dict shape produced by ``_bar_to_dict``."""
+    return {
+        "timestamp": ts,
+        "open": close,
+        "high": close + 0.5,
+        "low": close - 0.5,
+        "close": close,
+        "volume": 10,
+    }
+
+
+def _ib_bar(ts: datetime, close: float) -> SimpleNamespace:
+    """Minimal ib_async BarData shape consumed by ``_bar_to_dict``."""
+    return SimpleNamespace(
+        date=ts, open=close, high=close + 0.5, low=close - 0.5,
+        close=close, volume=10,
+    )
+
+
+def _feed(instrument_id: str, bars: list[dict]) -> IBKRFeed:
+    feed = IBKRFeed()
+    feed._bars[instrument_id] = list(bars)
+    return feed
+
+
+def _clock(naive_utc: datetime):
+    """Pin the feed's wall clock (shared seam for get_bars + snapshot)."""
+    return patch.object(IBKRFeed, "_now_utc_naive", staticmethod(lambda: naive_utc))
+
+
+def _grace(seconds):
+    """Pin the configured finality grace."""
+    return patch.object(ibkr_feed_module, "_bar_final_grace_seconds", lambda: seconds)
+
+
+class _FakeDB:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    def execute(self, stmt, params=None):  # noqa: ANN001
+        sql = str(stmt)
+        if "SET LOCAL" in sql or "set_config(" in sql:
+            return SimpleNamespace(rowcount=0)
+        self.calls.append((sql, params or {}))
+        return SimpleNamespace(rowcount=1)
+
+
+class _FakeDBContext:
+    def __init__(self, db) -> None:
+        self._db = db
+
+    def __enter__(self):
+        return self._db
+
+    def __exit__(self, *exc) -> bool:
+        return False
+
+
+def _snapshot_minutes(feed: IBKRFeed, instrument_id: str, now: datetime) -> set[int]:
+    db = _FakeDB()
+    with _clock(now), patch(
+        "src.database.connection.get_db", return_value=_FakeDBContext(db)
+    ):
+        feed.snapshot_md_feed_to_live_bars(instrument_id)
+    return {p["bar_start_utc"].minute for _sql, p in db.calls}
+
+
+_T13 = datetime(2026, 10, 1, 17, 13)
+_T14 = datetime(2026, 10, 1, 17, 14)
+_T15 = datetime(2026, 10, 1, 17, 15)
+
+
+# --------------------------------------------------------------------------
+# Configuration
+# --------------------------------------------------------------------------
+
+
+def test_grace_setting_defaults_to_ten_seconds():
+    from src.config import Settings
+
+    assert Settings.model_fields["ralph_ibkr_bar_final_grace_seconds"].default == 10.0
+
+
+@pytest.mark.parametrize("bad", [MagicMock(), "abc", float("nan"), -5.0, None, True])
+def test_grace_reader_fails_safe_to_default(bad):
+    """A polluted/garbage setting must never silently shrink the grace."""
+    settings = SimpleNamespace(ralph_ibkr_bar_final_grace_seconds=bad)
+    with patch("src.config.get_settings", return_value=settings):
+        assert ibkr_feed_module._bar_final_grace_seconds() == (
+            ibkr_feed_module.DEFAULT_BAR_FINAL_GRACE_SECONDS
+        )
+
+
+def test_grace_reader_honors_valid_override():
+    settings = SimpleNamespace(ralph_ibkr_bar_final_grace_seconds=4)
+    with patch("src.config.get_settings", return_value=settings):
+        assert ibkr_feed_module._bar_final_grace_seconds() == 4.0
+
+
+# --------------------------------------------------------------------------
+# Finality rule — trailing bar with no successor
+# --------------------------------------------------------------------------
+
+
+def test_trailing_bar_3s_past_minute_excluded_by_get_bars():
+    """17:14 bar at 17:15:03 with no successor is still provisional."""
+    feed = _feed("GC.v.0", [_bar(_T13, 4201.0), _bar(_T14, 4201.6)])
+    with _clock(_T15 + timedelta(seconds=3)):
+        df = feed.get_bars("GC.v.0", limit=10)
+    assert list(df.index) == [pd.Timestamp(_T13)]
+
+
+def test_trailing_bar_3s_past_minute_excluded_by_snapshot():
+    feed = _feed("GC.v.0", [_bar(_T13, 4201.0), _bar(_T14, 4201.6)])
+    assert _snapshot_minutes(feed, "GC.v.0", _T15 + timedelta(seconds=3)) == {13}
+
+
+def test_trailing_bar_past_grace_included_by_get_bars():
+    """Thin-instrument fallback: no successor, but T+60s+grace has elapsed."""
+    feed = _feed("GC.v.0", [_bar(_T13, 4201.0), _bar(_T14, 4201.6)])
+    with _clock(_T15 + timedelta(seconds=11)):
+        df = feed.get_bars("GC.v.0", limit=10)
+    assert list(df.index) == [pd.Timestamp(_T13), pd.Timestamp(_T14)]
+
+
+def test_trailing_bar_exactly_at_grace_boundary_included():
+    feed = _feed("GC.v.0", [_bar(_T13, 4201.0), _bar(_T14, 4201.6)])
+    with _clock(_T15 + timedelta(seconds=10)):
+        df = feed.get_bars("GC.v.0", limit=10)
+    assert df.index[-1] == pd.Timestamp(_T14)
+
+
+def test_trailing_bar_past_grace_included_by_snapshot():
+    feed = _feed("GC.v.0", [_bar(_T13, 4201.0), _bar(_T14, 4201.6)])
+    assert _snapshot_minutes(feed, "GC.v.0", _T15 + timedelta(seconds=11)) == {13, 14}
+
+
+def test_get_bars_and_snapshot_share_one_rule():
+    """Sweep the boundary: both call sites must agree at every instant."""
+    for offset in range(55, 75):
+        now = _T15 - timedelta(seconds=60) + timedelta(seconds=offset)
+        feed = _feed("GC.v.0", [_bar(_T13, 4201.0), _bar(_T14, 4201.6)])
+        with _clock(now):
+            in_get_bars = pd.Timestamp(_T14) in feed.get_bars("GC.v.0", limit=10).index
+        in_snapshot = 14 in _snapshot_minutes(feed, "GC.v.0", now)
+        assert in_get_bars == in_snapshot == (offset >= 70), offset
+
+
+def test_grace_is_configurable():
+    """grace=0 restores the legacy T+60s rule (proves the knob is wired)."""
+    feed = _feed("GC.v.0", [_bar(_T13, 4201.0), _bar(_T14, 4201.6)])
+    with _grace(0.0):
+        with _clock(_T15 + timedelta(seconds=3)):
+            df = feed.get_bars("GC.v.0", limit=10)
+        minutes = _snapshot_minutes(feed, "GC.v.0", _T15 + timedelta(seconds=3))
+    assert df.index[-1] == pd.Timestamp(_T14)
+    assert minutes == {13, 14}
+
+
+def test_include_in_progress_unchanged():
+    feed = _feed("GC.v.0", [_bar(_T13, 4201.0), _bar(_T14, 4201.6)])
+    with _clock(_T14 + timedelta(seconds=5)):
+        df = feed.get_bars("GC.v.0", limit=10, include_in_progress=True)
+    assert list(df.index) == [pd.Timestamp(_T13), pd.Timestamp(_T14)]
+
+
+# --------------------------------------------------------------------------
+# has_new_bar — the buffer must hold the FINAL value of the completed bar
+# --------------------------------------------------------------------------
+
+
+def test_has_new_bar_overwrites_stale_intrabar_value_913_case():
+    """Strategy 913: 4201.6 buffered intra-bar, IBKR final 4201.4."""
+    feed = _feed("GC.v.0", [_bar(_T13, 4201.0), _bar(_T14, 4201.6)])
+    final_14 = _ib_bar(_T14, 4201.4)
+    new_15 = _ib_bar(_T15, 4201.5)
+
+    with patch.object(feed, "_record_live_bars") as record:
+        feed._on_bar_update("GC.v.0", [final_14, new_15], has_new_bar=True)
+
+    buf = feed._bars["GC.v.0"]
+    assert [b["timestamp"] for b in buf] == [_T13, _T14, _T15]
+    assert buf[-2]["close"] == 4201.4, "buffer kept the stale intra-bar close"
+    # The audit write is unchanged: the completed bar, final values.
+    assert record.call_args.args[1][0]["close"] == 4201.4
+
+    # 17:15:05.36 — the moment the final bar landed. The successor exists, so
+    # 17:14 is final and returned with its FINAL close; 17:15 is in progress.
+    with _clock(datetime(2026, 10, 1, 17, 15, 5, 360000)):
+        df = feed.get_bars("GC.v.0", limit=10)
+    assert df.index[-1] == pd.Timestamp(_T14)
+    assert df["Close"].iloc[-1] == 4201.4
+
+
+def test_has_new_bar_appends_missed_completed_bar():
+    """Buffer ends at 17:13 (17:14 never seen): append the completed bar."""
+    feed = _feed("GC.v.0", [_bar(_T13, 4201.0)])
+    with patch.object(feed, "_record_live_bars"):
+        feed._on_bar_update(
+            "GC.v.0", [_ib_bar(_T14, 4201.4), _ib_bar(_T15, 4201.5)], has_new_bar=True
+        )
+    buf = feed._bars["GC.v.0"]
+    assert [b["timestamp"] for b in buf] == [_T13, _T14, _T15]
+    assert buf[1]["close"] == 4201.4
+
+
+def test_has_new_bar_empty_buffer_seeds_completed_bar():
+    feed = _feed("GC.v.0", [])
+    with patch.object(feed, "_record_live_bars"):
+        feed._on_bar_update(
+            "GC.v.0", [_ib_bar(_T14, 4201.4), _ib_bar(_T15, 4201.5)], has_new_bar=True
+        )
+    assert [b["timestamp"] for b in feed._bars["GC.v.0"]] == [_T14, _T15]
+
+
+def test_has_new_bar_never_rewrites_older_history():
+    """A completed bar OLDER than buf[-1] must not reorder or clobber history."""
+    feed = _feed("GC.v.0", [_bar(_T13, 4201.0), _bar(_T14, 4201.6)])
+    with patch.object(feed, "_record_live_bars"):
+        feed._on_bar_update(
+            "GC.v.0", [_ib_bar(_T13, 9999.0), _ib_bar(_T15, 4201.5)], has_new_bar=True
+        )
+    buf = feed._bars["GC.v.0"]
+    assert [b["timestamp"] for b in buf] == [_T13, _T14, _T15]
+    assert buf[0]["close"] == 4201.0
+    assert buf[1]["close"] == 4201.6
+
+
+# --------------------------------------------------------------------------
+# Executor scheduling: excluding the provisional bar DELAYS, never skips
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def _t578():
+    pytest.importorskip("ib_async")
+    from tests import test_578_resample_partial_bucket as t578
+
+    return t578
+
+
+def _feed_from_fixture(df: pd.DataFrame, provisional_close: float) -> IBKRFeed:
+    """Seed a real IBKRFeed with the fixture, the LAST 1m bar provisional."""
+    bars = [
+        {
+            "timestamp": ts.to_pydatetime(),
+            "open": float(r["Open"]), "high": float(r["High"]),
+            "low": float(r["Low"]), "close": float(r["Close"]),
+            "volume": 10,
+        }
+        for ts, r in df.iterrows()
+    ]
+    last = dict(bars[-1])
+    last["close"] = provisional_close
+    last["high"] = max(last["high"], provisional_close)
+    last["low"] = min(last["low"], provisional_close)
+    bars[-1] = last
+    feed = _feed("PL.v.0", bars)
+    feed._history_complete.add("PL.v.0")
+    return feed
+
+
+def _keep_fixture_attrs(fixture: pd.DataFrame):
+    """The fixture's sparse background needs its no-trade provenance attrs."""
+
+    def _attach(df, instrument_id, known_feed_gaps=None):  # noqa: ARG001
+        df.attrs.update(fixture.attrs)
+        return df
+
+    return patch.object(ibkr_feed_module, "attach_cme_coverage_provenance", _attach)
+
+
+def _executor_over(t578, feed: IBKRFeed):
+    ex = t578.StrategyExecutor.__new__(t578.StrategyExecutor)
+    ex.md_feed = feed
+    ex._strategy_modules = {"orb": t578.ORBStrategy()}
+    return ex
+
+
+def _shift() -> pd.Timedelta:
+    now = pd.Timestamp.now("UTC").tz_localize(None)
+    target = now.floor("15min") - pd.Timedelta(minutes=15)
+    return target - pd.Timestamp("2026-06-11 16:15:00")
+
+
+def _rollover_bars(df: pd.DataFrame, shift: pd.Timedelta) -> list:
+    """has_new_bar payload: final 16:29 (from the fixture) + newly opened 16:30."""
+    final = df.iloc[-1]
+    final_ts = df.index[-1].to_pydatetime()
+    completed = SimpleNamespace(
+        date=final_ts, open=float(final["Open"]), high=float(final["High"]),
+        low=float(final["Low"]), close=float(final["Close"]), volume=10,
+    )
+    opened = _ib_bar(final_ts + timedelta(minutes=1), float(final["Close"]))
+    return [completed, opened]
+
+
+def test_executor_delays_until_final_bar_then_evaluates_once(_t578):
+    """16:30:03 (shifted): the 16:29 bar is provisional with a stale close.
+
+    It is excluded, so the 16:15 15m bucket is incomplete → no decision and the
+    watermark stays parked on 16:00. When the final 16:29 arrives with the
+    16:30 successor, the very next tick evaluates the 16:15 bucket on FINAL
+    values (backtest Sell) — delayed by seconds, not skipped.
+    """
+    shift = _shift()
+    fixture = _t578._pl_fixture_1m("2026-06-11 16:29:00", shift=shift)
+    feed = _feed_from_fixture(fixture, provisional_close=1680.0)
+    ex = _executor_over(_t578, feed)
+    strategy = _t578._make_strategy()
+    strategy._last_evaluated_bar_time = (
+        pd.Timestamp("2026-06-11 16:00:00") + shift
+    ).to_pydatetime()
+    bar_1629 = fixture.index[-1].to_pydatetime()
+
+    with _keep_fixture_attrs(fixture):
+        # Tick A: 3s past 16:29's minute, successor not yet delivered.
+        with _clock(bar_1629 + timedelta(seconds=63)):
+            sig_a = asyncio.run(ex.generate_signal(strategy))
+        assert sig_a is None
+        assert pd.Timestamp(strategy._last_evaluated_bar_time) == (
+            pd.Timestamp("2026-06-11 16:00:00") + shift
+        ), "watermark advanced past a bucket that was never evaluated on final data"
+
+        # IBKR delivers the final 16:29 together with has_new_bar for 16:30.
+        with patch.object(feed, "_record_live_bars"):
+            feed._on_bar_update("PL.v.0", _rollover_bars(fixture, shift), has_new_bar=True)
+
+        # Tick B: 2s later.
+        with _clock(bar_1629 + timedelta(seconds=65)):
+            sig_b = asyncio.run(ex.generate_signal(strategy))
+        assert sig_b is not None, "candidate bucket was skipped instead of delayed"
+        assert sig_b["action"] == "Sell"
+        assert pd.Timestamp(sig_b["_bar_time"]) == (
+            pd.Timestamp("2026-06-11 16:15:00") + shift
+        )
+
+        # Tick C: same data — evaluated exactly once.
+        with _clock(bar_1629 + timedelta(seconds=66)):
+            assert asyncio.run(ex.generate_signal(strategy)) is None
+
+
+def test_legacy_rule_evaluates_provisional_value_and_loses_the_signal(_t578):
+    """Bug repro (grace=0 == the pre-#2083 T+60s rule).
+
+    The provisional 16:29 close is consumed, the 16:15 bucket is evaluated on
+    the wrong value (no signal), the watermark advances, and the true Sell is
+    permanently lost even after the final bar arrives.
+    """
+    shift = _shift()
+    fixture = _t578._pl_fixture_1m("2026-06-11 16:29:00", shift=shift)
+    feed = _feed_from_fixture(fixture, provisional_close=1680.0)
+    ex = _executor_over(_t578, feed)
+    strategy = _t578._make_strategy()
+    strategy._last_evaluated_bar_time = (
+        pd.Timestamp("2026-06-11 16:00:00") + shift
+    ).to_pydatetime()
+    bar_1629 = fixture.index[-1].to_pydatetime()
+
+    with _keep_fixture_attrs(fixture), _grace(0.0):
+        with _clock(bar_1629 + timedelta(seconds=63)):
+            assert asyncio.run(ex.generate_signal(strategy)) is None
+        with patch.object(feed, "_record_live_bars"):
+            feed._on_bar_update("PL.v.0", _rollover_bars(fixture, shift), has_new_bar=True)
+        with _clock(bar_1629 + timedelta(seconds=65)):
+            assert asyncio.run(ex.generate_signal(strategy)) is None
