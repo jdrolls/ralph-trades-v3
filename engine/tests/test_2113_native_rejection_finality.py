@@ -320,9 +320,13 @@ def test_linker_runs_isolated_before_finality_in_reconciler_main():
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
         and isinstance(node.value.func, ast.Name)
     ]
-    assert order == [
+    # Relative order only: other passes (e.g. #2097 reconcile_fill_webhook_gaps)
+    # may follow. The linker must run after fill matching and before finality.
+    required = [
         "reconcile_once", "link_native_entry_rejections_observe", "reconcile_entry_finality_observe",
     ]
+    assert all(name in order for name in required)
+    assert [order.index(name) for name in required] == sorted(order.index(name) for name in required)
     observer = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                     and node.name == "link_native_entry_rejections_observe")
     assert any(isinstance(node, ast.ExceptHandler) for node in ast.walk(observer))
