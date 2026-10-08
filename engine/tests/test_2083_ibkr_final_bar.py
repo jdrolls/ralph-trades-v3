@@ -129,7 +129,7 @@ def test_grace_setting_defaults_to_ten_seconds():
     assert Settings.model_fields["ralph_ibkr_bar_final_grace_seconds"].default == 10.0
 
 
-@pytest.mark.parametrize("bad", [MagicMock(), "abc", float("nan"), -5.0, None, True])
+@pytest.mark.parametrize("bad", [MagicMock(), "abc", float("nan"), float("inf"), None, True])
 def test_grace_reader_fails_safe_to_default(bad):
     """A polluted/garbage setting must never silently shrink the grace."""
     settings = SimpleNamespace(ralph_ibkr_bar_final_grace_seconds=bad)
@@ -195,7 +195,8 @@ def test_get_bars_and_snapshot_share_one_rule():
 
 
 def test_grace_is_configurable():
-    """grace=0 restores the legacy T+60s rule (proves the knob is wired)."""
+    """Patching the reader to 0 restores the legacy T+60s rule (proves the
+    helper honors it; the configured value itself is clamped to >= 2s)."""
     feed = _feed("GC.v.0", [_bar(_T13, 4201.0), _bar(_T14, 4201.6)])
     with _grace(0.0):
         with _clock(_T15 + timedelta(seconds=3)):
@@ -527,3 +528,142 @@ def test_executor_after_reload_with_duplicate_provisional_minute(_t578):
         assert pd.Timestamp(sig["_bar_time"]) == (
             pd.Timestamp("2026-06-11 16:15:00") + shift
         )
+
+
+# --------------------------------------------------------------------------
+# #2112 security review: grace clamp, malformed bars, bounded growth
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "configured,expected",
+    [(0, 2.0), (0.5, 2.0), (-5.0, 2.0), (1000, 30.0), (30.5, 30.0), (2, 2.0), (30, 30.0), (10, 10.0)],
+)
+def test_grace_is_clamped_to_safe_range(configured, expected):
+    settings = SimpleNamespace(ralph_ibkr_bar_final_grace_seconds=configured)
+    with patch("src.config.get_settings", return_value=settings):
+        assert ibkr_feed_module._bar_final_grace_seconds() == expected
+
+
+def test_grace_clamp_warns_once_per_value(caplog):
+    ibkr_feed_module._grace_clamp_logged_for.discard(777.0)
+    settings = SimpleNamespace(ralph_ibkr_bar_final_grace_seconds=777.0)
+    with patch("src.config.get_settings", return_value=settings):
+        with caplog.at_level("WARNING", logger=ibkr_feed_module.log.name):
+            ibkr_feed_module._bar_final_grace_seconds()
+            ibkr_feed_module._bar_final_grace_seconds()
+    assert sum("ibkr_bar_final_grace_clamped" in r.message for r in caplog.records) == 1
+
+
+_BAD_BARS = [
+    ("none_ts", SimpleNamespace(date=None, open=1.0, high=1.5, low=0.5, close=1.0, volume=1)),
+    ("nat_ts", SimpleNamespace(date=pd.NaT, open=1.0, high=1.5, low=0.5, close=1.0, volume=1)),
+    ("str_ts", SimpleNamespace(date="garbage", open=1.0, high=1.5, low=0.5, close=1.0, volume=1)),
+    ("nan_close", _ib_bar(_T15, float("nan"))),
+    ("inf_high", SimpleNamespace(date=_T15, open=1.0, high=float("inf"), low=0.5, close=1.0, volume=1)),
+    ("none_open", SimpleNamespace(date=_T15, open=None, high=1.5, low=0.5, close=1.0, volume=1)),
+]
+
+
+@pytest.mark.parametrize("label,bad", _BAD_BARS, ids=[b[0] for b in _BAD_BARS])
+def test_malformed_intrabar_update_is_skipped(label, bad):
+    feed = _feed("GC.v.0", [_bar(_T13, 4201.0), _bar(_T14, 4201.4)])
+    before = [dict(b) for b in feed._bars["GC.v.0"]]
+    feed._on_bar_update("GC.v.0", [bad], has_new_bar=False)  # must not raise
+    assert feed._bars["GC.v.0"] == before
+
+
+@pytest.mark.parametrize("label,bad", _BAD_BARS, ids=[b[0] for b in _BAD_BARS])
+def test_malformed_completed_bar_skipped_valid_current_kept(label, bad):
+    feed = _feed("GC.v.0", [_bar(_T13, 4201.0), _bar(_T14, 4201.4)])
+    with patch.object(feed, "_record_live_bars") as record:
+        feed._on_bar_update("GC.v.0", [bad, _ib_bar(_T15, 4201.5)], has_new_bar=True)
+    buf = feed._bars["GC.v.0"]
+    assert [b["timestamp"] for b in buf] == [_T13, _T14, _T15]
+    assert buf[1]["close"] == 4201.4
+    record.assert_not_called()
+    assert "GC.v.0" in feed._last_bar_update  # valid current bar = fresh
+
+
+def test_malformed_current_bar_does_not_refresh_staleness_clock():
+    feed = _feed("GC.v.0", [_bar(_T13, 4201.0)])
+    with patch.object(feed, "_record_live_bars"):
+        feed._on_bar_update("GC.v.0", [_ib_bar(_T14, 4201.4), _BAD_BARS[0][1]], has_new_bar=True)
+    assert "GC.v.0" not in feed._last_bar_update
+    assert [b["timestamp"] for b in feed._bars["GC.v.0"]] == [_T13, _T14]
+
+
+@pytest.mark.parametrize("label,bad", _BAD_BARS, ids=[b[0] for b in _BAD_BARS])
+def test_malformed_historical_bar_skipped(label, bad):
+    feed = _feed("GC.v.0", [])
+    with patch.object(feed, "_record_live_bars") as record:
+        feed._process_historical_bars("GC.v.0", [_ib_bar(_T13, 1.0), bad, _ib_bar(_T14, 2.0)])
+    assert [b["timestamp"] for b in feed._bars["GC.v.0"]] == [_T13, _T14]
+    assert len(record.call_args.args[1]) == 2
+
+
+def test_malformed_bar_warning_is_rate_limited(caplog):
+    feed = _feed("GC.v.0", [_bar(_T13, 4201.0)])
+    with caplog.at_level("WARNING", logger=ibkr_feed_module.log.name):
+        for _ in range(5):
+            feed._on_bar_update("GC.v.0", [_BAD_BARS[0][1]], has_new_bar=False)
+    assert sum("ibkr_malformed_bar_skipped" in r.message for r in caplog.records) == 1
+
+
+def test_on_bar_update_never_raises(caplog):
+    feed = _feed("GC.v.0", [_bar(_T13, 4201.0)])
+    with patch.object(feed, "_apply_bar_update", side_effect=RuntimeError("boom")):
+        with caplog.at_level("ERROR", logger=ibkr_feed_module.log.name):
+            feed._on_bar_update("GC.v.0", [_ib_bar(_T14, 1.0)], has_new_bar=True)
+    assert any("ibkr_bar_update_failed" in r.message and "GC.v.0" in r.message
+               for r in caplog.records)
+
+
+def test_helpers_ignore_invalid_timestamps_without_raising():
+    bars = [_bar(_T13, 1.0), {"timestamp": None, "close": 9.0},
+            {"timestamp": pd.NaT, "close": 9.0}, {"timestamp": "x", "close": 9.0},
+            _bar(_T14, 2.0)]
+    out = ibkr_feed_module._normalize_bar_series(bars)
+    assert [b["timestamp"] for b in out] == [_T13, _T14]
+    kept = ibkr_feed_module._drop_provisional_trailing_bar(bars, _T15 + timedelta(seconds=3))
+    assert [b["timestamp"] for b in kept] == [_T13]
+    assert ibkr_feed_module._drop_provisional_trailing_bar(
+        [{"timestamp": None}], _T15) == []
+
+
+def _full_buffer(n: int) -> list[dict]:
+    start = datetime(2026, 10, 1, 0, 0)
+    return [_bar(start + timedelta(minutes=i), 1.0) for i in range(n)]
+
+
+def test_intrabar_append_path_is_trimmed():
+    cap = ibkr_feed_module.MAX_BARS_PER_INSTRUMENT
+    feed = _feed("GC.v.0", _full_buffer(cap))
+    newer = feed._bars["GC.v.0"][-1]["timestamp"] + timedelta(minutes=1)
+    feed._on_bar_update("GC.v.0", [_ib_bar(newer, 2.0)], has_new_bar=False)
+    buf = feed._bars["GC.v.0"]
+    assert len(buf) == cap and buf[-1]["timestamp"] == newer
+
+
+def test_completed_and_current_appends_are_trimmed():
+    cap = ibkr_feed_module.MAX_BARS_PER_INSTRUMENT
+    feed = _feed("GC.v.0", _full_buffer(cap))
+    last = feed._bars["GC.v.0"][-1]["timestamp"]
+    with patch.object(feed, "_record_live_bars"):
+        feed._on_bar_update(
+            "GC.v.0",
+            [_ib_bar(last + timedelta(minutes=1), 2.0), _ib_bar(last + timedelta(minutes=2), 3.0)],
+            has_new_bar=True,
+        )
+    buf = feed._bars["GC.v.0"]
+    assert len(buf) == cap
+    assert [b["close"] for b in buf[-2:]] == [2.0, 3.0]
+    # Subsequent in-place write-back still targets the live buffer (alias safe).
+    with patch.object(feed, "_record_live_bars"):
+        feed._on_bar_update(
+            "GC.v.0",
+            [_ib_bar(last + timedelta(minutes=2), 3.5), _ib_bar(last + timedelta(minutes=3), 4.0)],
+            has_new_bar=True,
+        )
+    buf = feed._bars["GC.v.0"]
+    assert len(buf) == cap and buf[-2]["close"] == 3.5

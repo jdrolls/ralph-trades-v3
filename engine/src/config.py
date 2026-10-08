@@ -547,7 +547,9 @@ class Settings(BaseSettings):
         default=10.0,
         description=(
             "#2083: seconds past a 1m bar's close before the IBKR feed treats a "
-            "trailing bar with no successor as final (thin-instrument fallback)"
+            "trailing bar with no successor as final (thin-instrument fallback). "
+            "#2112: clamped to [2, 30] (out-of-range values clamp to the bound "
+            "with a warning); a non-numeric/non-finite value falls back to 10"
         ),
     )
 

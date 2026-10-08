@@ -17,6 +17,9 @@ import os
 import time as _time
 from collections import defaultdict, deque
 from datetime import datetime, timezone
+# Unpatchable alias for isinstance checks: tests patch the module-level
+# ``datetime`` name with a MagicMock to pin the clock.
+from datetime import datetime as _DATETIME_CLS
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -125,15 +128,24 @@ LIVE_BARS_SNAPSHOT_VERSION = "v5.2.5-live-bars-session-snapshot"
 # Issue #2083: fallback finality grace for a trailing bar with no successor
 # (overridden by Settings.ralph_ibkr_bar_final_grace_seconds).
 DEFAULT_BAR_FINAL_GRACE_SECONDS = 10.0
+# Security review (#2112): an out-of-range grace either reintroduces the
+# provisional-bar bug (too small) or stalls thin-instrument decisions (too
+# large). Clamp to this window; never silently accept outside it.
+MIN_BAR_FINAL_GRACE_SECONDS = 2.0
+MAX_BAR_FINAL_GRACE_SECONDS = 30.0
+_grace_clamp_logged_for: set = set()
+
+# Rate limit for malformed-bar warnings from the keepUpToDate callback, which
+# can fire several times per second per instrument.
+MALFORMED_BAR_LOG_INTERVAL_SECONDS = 60.0
 
 
 def _bar_final_grace_seconds() -> float:
-    """Configured ``ralph_ibkr_bar_final_grace_seconds``; fails safe to default.
+    """Configured ``ralph_ibkr_bar_final_grace_seconds``, validated and clamped.
 
-    Only a real finite, non-negative number is honored. Anything else — a
-    missing setting, a MagicMock from a polluted test module, a bool, NaN, a
-    negative value — returns the default so the grace can never silently
-    shrink (which would let a provisional bar back into signal evaluation).
+    * Invalid (missing setting, MagicMock from a polluted test module, bool,
+      non-number, NaN/inf) → the 10s default.
+    * Out of range → clamped to [2s, 30s] with a one-time warning per value.
     """
     try:
         from src.config import get_settings
@@ -148,9 +160,16 @@ def _bar_final_grace_seconds() -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return DEFAULT_BAR_FINAL_GRACE_SECONDS
     value = float(value)
-    if not math.isfinite(value) or value < 0:
+    if not math.isfinite(value):
         return DEFAULT_BAR_FINAL_GRACE_SECONDS
-    return value
+    clamped = min(max(value, MIN_BAR_FINAL_GRACE_SECONDS), MAX_BAR_FINAL_GRACE_SECONDS)
+    if clamped != value and value not in _grace_clamp_logged_for:
+        _grace_clamp_logged_for.add(value)
+        log.warning(
+            "ibkr_bar_final_grace_clamped: configured=%s clamped=%s range=[%s,%s]",
+            value, clamped, MIN_BAR_FINAL_GRACE_SECONDS, MAX_BAR_FINAL_GRACE_SECONDS,
+        )
+    return clamped
 
 
 def _drop_provisional_trailing_bar(bars: list[dict], now_utc: datetime) -> list[dict]:
@@ -160,11 +179,11 @@ def _drop_provisional_trailing_bar(bars: list[dict], now_utc: datetime) -> list[
     the session-close ``snapshot_md_feed_to_live_bars`` so both always agree.
 
     A buffered 1m bar is FINAL iff a successor bar has been appended after it.
-    Every bar except ``bars[-1]`` therefore qualifies — and ``_on_bar_update``
+    Every bar except the newest therefore qualifies — and ``_on_bar_update``
     guarantees those carry IBKR's final values (the completed bar delivered
     with ``has_new_bar`` overwrites its buffered intra-bar copy).
 
-    ``bars[-1]`` has no successor yet. IBKR keepUpToDate keeps revising bar T
+    The newest bar has no successor yet. IBKR keepUpToDate keeps revising bar T
     for a few seconds after T+60s and delivers its final value only together
     with the successor, so wall-clock ≥ T+60s is NOT proof of finality (the
     2026-10-01 strategy-913 entry was decided on such a provisional close).
@@ -177,7 +196,8 @@ def _drop_provisional_trailing_bar(bars: list[dict], now_utc: datetime) -> list[
     the trailing minute visible once ``get_bars`` dedups (#2083 review).
 
     Returns a new normalized list, possibly minus its trailing bar. Never
-    mutates the input.
+    mutates the input and never raises on a record with an invalid timestamp
+    (such records are ignored).
     """
     bars = _normalize_bar_series(bars)
     if not bars:
@@ -189,35 +209,54 @@ def _drop_provisional_trailing_bar(bars: list[dict], now_utc: datetime) -> list[
     return bars
 
 
-def _bar_ts(bar: dict) -> datetime:
-    """Bar timestamp as a UTC-naive ``datetime`` (``_bar_to_dict`` convention)."""
-    ts = bar["timestamp"]
+def _valid_bar_ts(ts) -> Optional[datetime]:
+    """UTC-naive ``datetime`` for a bar timestamp, or None if it is not a real
+    datetime (None, NaT, wrong type). tz-aware values are converted to UTC."""
+    if ts is None:
+        return None
+    try:
+        if pd.isna(ts):
+            return None
+    except (TypeError, ValueError):
+        return None
     if isinstance(ts, pd.Timestamp):
         ts = ts.to_pydatetime()
+    if not isinstance(ts, _DATETIME_CLS):
+        return None
+    if ts.tzinfo is not None:
+        ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
     return ts
+
+
+def _bar_ts(bar: dict) -> Optional[datetime]:
+    """Bar timestamp as a UTC-naive ``datetime``; None if missing/invalid."""
+    if not isinstance(bar, dict):
+        return None
+    return _valid_bar_ts(bar.get("timestamp"))
 
 
 def _normalize_bar_series(bars: list[dict]) -> list[dict]:
     """One bar per timestamp, ascending; the LAST-appended copy wins.
 
     ``keep=last`` matches ``get_bars``' existing DataFrame dedup, so this only
-    moves that normalization ahead of the finality decision. Fast path: an
-    already strictly-increasing buffer (the steady state) is returned as a
-    shallow copy without rebuilding.
+    moves that normalization ahead of the finality decision. Records whose
+    timestamp is not a real datetime are dropped (never raise). Fast path: an
+    already strictly-increasing, all-valid buffer (the steady state) is
+    returned as a shallow copy without rebuilding.
     """
-    if len(bars) < 2:
-        return list(bars)
-    prev = _bar_ts(bars[0])
-    for bar in bars[1:]:
+    prev = None
+    for bar in bars:
         ts = _bar_ts(bar)
-        if ts <= prev:
+        if ts is None or (prev is not None and ts <= prev):
             break
         prev = ts
     else:
         return list(bars)
     latest: dict[datetime, dict] = {}
     for bar in bars:
-        latest[_bar_ts(bar)] = bar
+        ts = _bar_ts(bar)
+        if ts is not None:
+            latest[ts] = bar
     return [latest[ts] for ts in sorted(latest)]
 
 
@@ -633,6 +672,60 @@ class IBKRFeed:
                     instrument_id, str(e),
                 )
 
+    def _safe_bar_dict(self, instrument_id: str, bar, context: str) -> Optional[dict]:
+        """``_bar_to_dict`` + validation; None (with a rate-limited warning) for
+        a malformed broker bar.
+
+        Security review (#2112): a broker bar whose timestamp is not a real
+        datetime (None, NaT, wrong type) or whose OHLC is not finite must never
+        enter the signal-evaluation buffer — it would poison ordering /
+        finality comparisons or feed NaN/inf into indicators. Finiteness reuses
+        the live_bars writer's ``_live_bar_violations`` predicate; OHLC
+        *ordering* is deliberately NOT enforced here (the buffer has always
+        carried IBKR's values verbatim; the audit writer still rejects them).
+        """
+        try:
+            d = self._bar_to_dict(bar)
+            ts = _valid_bar_ts(d.get("timestamp"))
+            if ts is None:
+                raise ValueError(f"invalid timestamp {d.get('timestamp')!r}")
+            o, h, l, c = (float(d[k]) for k in ("open", "high", "low", "close"))
+            if "nonfinite_ohlc" in self._live_bar_violations(o, h, l, c, 0):
+                raise ValueError(f"nonfinite ohlc o={o} h={h} l={l} c={c}")
+            d["timestamp"] = ts
+            return d
+        except Exception as e:  # noqa: BLE001 — any malformed shape is skipped
+            self._warn_malformed_bar(instrument_id, context, e)
+            return None
+
+    def _warn_malformed_bar(self, instrument_id: str, context: str, err) -> None:
+        """Rate-limited (per instrument) warning for skipped malformed bars."""
+        state = self.__dict__.setdefault("_malformed_bar_log", {})
+        now = _time.monotonic()
+        last, suppressed = state.get(instrument_id, (None, 0))
+        if last is not None and now - last < MALFORMED_BAR_LOG_INTERVAL_SECONDS:
+            state[instrument_id] = (last, suppressed + 1)
+            return
+        state[instrument_id] = (now, 0)
+        log.warning(
+            "ibkr_malformed_bar_skipped: instrument=%s context=%s err=%s "
+            "suppressed_since_last=%d",
+            instrument_id, context, err, suppressed,
+        )
+
+    def _append_bar(self, instrument_id: str, bar_dict: dict) -> list:
+        """Append to the instrument buffer and enforce MAX_BARS_PER_INSTRUMENT.
+
+        Returns the (possibly reassigned) live buffer so callers holding a
+        local alias stay consistent with ``self._bars[instrument_id]``.
+        """
+        buf = self._bars[instrument_id]
+        buf.append(bar_dict)
+        if len(buf) > MAX_BARS_PER_INSTRUMENT:
+            buf = buf[-MAX_BARS_PER_INSTRUMENT:]
+            self._bars[instrument_id] = buf
+        return buf
+
     def _process_historical_bars(self, instrument_id: str, bars: list) -> None:
         """Process the initial historical bar load."""
         buf = self._bars[instrument_id]
@@ -641,7 +734,12 @@ class IBKRFeed:
         # ON CONFLICT DO NOTHING means re-runs across restarts/reconnects
         # are no-ops; the FIRST historical load after live_bars goes live
         # populates the past ~2000 bars of trailing context.
-        records: list[dict] = [self._bar_to_dict(bar) for bar in bars]
+        # #2112: malformed broker bars are skipped before any buffer mutation.
+        records: list[dict] = []
+        for bar in bars:
+            d = self._safe_bar_dict(instrument_id, bar, "historical")
+            if d is not None:
+                records.append(d)
 
         # #2083 review: a reconnect reload overlaps the retained buffer. Merge
         # by timestamp (the reloaded copy — newer data — wins) instead of
@@ -668,7 +766,19 @@ class IBKRFeed:
             self._record_live_bars(instrument_id, records, source="historical")
 
     def _on_bar_update(self, instrument_id: str, bars: list, has_new_bar: bool) -> None:
-        """Callback for real-time bar updates from keepUpToDate."""
+        """Callback for real-time bar updates from keepUpToDate.
+
+        #2112: never raises — one bad bar must not break the ib_async callback.
+        """
+        try:
+            self._apply_bar_update(instrument_id, bars, has_new_bar)
+        except Exception:  # noqa: BLE001
+            log.exception(
+                "ibkr_bar_update_failed: instrument=%s has_new_bar=%s",
+                instrument_id, has_new_bar,
+            )
+
+    def _apply_bar_update(self, instrument_id: str, bars: list, has_new_bar: bool) -> None:
         if not bars:
             return
 
@@ -678,9 +788,14 @@ class IBKRFeed:
             # bars[-1] is the newly-opened minute. Persisting bars[-1] stamps
             # captured_at near bar START and makes the audit correctly reject
             # the row as capture_before_bar_completed (#1988).
-            self._last_bar_update[instrument_id] = _time.monotonic()
-            completed_bar = bars[-2] if len(bars) >= 2 else None
-            current_bar = bars[-1]
+            completed_dict = (
+                self._safe_bar_dict(instrument_id, bars[-2], "completed")
+                if len(bars) >= 2 else None
+            )
+            current_bar_dict = self._safe_bar_dict(instrument_id, bars[-1], "current")
+            if current_bar_dict is not None:
+                # Freshness only for a usable bar (unchanged for valid bars).
+                self._last_bar_update[instrument_id] = _time.monotonic()
             buf = self._bars[instrument_id]
 
             # Issue #2083: the completed bar arrives here with IBKR's FINAL
@@ -689,13 +804,13 @@ class IBKRFeed:
             # Write it back BEFORE appending the successor so the buffer holds
             # final values for every completed bar — that is what makes
             # "has a successor" a valid finality proof in get_bars().
-            if completed_bar is not None:
-                completed_dict = self._bar_to_dict(completed_bar)
-                completed_ts = _bar_ts(completed_dict)
-                if not buf or _bar_ts(buf[-1]) < completed_ts:
+            if completed_dict is not None:
+                completed_ts = completed_dict["timestamp"]
+                last_ts = _bar_ts(buf[-1]) if buf else None
+                if last_ts is None or last_ts < completed_ts:
                     # The buffer never saw this minute (e.g. no intra-bar
                     # update reached us); add it so it isn't a silent hole.
-                    buf.append(completed_dict)
+                    buf = self._append_bar(instrument_id, completed_dict)
                 else:
                     # Overwrite the LAST copy of this minute in place (the
                     # copy normalization keeps — keep=last). Normally that is
@@ -706,36 +821,34 @@ class IBKRFeed:
                             buf[i] = completed_dict
                             break
 
-            current_bar_dict = self._bar_to_dict(current_bar)
-            if buf and _bar_ts(buf[-1]) == _bar_ts(current_bar_dict):
-                buf[-1] = current_bar_dict  # never duplicate the open minute
-            else:
-                buf.append(current_bar_dict)
-
-            # Trim to max size
-            if len(buf) > MAX_BARS_PER_INSTRUMENT:
-                self._bars[instrument_id] = buf[-MAX_BARS_PER_INSTRUMENT:]
+            if current_bar_dict is not None:
+                if buf and _bar_ts(buf[-1]) == current_bar_dict["timestamp"]:
+                    buf[-1] = current_bar_dict  # never duplicate the open minute
+                else:
+                    buf = self._append_bar(instrument_id, current_bar_dict)
 
             # Issue #309/#1988: write the just-completed 1m bar to live_bars,
             # never the newly-opened incomplete bar.
             # This is the steady-state arrival path — one DB upsert per
             # (instrument, minute). Idempotent via PK ON CONFLICT DO NOTHING.
-            if completed_bar is not None:
+            if completed_dict is not None:
                 self._record_live_bars(
                     instrument_id,
-                    [self._bar_to_dict(completed_bar)],
+                    [dict(completed_dict)],
                     source="live",
                 )
         else:
             # Update to the current (incomplete) bar — update last entry
-            bar = bars[-1]
+            bar_dict = self._safe_bar_dict(instrument_id, bars[-1], "intrabar")
+            if bar_dict is None:
+                return
             buf = self._bars[instrument_id]
-            bar_dict = self._bar_to_dict(bar)
-            if not buf or _bar_ts(buf[-1]) < _bar_ts(bar_dict):
+            last_ts = _bar_ts(buf[-1]) if buf else None
+            if last_ts is None or last_ts < bar_dict["timestamp"]:
                 # #2083 review: a newer minute than buf[-1] must be appended,
                 # never written over a different (completed) minute.
-                buf.append(bar_dict)
-            elif _bar_ts(buf[-1]) == _bar_ts(bar_dict):
+                self._append_bar(instrument_id, bar_dict)
+            elif last_ts == bar_dict["timestamp"]:
                 buf[-1] = bar_dict
             # else: an update for a minute OLDER than buf[-1] — ignore rather
             # than clobber the newer bar.
