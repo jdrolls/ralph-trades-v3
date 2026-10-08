@@ -774,3 +774,43 @@ def test_settings_garbage_grace_falls_back_to_default(monkeypatch):
     assert Settings(_env_file=None).ralph_ibkr_bar_final_grace_seconds == 10.0
     monkeypatch.setenv("RALPH_IBKR_BAR_FINAL_GRACE_SECONDS", "7")
     assert Settings(_env_file=None).ralph_ibkr_bar_final_grace_seconds == 7.0
+
+
+# --------------------------------------------------------------------------
+# #2112 security round 3: historical reload path
+# --------------------------------------------------------------------------
+
+
+def test_rejected_reloaded_minute_removes_retained_provisional_copy():
+    """Seed 17:14=1.6; reload has 17:14 with NaN OHLC + valid 17:15.
+    At 17:15:05 get_bars must not return 1.6 for 17:14."""
+    feed = _feed("GC.v.0", [_bar(_T13, 1.0), _bar(_T14, 1.6)])
+    nan_bar = SimpleNamespace(date=_T14, open=float("nan"), high=float("nan"),
+                              low=float("nan"), close=float("nan"), volume=1)
+    with patch.object(feed, "_record_live_bars"):
+        feed._process_historical_bars("GC.v.0", [nan_bar, _ib_bar(_T15, 1.7)])
+    assert [b["timestamp"] for b in feed._bars["GC.v.0"]] == [_T13, _T15]
+    with _clock(datetime(2026, 10, 1, 17, 15, 5)):
+        df = feed.get_bars("GC.v.0", limit=10)
+    assert pd.Timestamp(_T14) not in df.index
+    assert 1.6 not in set(df["Close"])
+
+
+def test_rejected_reloaded_bar_with_unusable_timestamp_is_just_skipped():
+    feed = _feed("GC.v.0", [_bar(_T13, 1.0), _bar(_T14, 1.6)])
+    with patch.object(feed, "_record_live_bars"):
+        feed._process_historical_bars(
+            "GC.v.0", [_BAD_BARS[0][1], _BAD_BARS[3][1], _ib_bar(_T15, 1.7)]
+        )
+    assert [b["timestamp"] for b in feed._bars["GC.v.0"]] == [_T13, _T14, _T15]
+
+
+def test_valid_reloaded_copy_of_rejected_minute_still_wins():
+    feed = _feed("GC.v.0", [_bar(_T13, 1.0), _bar(_T14, 1.6)])
+    with patch.object(feed, "_record_live_bars"):
+        feed._process_historical_bars(
+            "GC.v.0", [_ib_bar(_T14, float("nan")), _ib_bar(_T14, 1.4), _ib_bar(_T15, 1.7)]
+        )
+    buf = feed._bars["GC.v.0"]
+    assert [b["timestamp"] for b in buf] == [_T13, _T14, _T15]
+    assert buf[1]["close"] == 1.4

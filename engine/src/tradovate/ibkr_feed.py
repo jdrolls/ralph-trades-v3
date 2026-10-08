@@ -734,6 +734,18 @@ class IBKRFeed:
             instrument_id, context, err, suppressed,
         )
 
+    @staticmethod
+    def _rejected_bar_minute(raw_bar) -> Optional[datetime]:
+        """Minute (UTC-naive) a rejected broker bar refers to, or None when its
+        raw timestamp is not a real datetime/date and so cannot name it."""
+        raw_ts = getattr(raw_bar, "date", None)
+        if not isinstance(raw_ts, (_DATETIME_CLS, _date_cls)) or isinstance(raw_ts, bool):
+            return None
+        try:
+            return _valid_bar_ts(pd.Timestamp(raw_ts))
+        except Exception:  # noqa: BLE001
+            return None
+
     def _drop_rejected_completed_minute(
         self, instrument_id: str, buf: list, raw_bar, current_ts: Optional[datetime]
     ) -> None:
@@ -746,13 +758,7 @@ class IBKRFeed:
         promote to final (fail closed). Searches back like the write-back does
         and never reorders.
         """
-        raw_ts = getattr(raw_bar, "date", None)
-        minute = None
-        if isinstance(raw_ts, (_DATETIME_CLS, _date_cls)) and not isinstance(raw_ts, bool):
-            try:
-                minute = _valid_bar_ts(pd.Timestamp(raw_ts))
-            except Exception:  # noqa: BLE001
-                minute = None
+        minute = self._rejected_bar_minute(raw_bar)
         removed = 0
         if minute is None:
             last_ts = _bar_ts(buf[-1]) if buf else None
@@ -794,10 +800,30 @@ class IBKRFeed:
         # populates the past ~2000 bars of trailing context.
         # #2112: malformed broker bars are skipped before any buffer mutation.
         records: list[dict] = []
+        rejected_minutes: set = set()
         for bar in bars:
             d = self._safe_bar_dict(instrument_id, bar, "historical")
             if d is not None:
                 records.append(d)
+            else:
+                # #2112 r3: a rejected reloaded minute must not let a retained
+                # (possibly provisional) buffer copy survive the merge — drop
+                # it so the minute stays a coverage gap (#578/#1685). A record
+                # whose timestamp cannot name its minute is simply skipped.
+                minute = self._rejected_bar_minute(bar)
+                if minute is not None:
+                    rejected_minutes.add(minute)
+        if rejected_minutes:
+            # A valid reloaded copy of the same minute still wins.
+            rejected_minutes -= {r["timestamp"] for r in records}
+        if rejected_minutes:
+            kept = [b for b in buf if _bar_ts(b) not in rejected_minutes]
+            log.warning(
+                "ibkr_rejected_historical_minutes_removed: instrument=%s minutes=%d "
+                "buffer_rows_removed=%d",
+                instrument_id, len(rejected_minutes), len(buf) - len(kept),
+            )
+            buf = kept
 
         # #2083 review: a reconnect reload overlaps the retained buffer. Merge
         # by timestamp (the reloaded copy — newer data — wins) instead of
