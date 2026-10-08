@@ -1525,8 +1525,10 @@ SELECT ei.id::text AS intent_id
        -- of age; the 7-day bound only keeps the scan index-friendly.
        (acc.accepted_at IS NULL
         AND ei.created_at >= %(first_seen)s - make_interval(days => 7)
-        AND ei.finality_state NOT IN ('filled', 'rejected')
-        AND lo.status NOT IN ('Rejected', 'Failed'))
+        -- Only PROVEN native finality excludes it. live_orders.status
+        -- Rejected/Failed is not proof of non-dispatch: a lost webhook
+        -- response (send_webhook -> CrossTradeAPIError) is mapped to Rejected.
+        AND ei.finality_state NOT IN ('filled', 'rejected'))
    )
 """
 

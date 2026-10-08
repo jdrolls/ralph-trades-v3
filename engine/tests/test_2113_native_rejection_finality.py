@@ -661,9 +661,22 @@ def test_pg_unaccepted_competitor_intent_two_hours_earlier_blocks_link(pg):
     assert _native_id_for(pg, intent_id) is None
 
 
-def test_pg_synchronously_rejected_unaccepted_intent_does_not_block(pg):
+def test_pg_locally_rejected_unaccepted_intent_still_blocks(pg):
+    """Sol round 3: a lost webhook response (send_webhook -> CrossTradeAPIError)
+    is recorded as live_orders.status Rejected, so local status is not proof the
+    order never reached NinjaTrader."""
     _seed_intent(pg, order_id=25300, created=CREATED - timedelta(hours=2),
                  accepted_attempt=False, finality_state="pending", status="Rejected")
+    intent_id = _seed_intent(pg)
+    _seed_native(pg, ZF_LIFECYCLE)
+    stats = _link(pg)
+    assert stats["linked"] == 0 and stats["ambiguous"] == 1
+    assert _native_id_for(pg, intent_id) is None
+
+
+def test_pg_finality_terminal_unaccepted_intent_does_not_block(pg):
+    _seed_intent(pg, order_id=25300, created=CREATED - timedelta(hours=2),
+                 accepted_attempt=False, finality_state="rejected", status="Rejected")
     intent_id = _seed_intent(pg)
     _seed_native(pg, ZF_LIFECYCLE)
     assert _link(pg)["linked"] == 1
@@ -709,9 +722,18 @@ class _Result:
 
 
 class _ScriptedDB:
-    def __init__(self, responses, *, raise_on=None):
+    """Scripted identity/evidence reads plus the #2113 round-3 late recheck.
+
+    The late fill-evidence recheck (``AS late_evidence``) is answered from
+    ``late_evidence`` (an int, or an Exception to raise) without consuming the
+    scripted queue, and is recorded in ``events`` for call-order assertions.
+    """
+
+    def __init__(self, responses, *, raise_on=None, late_evidence=0, events=None):
         self.responses = list(responses)
         self.raise_on = raise_on
+        self.late_evidence = late_evidence
+        self.events = events if events is not None else []
         self.sql = []
 
     def __enter__(self):
@@ -721,7 +743,13 @@ class _ScriptedDB:
         return False
 
     def execute(self, statement, params=None):
-        self.sql.append((str(statement), params))
+        sql = str(statement)
+        if "AS late_evidence" in sql:
+            self.events.append("evidence_recheck")
+            if isinstance(self.late_evidence, Exception):
+                raise self.late_evidence
+            return _Result([_Row(late_evidence=self.late_evidence)])
+        self.sql.append((sql, params))
         if self.raise_on is not None and len(self.sql) == self.raise_on:
             raise RuntimeError("database unavailable")
         return _Result(self.responses.pop(0))
@@ -758,29 +786,52 @@ def _evidence(**changes):
 class _OrdersCT:
     """Strict CrossTrade /orders read for the seat account."""
 
-    def __init__(self, orders=None, error=None):
+    def __init__(self, orders=None, error=None, positions=None, positions_error=None,
+                 events=None, on_orders=None):
         self.orders = [] if orders is None else orders
         self.error = error
+        self.positions = [] if positions is None else positions
+        self.positions_error = positions_error
+        self.events = events if events is not None else []
+        self.on_orders = on_orders
         self.calls = []
+        self.position_calls = []
 
     async def get_orders(self, account_name=None, raise_on_degraded=False):
         self.calls.append((account_name, raise_on_degraded))
+        self.events.append("orders_read")
+        if self.on_orders is not None:
+            self.on_orders(self)  # e.g. a delayed source fill lands mid-read
         if self.error is not None:
             raise self.error
         return list(self.orders)
+
+    async def get_positions(self, account_name=None, raise_on_degraded=False):
+        self.position_calls.append((account_name, raise_on_degraded))
+        self.events.append("positions_read")
+        if self.positions_error is not None:
+            raise self.positions_error
+        return list(self.positions)
 
 
 class _ReleaseHarness:
     broker = "crosstrade"
 
-    def __init__(self, orders=None, orders_error=None):
-        self.ct_trader = _OrdersCT(orders, orders_error)
+    def __init__(self, orders=None, orders_error=None, positions=None, positions_error=None,
+                 events=None, on_orders=None):
+        self.events = events if events is not None else []
+        self.ct_trader = _OrdersCT(orders, orders_error, positions, positions_error,
+                                   self.events, on_orders)
         self.cleared = []
         self._consecutive_failures = {}
         self._failure_pause_until = {}
         self._failure_recovery_until = {}
 
+    # The real round-3 late-evidence recheck runs against the scripted DB.
+    _native_rejection_late_fill_evidence = ex_mod.StrategyExecutor._native_rejection_late_fill_evidence
+
     def _clear_orphan_state(self, strategy):
+        self.events.append("clear")
         self.cleared.append(strategy.id)
         strategy.orphan_quarantined_at = None
 
@@ -806,6 +857,68 @@ def test_release_requires_strict_zero_working_orders_read(monkeypatch):
     released, harness, _, _ = _release(monkeypatch, _ScriptedDB([[_rejected_identity()], [_evidence()]]))
     assert released is True
     assert harness.ct_trader.calls == [(ACCOUNT, True)]
+
+
+def _release_with_events(monkeypatch, *, late_evidence=0, **harness_kwargs):
+    events = []
+    db = _ScriptedDB([[_rejected_identity()], [_evidence()]], late_evidence=late_evidence, events=events)
+    return _release(monkeypatch, db, events=events, **harness_kwargs) + (events,)
+
+
+def test_clean_release_order_is_orders_then_positions_then_evidence_then_clear(monkeypatch):
+    released, harness, strategy, _, events = _release_with_events(monkeypatch)
+    assert released is True and strategy.orphan_quarantined_at is None
+    assert events == ["orders_read", "positions_read", "evidence_recheck", "clear"]
+    assert harness.ct_trader.position_calls == [(ACCOUNT, True)]  # strict read
+
+
+def test_fill_landing_during_orders_read_seen_by_positions_read_keeps_quarantine(monkeypatch, caplog):
+    import logging
+
+    def delayed_fill(ct):
+        ct.positions = [{"account": ACCOUNT, "instrument": "ZF DEC26", "quantity": -1}]
+
+    with caplog.at_level(logging.WARNING):
+        released, harness, strategy, _, events = _release_with_events(monkeypatch, on_orders=delayed_fill)
+    assert released is False and harness.cleared == []
+    assert strategy.orphan_quarantined_at is not None
+    assert events == ["orders_read", "positions_read"]
+    assert "native_rejection_release_refused: reason=broker_position" in caplog.text
+
+
+def test_native_execution_appearing_after_orders_read_keeps_quarantine(monkeypatch, caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        released, harness, strategy, _, events = _release_with_events(monkeypatch, late_evidence=1)
+    assert released is False and harness.cleared == []
+    assert strategy.orphan_quarantined_at is not None
+    assert events == ["orders_read", "positions_read", "evidence_recheck"]
+    assert "native_rejection_release_refused: reason=late_fill_evidence" in caplog.text
+
+
+def test_late_evidence_read_failure_keeps_quarantine(monkeypatch, caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        released, harness, _, _, _ = _release_with_events(
+            monkeypatch, late_evidence=RuntimeError("database unavailable"),
+        )
+    assert released is False and harness.cleared == []
+    assert "reason=late_fill_evidence" in caplog.text
+
+
+def test_positions_read_failure_keeps_quarantine(monkeypatch, caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        released, harness, strategy, _, events = _release_with_events(
+            monkeypatch, positions_error=RuntimeError("degraded /positions body"),
+        )
+    assert released is False and harness.cleared == []
+    assert strategy.orphan_quarantined_at is not None
+    assert events == ["orders_read", "positions_read"]
+    assert "native_rejection_release_refused: reason=positions_read_failed" in caplog.text
 
 
 def test_working_order_on_seat_account_keeps_quarantine(monkeypatch, caplog):

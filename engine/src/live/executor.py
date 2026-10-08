@@ -19832,6 +19832,51 @@ class StrategyExecutor:
             )
             return False
 
+    def _native_rejection_late_fill_evidence(
+        self, order_db_id, native_order_id: str, account: str, root: str, created_at,
+    ) -> Optional[int]:
+        """#2113 TOCTOU recheck: count native fill evidence through NOW.
+
+        Executions on the source order or its native ID, Filled/PartFilled
+        lifecycle events for the native ID, and any execution on the seat
+        account/root from created_at-120s through NOW. Returns None when the
+        read fails (callers refuse release).
+        """
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                row = db.execute(text("""
+                    SELECT
+                      (SELECT COUNT(*) FROM nt_executions ne
+                        WHERE ne.matched_order_id = :order_id
+                           OR (ne.order_id = :native_order_id
+                               AND LOWER(BTRIM(ne.account)) = LOWER(BTRIM(:account))))
+                    + (SELECT COUNT(*) FROM nt_order_events e
+                        WHERE e.order_id = :native_order_id
+                          AND LOWER(BTRIM(e.account)) = LOWER(BTRIM(:account))
+                          AND LOWER(BTRIM(e.order_state)) IN
+                              ('filled', 'fill', 'partfilled', 'partfill', 'partiallyfilled'))
+                    + (SELECT COUNT(*) FROM nt_executions ne
+                        WHERE LOWER(BTRIM(ne.account)) = LOWER(BTRIM(:account))
+                          AND UPPER(split_part(BTRIM(ne.instrument), ' ', 1)) = :root
+                          AND ne.nt_time >=
+                              (CAST(:created_at AS timestamp) AT TIME ZONE 'UTC') - INTERVAL '120 seconds')
+                      AS late_evidence
+                """), {
+                    "order_id": int(order_db_id), "native_order_id": native_order_id,
+                    "account": account, "root": root, "created_at": created_at,
+                }).fetchone()
+            if row is None:
+                return None
+            return int(row.late_evidence or 0)
+        except Exception as exc:  # noqa: BLE001 — unreadable evidence never releases
+            log.warning(
+                "native_rejection_late_evidence_read_failed: live_order_id=%s error_type=%s",
+                order_db_id, type(exc).__name__,
+            )
+            return None
+
     async def _release_native_rejected_entry(self, pending: dict) -> bool:
         """#2113: release an entry quarantine once native NT rejection is durable.
 
@@ -19948,10 +19993,45 @@ class StrategyExecutor:
             )
             return False
 
+        # TOCTOU close-out (#2113 round 3). The callers' broker-flat snapshot
+        # predates the awaited orders read, so a delayed source fill can land in
+        # between. AFTER the orders read and immediately before clearing:
+        # (a) a fresh STRICT positions read must show no position at all on the
+        #     seat account (degraded/failed read refuses);
+        try:
+            broker_positions = await self.ct_trader.get_positions(account, raise_on_degraded=True)
+        except Exception as exc:  # noqa: BLE001 — a failed read never releases quarantine
+            log.warning(
+                "native_rejection_release_refused: reason=positions_read_failed strategy_id=%d "
+                "live_order_id=%s native_order_id=%s error_type=%s",
+                strategy.id, order_db_id, native_order_id, type(exc).__name__,
+            )
+            return False
+        if not isinstance(broker_positions, list) or broker_positions:
+            log.warning(
+                "native_rejection_release_refused: reason=broker_position strategy_id=%d "
+                "live_order_id=%s native_order_id=%s count=%s",
+                strategy.id, order_db_id, native_order_id,
+                len(broker_positions) if isinstance(broker_positions, list) else "unreadable",
+            )
+            return False
+        # (b) then re-run the native fill-evidence check through NOW.
+        late_evidence = self._native_rejection_late_fill_evidence(
+            order_db_id, native_order_id, account, root, identity.created_at,
+        )
+        if late_evidence != 0:
+            log.warning(
+                "native_rejection_release_refused: reason=late_fill_evidence strategy_id=%d "
+                "live_order_id=%s native_order_id=%s evidence=%s",
+                strategy.id, order_db_id, native_order_id,
+                "unreadable" if late_evidence is None else late_evidence,
+            )
+            return False
+
         self._clear_orphan_state(strategy)
         if getattr(strategy, "orphan_quarantined_at", None) is not None:
             log.warning(
-                "native_rejection_quarantine_release_deferred:strategy_id=%d live_order_id=%s "
+                "native_rejection_quarantine_release_deferred: strategy_id=%d live_order_id=%s "
                 "native_order_id=%s — clear not confirmed; quarantine retained",
                 strategy.id, order_db_id, native_order_id,
             )
