@@ -14463,7 +14463,7 @@ class StrategyExecutor:
         """Insert every pending latch for today in one statement. Never raises."""
         pending = self._dll_latch_pending()
         today = self._dll_trade_date()
-        for key in [k for k in pending if k[1] != today]:
+        for key in [k for k in pending if k[1] < today]:
             pending.pop(key, None)
         if not pending:
             return
@@ -14491,7 +14491,7 @@ class StrategyExecutor:
     async def _flush_dll_close_reason_stamps(self) -> None:
         pending = self._dll_stamp_pending()
         today = self._dll_trade_date()
-        for sid in [s for s, (_f, d) in pending.items() if d != today]:
+        for sid in [s for s, (_f, d) in pending.items() if d < today]:
             pending.pop(sid, None)
         if not pending:
             return
@@ -14559,7 +14559,9 @@ class StrategyExecutor:
         try:
             latches = self.__dict__.get("_daily_loss_latches") or {}
             for sid, day in list(latches.items()):
-                if day != today:
+                # Strictly older only: a latch already set for today (or a
+                # racing newer one) is never dropped by the rollover.
+                if day < today:
                     latches.pop(sid, None)
                     log.info(
                         "daily_loss_latch_cleared: strategy_id=%d trade_date=%s new_trade_date=%s",
@@ -14567,7 +14569,7 @@ class StrategyExecutor:
                     )
             pending = self.__dict__.get("_daily_loss_latch_pending") or {}
             for key in list(pending):
-                if key[1] != today:
+                if key[1] < today:
                     pending.pop(key, None)
         except Exception as e:  # noqa: BLE001
             log.error("daily_loss_latch_clear_failed: error=%s", e)
@@ -14575,9 +14577,13 @@ class StrategyExecutor:
     def _apply_daily_loss_latch_hydration(
         self, today: date, table_ids: set[int], ledger_ids: set[int],
     ) -> None:
+        """MERGE a hydration for ``today`` (caller guarantees it is the current
+        trade date). Never downgrades a newer latch date for a strategy."""
         latches = self._dll_latch_state()
         for sid in table_ids | ledger_ids:
-            latches[sid] = today
+            prior = latches.get(sid)
+            if prior is None or prior < today:
+                latches[sid] = today
         self._daily_loss_latch_unknown = False
         # Ledger-only latches get backfilled into the durable table.
         for sid in ledger_ids - table_ids:
@@ -14588,32 +14594,50 @@ class StrategyExecutor:
         )
 
     async def _hydrate_daily_loss_latches(self, today: date) -> bool:
-        """Load today's latches for ALL strategies (table UNION ledger).
+        """Load the current trade date's latches for ALL strategies (table UNION ledger).
 
-        Any failure — including a skipped single-flight attempt — leaves or
-        raises the fleet unknown gate (every new entry blocked, exits never);
-        only a successful query clears it.
+        Each attempt is tagged with the trade date it queried. If the trade
+        date rolled while the query was in flight (it can span ET midnight),
+        the result is DISCARDED — it describes yesterday — the unknown gate is
+        left as is, and the hydration is retried for the current date. Any
+        failure — including a skipped single-flight attempt — leaves or raises
+        the fleet unknown gate (every new entry blocked, exits never); only a
+        successful query for the current trade date clears it.
         """
-        try:
-            ran, result = await self._run_dll_latch_op(
-                "hydrate", self._query_daily_loss_latches, today,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:  # noqa: BLE001
-            self._daily_loss_latch_unknown = True
-            log.error(
-                "daily_loss_latch_hydration_failed: trade_date=%s error_type=%s error=%s — "
-                "all new entries blocked fail-closed until the latch table is readable",
-                today, type(e).__name__, e,
-            )
-            return False
-        if not ran:
-            self._daily_loss_latch_unknown = True
-            return False
-        table_ids, ledger_ids = result
-        self._apply_daily_loss_latch_hydration(today, table_ids, ledger_ids)
-        return True
+        day = today
+        for _attempt in range(3):
+            try:
+                ran, result = await self._run_dll_latch_op(
+                    "hydrate", self._query_daily_loss_latches, day,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                self._daily_loss_latch_unknown = True
+                log.error(
+                    "daily_loss_latch_hydration_failed: trade_date=%s error_type=%s error=%s — "
+                    "all new entries blocked fail-closed until the latch table is readable",
+                    day, type(e).__name__, e,
+                )
+                return False
+            if not ran:
+                self._daily_loss_latch_unknown = True
+                return False
+            current = self._dll_trade_date()
+            if day != current:
+                log.warning(
+                    "daily_loss_latch_hydration_stale: queried=%s current=%s — "
+                    "result discarded; re-hydrating for the current trade date",
+                    day, current,
+                )
+                day = current
+                continue
+            table_ids, ledger_ids = result
+            self._apply_daily_loss_latch_hydration(day, table_ids, ledger_ids)
+            return True
+        # The date kept rolling under us (should be impossible): stay closed.
+        self._daily_loss_latch_unknown = True
+        return False
 
     async def _daily_loss_latch_maintenance_once(self) -> None:
         """One retry pass: re-hydrate if the gate is up, flush pending writes."""

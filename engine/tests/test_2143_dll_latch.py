@@ -134,6 +134,9 @@ async def _drain(ex):
 
 
 def _hydrate(ex, day):
+    if day != _today_et() and "_dll_trade_date" not in ex.__dict__:
+        ex._dll_trade_date = lambda: day  # hydration only applies for the current date
+
     async def _go():
         ok = await ex._hydrate_daily_loss_latches(day)
         await _drain(ex)
@@ -577,3 +580,125 @@ def test_no_latch_db_work_on_default_executor():
     block = src[start:end]
     assert "asyncio.to_thread(" not in block
     assert "run_in_executor(None" not in block
+
+
+# ---- Sol round-4 regressions: ET-midnight hydration + reset races ----
+
+def _clocked(ex, day):
+    box = {"day": day}
+    ex._dll_trade_date = lambda: box["day"]
+    return box
+
+
+def _gated_query(ex, db, gate_day):
+    """Query fake that blocks the ``gate_day`` read until released."""
+    release = threading.Event()
+    started = threading.Event()
+    queried = []
+    base = ex._query_daily_loss_latches
+
+    def _query(day):
+        queried.append(day)
+        if day == gate_day:
+            started.set()
+            release.wait(5)
+        return base(day)
+
+    ex._query_daily_loss_latches = _query
+    return release, started, queried
+
+
+def test_sol_r4_hydration_spanning_midnight_never_downgrades_new_latch():
+    db = _LatchDB()
+    db.latches |= {(1315, TODAY), (1400, TODAY)}  # yesterday's latches
+    s1315 = _strategy(1315, current_position=1)
+    s1400 = _strategy(1400, current_position=0)
+    ex = _executor([s1315, s1400], db)
+    clock = _clocked(ex, TODAY)
+    ex._daily_loss_latch_unknown = True
+    release, started, queried = _gated_query(ex, db, TODAY)
+
+    async def _go():
+        t = asyncio.get_running_loop().create_task(ex._hydrate_daily_loss_latches(TODAY))
+        while not started.is_set():
+            await asyncio.sleep(0.005)
+        clock["day"] = TOMORROW                                  # ET midnight passes
+        ex._clear_stale_daily_loss_latches(TOMORROW)             # daily reset runs
+        ex._set_daily_loss_latch(s1315, "protective_flatten")    # new Oct-9 latch
+        release.set()
+        ok = await t
+        await _drain(ex)
+        return ok
+
+    assert asyncio.run(_go()) is True
+    assert queried == [TODAY, TOMORROW]                 # stale result discarded, re-hydrated
+    assert ex._daily_loss_latches[1315] == TOMORROW     # never downgraded to Oct 8
+    assert ex._daily_loss_latch_blocks_entry(s1315, "signal")
+    assert not ex._daily_loss_latched(s1400)            # yesterday not resurrected
+    assert ex._daily_loss_latch_unknown is False        # cleared only by the Oct-9 read
+    assert (1315, TOMORROW) in db.latches
+
+
+def test_sol_r4_stale_hydration_does_not_clear_unknown_gate():
+    db = _LatchDB()
+    s = _strategy(1400, current_position=0)
+    ex = _executor([s], db)
+    clock = _clocked(ex, TODAY)
+    ex._daily_loss_latch_unknown = True
+    release, started, queried = _gated_query(ex, db, TODAY)
+    base = ex._query_daily_loss_latches
+
+    def _query(day):
+        if day == TOMORROW:
+            raise RuntimeError("db down for the current-day read")
+        return base(day)
+
+    ex._query_daily_loss_latches = _query
+
+    async def _go():
+        t = asyncio.get_running_loop().create_task(ex._hydrate_daily_loss_latches(TODAY))
+        while not started.is_set():
+            await asyncio.sleep(0.005)
+        clock["day"] = TOMORROW
+        release.set()
+        return await t
+
+    assert asyncio.run(_go()) is False
+    assert queried == [TODAY]                     # Oct-8 result was never applied
+    assert ex._daily_loss_latch_unknown is True   # gate still up
+    assert ex._daily_loss_latched(s)
+
+
+def test_sol_r4_reset_racing_inflight_insert_keeps_today_drops_yesterday():
+    db = _LatchDB()
+    db.insert_gate = threading.Event()
+    yesterday_seat, today_seat = _strategy(1315), _strategy(1326)
+    ex = _executor([yesterday_seat, today_seat], db)
+    clock = _clocked(ex, TODAY)
+
+    async def _go():
+        ex._set_daily_loss_latch(yesterday_seat, "protective_flatten")  # Oct 8, insert wedges
+        await asyncio.sleep(0.02)
+        clock["day"] = TOMORROW
+        ex._clear_stale_daily_loss_latches(TOMORROW)                    # reset mid-insert
+        ex._set_daily_loss_latch(today_seat, "can_trade")              # Oct 9
+        db.insert_gate.set()
+        await _drain(ex)
+        await ex._daily_loss_latch_maintenance_once()
+        await _drain(ex)
+
+    asyncio.run(_go())
+    assert not ex._daily_loss_latched(yesterday_seat)        # not resurrected in memory
+    assert ex._daily_loss_latched(today_seat)                # today's kept
+    assert (1326, TOMORROW) in db.latches                    # today's persisted
+    assert ex._daily_loss_latch_pending == {}
+
+
+def test_rollover_never_drops_a_current_or_newer_latch():
+    s = _strategy()
+    ex = _executor([s])
+    ex._daily_loss_latches = {1315: TOMORROW, 7: TODAY}
+    ex._clear_stale_daily_loss_latches(TODAY)
+    assert ex._daily_loss_latches == {1315: TOMORROW, 7: TODAY}
+    ex._clear_stale_daily_loss_latches(TOMORROW)
+    assert ex._daily_loss_latches == {1315: TOMORROW}
