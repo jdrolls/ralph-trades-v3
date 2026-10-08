@@ -107,10 +107,17 @@ def test_create_position_persists_native_timestamp_as_naive_utc(monkeypatch):
 
 def test_record_fill_persists_native_timestamp_as_naive_utc(monkeypatch):
     db = MagicMock()
+    # #2064: locked source-order read, recorded-quantity sum, keyed insert.
+    order_read, recorded_sum, insert = MagicMock(), MagicMock(), MagicMock()
+    order_read.fetchone.return_value = SimpleNamespace(quantity=1)
+    recorded_sum.scalar.return_value = 0
+    insert.fetchone.return_value = (1,)
+    db.execute.side_effect = [order_read, recorded_sum, insert]
     cm = MagicMock()
     cm.__enter__.return_value = db
     cm.__exit__.return_value = False
     monkeypatch.setattr("src.live.executor.get_db", lambda: cm)
+    monkeypatch.setattr("src.live.executor.get_db_bounded", lambda **_k: cm)
     ex = StrategyExecutor.__new__(StrategyExecutor)
 
     ex._record_fill(3106, 4524.7, 1, "2026-05-29T07:31:00-06:00")
