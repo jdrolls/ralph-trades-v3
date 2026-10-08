@@ -125,7 +125,8 @@ describe('GET /api/categories/firm/:firm normalized contract', () => {
     expect(body.semantics.pass_rate).toContain('Representative winner');
     expect(body.semantics.duration).toContain('PA cycles');
     expect(allSql()).toContain('LEFT JOIN winner_firm_scores_current');
-    expect(allSql()).toContain('firm_data_end AS fresh_data_end');
+    // #2108: fresh_data_end is the strategy's own freshness, never the firm-score date.
+    expect(allSql()).not.toContain('firm_data_end AS fresh_data_end');
     expect(allSql()).not.toContain('COALESCE(firm_data_end, fresh_data_end)');
     expect(allSql()).not.toContain('COALESCE(wfs.data_end_timestamp');
     expect(allSql()).toContain('w.winner_mode =');
@@ -249,6 +250,83 @@ describe('GET /api/categories/firm/:firm normalized contract', () => {
     expect(allSql()).toContain("AND edge_status IS DISTINCT FROM 'edge_rejected'");
     // The validated_only WHERE filter must be absent (counts always mention it).
     expect(allSql()).not.toContain("AND edge_status = 'edge_validated'");
+  });
+
+  // ── #2108: non-Apex Hide Stale keys on strategy freshness, not firm-score date ──
+
+  const STALE_CUTOFF = 'NOW() - (? * INTERVAL \'1 day\')';
+  const firmSql = async (path: string) => {
+    queries.length = 0;
+    await router.request(path);
+    return allSql();
+  };
+
+  test('non-Apex fresh_data_end derives from w.fresh_data_end, firm date is a separate column', async () => {
+    const text = await firmSql('/api/categories/firm/bulenox?phase=pa&hide_stale=true');
+    expect(text).toContain('w.fresh_data_end');
+    expect(text).not.toContain('firm_data_end AS fresh_data_end');
+    expect(text).toContain('wfs.data_end_timestamp AS firm_data_end');
+    expect(text).toContain('firm_data_end AS firm_score_data_end');
+    // hide_stale filters on the normalized winner-based column only.
+    expect(text).toContain(`AND fresh_data_end > ${STALE_CUTOFF}`);
+    expect(text).not.toContain('AND firm_score_data_end >');
+  });
+
+  test('non-Apex: a stale or missing firm score can never be Eligible', async () => {
+    const text = await firmSql('/api/categories/firm/tradeify?phase=pa');
+    const caseStart = text.indexOf('CASE\n          WHEN NOT has_firm_score_row');
+    const caseEnd = text.indexOf('AS eligibility_status', caseStart);
+    const statusCase = text.slice(caseStart, caseEnd);
+    const staleBranch = statusCase.indexOf(
+      `WHEN firm_data_end IS NULL OR firm_data_end <= ${STALE_CUTOFF} THEN 'Pending'`,
+    );
+    expect(staleBranch).toBeGreaterThan(-1);
+    // Existing precedence for no-row/incompatible is kept; stale evidence beats Unscored/Eligible.
+    expect(statusCase.indexOf("WHEN NOT has_firm_score_row THEN 'Pending'")).toBeLessThan(staleBranch);
+    expect(statusCase.indexOf("WHEN contract_compatible IS NULL THEN 'Pending'")).toBeLessThan(staleBranch);
+    expect(statusCase.indexOf("THEN 'Unscored'")).toBeGreaterThan(staleBranch);
+    expect(statusCase.indexOf("ELSE 'Eligible'")).toBeGreaterThan(staleBranch);
+    expect(text).toContain('Firm score evidence is stale or its data cutoff is unknown');
+  });
+
+  test('non-Apex eligible_only requires fresh firm-score evidence', async () => {
+    const text = await firmSql('/api/categories/firm/mffu?phase=pa&eligible_only=true');
+    expect(text).toContain(`AND eligibility_status = 'Eligible' AND firm_score_data_end > ${STALE_CUTOFF}`);
+  });
+
+  test('non-Apex representative ranks strategy freshness, then firm-score freshness', async () => {
+    const text = await firmSql('/api/categories/firm/lucid?phase=pa');
+    const rejected = text.indexOf("(edge_status IN ('edge_rejected', 'edge_rejected_final')) ASC,");
+    const winnerFresh = text.indexOf(`COALESCE(fresh_data_end > ${STALE_CUTOFF}, false) DESC,\n          COALESCE(firm_data_end`);
+    const firmFresh = text.indexOf(`COALESCE(firm_data_end > ${STALE_CUTOFF}, false) DESC`);
+    const compatible = text.indexOf('(contract_compatible IS TRUE) DESC');
+    expect(rejected).toBeGreaterThan(-1);
+    expect(winnerFresh).toBeGreaterThan(rejected);
+    expect(firmFresh).toBeGreaterThan(winnerFresh);
+    expect(compatible).toBeGreaterThan(firmFresh);
+  });
+
+  test('Apex SQL is untouched: winner-based stale + eligibility filters, no firm-score column', async () => {
+    const text = await firmSql('/api/categories/firm/apex?phase=pa&hide_stale=true&eligible_only=true');
+    expect(text).toContain(`AND fresh_data_end > ${STALE_CUTOFF}`);
+    expect(text).toContain(`AND eligibility_status = 'Eligible' AND fresh_data_end > ${STALE_CUTOFF}`);
+    expect(text).not.toContain('firm_score_data_end');
+    expect(text).not.toContain('firm_data_end');
+  });
+
+  test('non-Apex: fresh strategy with a stale firm score is not hidden and is not Stale-badged', async () => {
+    fixture = {
+      ...fixtureBaseline,
+      firm: 'bulenox',
+      fresh_data_end: new Date().toISOString(),
+      firm_score_data_end: '2026-09-14T00:00:00Z',
+      eligibility_status: 'Pending',
+      status_reason: 'Firm score evidence is stale or its data cutoff is unknown',
+    } as typeof fixtureBaseline;
+    const body = await (await router.request('/api/categories/firm/bulenox?phase=pa&hide_stale=true')).json();
+    expect(body.categories[0].stale).toBe(false);
+    expect(body.categories[0].eligibility_status).toBe('Pending');
+    expect(body.categories[0].firm_score_data_end).toBe('2026-09-14T00:00:00Z');
   });
 
   test('fixture row carries edge_status and verdict counts', async () => {

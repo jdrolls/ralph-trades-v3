@@ -97,7 +97,7 @@ function Updated({ category }: { category: FirmCategory }) {
   return (
     <span
       className={`font-mono text-sm ${relative?.colorClass || 'text-zinc-600'}`}
-      title={`Re-scored: ${category.rescored_at || 'unknown'} · Data cutoff: ${category.fresh_data_end || 'unknown'} · ${category.ranking_provenance}`}
+      title={`Re-scored: ${category.rescored_at || 'unknown'} · Data cutoff: ${category.fresh_data_end || 'unknown'}${category.firm_score_data_end !== undefined ? ` · Firm score cutoff: ${category.firm_score_data_end || 'unknown'}` : ''} · ${category.ranking_provenance}`}
     >
       {relative?.label || 'Unknown'}
     </span>
