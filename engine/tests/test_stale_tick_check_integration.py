@@ -789,3 +789,54 @@ def test_canonical_feed_refresh_exception_transitions_once_and_notifies_critical
     with mock.patch("src.config.get_settings", side_effect=RuntimeError("settings down")):
         asyncio.run(ex._refresh_canonical_feed_health())
     assert notify.await_count == 1
+
+
+# ── #2088: 2026-10-02 replay — the armed gate must not flap open on UNKNOWN probes ──
+# MGC 12-26's NT clock was frozen ~8h while the IBKR reference age alternated
+# ~30s / ~61s (in-progress bars are indexed by bar START). Each UNKNOWN probe
+# used to reset the persistence count, so the gate sat at probes=1/2 and let
+# sid 1264's entry into the frozen feed. #2140's retain_unconfirmed_suspects
+# fixed the mechanism; this pins the exact incident shape.
+
+
+def _mgc_executor(now):
+    """One MGC seat on MGC 12-26, its IBKR reference controllable per probe."""
+    bars = {"MGC.v.0": now - timedelta(seconds=30)}
+    ex = _make_executor([SimpleNamespace(instrument_id="MGC.v.0")], bars)
+    ex._nt_contract_key_for_strategy = lambda _s: "MGC 12-26"
+    strategy = SimpleNamespace(id=1264, instrument_id="MGC.v.0", live_instrument_id=None)
+    return ex, bars, strategy
+
+
+def _gate(ex, strategy):
+    with mock.patch("src.config.get_settings", return_value=_gate_settings()):
+        return ex._stale_tick_entry_block(strategy)
+
+
+def test_2088_alternating_unknown_ibkr_reference_does_not_reset_gate_persistence():
+    now = datetime.now(timezone.utc)
+    ex, bars, strategy = _mgc_executor(now)
+    frozen = [_row("MGC DEC26", now - timedelta(hours=8))]
+
+    _run(ex, frozen)  # confirmed stale #1
+    assert _gate(ex, strategy) is None  # a single probe never blocks
+
+    bars["MGC.v.0"] = now - timedelta(seconds=61)  # IBKR reference unproven
+    _run(ex, frozen)
+    assert ex._stale_tick_suspect_contract_counts == {"MGC 12-26": 1}  # held, not reset
+
+    bars["MGC.v.0"] = now - timedelta(seconds=30)
+    _run(ex, frozen)  # confirmed stale #2 -> persisted
+    assert _gate(ex, strategy) == "stale_tick_suspect"
+
+    for _ in range(3):  # the flap continues; the block must hold every cycle
+        bars["MGC.v.0"] = now - timedelta(seconds=61)
+        _run(ex, frozen)
+        assert _gate(ex, strategy) == "stale_tick_suspect"
+        bars["MGC.v.0"] = now - timedelta(seconds=30)
+        _run(ex, frozen)
+        assert _gate(ex, strategy) == "stale_tick_suspect"
+
+    # Positive recovery (NT prints again while IBKR is fresh) still re-opens it.
+    _run(ex, [_row("MGC DEC26", now - timedelta(seconds=2))])
+    assert _gate(ex, strategy) is None

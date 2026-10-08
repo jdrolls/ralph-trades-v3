@@ -3374,3 +3374,143 @@ def test_2013_reader_rejects_naive_nat_and_wrong_type_cutoff(cutoff):
     )
     assert result["intervals"] == []
     assert result["withholding_reason"] == "durable_halt_identity_or_cutoff_unavailable"
+
+
+# ────────────────────────────────────────────────────────────────────────
+# #2088: stale-tick gate attribution + sl_bar_overlap is observation-only
+# ────────────────────────────────────────────────────────────────────────
+
+
+_2088_FIXTURE = """\
+2026-10-02 17:10:30,001 INFO src.live.executor signal_emit: strategy_id=1264 strategy_type=orb instrument=MGC.v.0 action=Buy
+2026-10-02 17:10:33,412 WARNING src.live.executor stale_tick_entry_gate_block: strategy_id=1264 instrument=MGC.v.0 nt_contract=MGC 12-26 probes=120 — stale_tick_suspect active
+2026-10-02 17:10:34,000 WARNING src.live.executor stale_tick_entry_gate_would_block: strategy_id=1265 instrument=ES.v.0 nt_contract=ES 12-26 root=ES probes=4 — observe-only (root outside gate scope ['GC', 'MGC']); entry ALLOWED
+2026-10-02 17:20:00,000 INFO src.live.executor sl_bar_overlap_observed: strategy_id=913 instrument=GC.v.0 action=Sell bar=2026-10-02T17:20:00Z
+"""
+
+
+def _parity_record(mod, sid, *, emitted, executed, backtest, gates, instrument="MGC.v.0"):
+    log_info = {
+        "signal_emit_by_strategy": {sid: emitted},
+        "suppression_gates_by_strategy": {sid: gates},
+    }
+    with mock.patch.object(
+        mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")
+    ):
+        return mod.compute_signal_parity(
+            strats=[_strategy_tuple(sid, instrument)],
+            pos_map=_pos_map_with(sid, executed) if executed else {},
+            log_info=log_info,
+            bench_strategy_ids=set(),
+            target_date=date(2026, 10, 2),
+            run_backtests=True,
+            bt_entry_counts={sid: backtest},
+        )[0]
+
+
+def test_2088_parse_attributes_armed_stale_tick_block_per_strategy(monkeypatch):
+    mod = load_post_market_audit_module()
+    _patch_journalctl_fixture(monkeypatch, mod, _2088_FIXTURE)
+
+    patterns = mod.parse_executor_logs("2026-10-02", target_date=date(2026, 10, 2))
+    gates = patterns["suppression_gates_by_strategy"]
+
+    assert gates[1264]["stale_tick_suspect"] == 1
+    # The observe-only sibling never refused an entry — it must not count.
+    assert gates.get(1265, {}).get("stale_tick_suspect", 0) == 0
+    assert gates[913]["sl_bar_overlap"] == 1  # still parsed for forensics
+
+
+def test_2088_parse_attributes_fleet_stale_tick_block(monkeypatch):
+    """The #2115 fleet arm logs `stale_tick_entry_gate_block_fleet:`; it is a
+    real refusal and must be attributed like the metals-scoped block."""
+    mod = load_post_market_audit_module()
+    fixture = "\n".join(
+        "2026-10-02 17:10:33,412 WARNING src.live.executor "
+        f"{marker}: strategy_id={sid} instrument=YM.v.0 nt_contract=YM 12-26 probes=25"
+        for marker, sid in (
+            ("stale_tick_entry_gate_block_fleet", 98),
+            ("stale_tick_entry_gate_would_block", 99),
+        )
+    )
+    _patch_journalctl_fixture(monkeypatch, mod, fixture)
+
+    gates = mod.parse_executor_logs(
+        "2026-10-02", target_date=date(2026, 10, 2)
+    )["suppression_gates_by_strategy"]
+
+    assert gates[98]["stale_tick_suspect"] == 1
+    assert gates.get(99, {}).get("stale_tick_suspect", 0) == 0
+
+
+def test_2088_stale_tick_block_parse_is_bounded_and_field_exact(monkeypatch):
+    """Security review: a malformed marker must neither misattribute the
+    explainable gate nor abort parsing of the lines after it."""
+    mod = load_post_market_audit_module()
+    fixture = "\n".join([
+        "2026-10-02 17:10:33,412 WARNING src.live.executor stale_tick_entry_gate_block: "
+        "parent_strategy_id=913 strategy_id=1264 nt_contract=MGC 12-26 probes=2",
+        "2026-10-02 17:10:34,412 WARNING src.live.executor stale_tick_entry_gate_block: "
+        f"strategy_id={'9' * 5000} nt_contract=MGC 12-26 probes=2",
+        "2026-10-02 17:10:35,412 WARNING src.live.executor stale_tick_entry_gate_block: "
+        "strategy_id=77 nt_contract=MGC 12-26 probes=2",
+    ])
+    _patch_journalctl_fixture(monkeypatch, mod, fixture)
+
+    gates = mod.parse_executor_logs(
+        "2026-10-02", target_date=date(2026, 10, 2)
+    )["suppression_gates_by_strategy"]
+
+    assert gates[1264]["stale_tick_suspect"] == 1
+    assert gates.get(913, {}).get("stale_tick_suspect", 0) == 0
+    assert gates[77]["stale_tick_suspect"] == 1
+
+
+def test_2088_stale_tick_gate_is_ordered_and_explainable():
+    mod = load_post_market_audit_module()
+    assert "stale_tick_suspect" in mod.SUPPRESSION_GATE_ORDER
+    assert "stale_tick_suspect" in mod.EXPLAINABLE_GATES
+    assert "sl_bar_overlap" in mod.OBSERVATION_ONLY_GATES
+    assert "sl_bar_overlap" not in mod.EXPLAINABLE_GATES
+
+
+def test_2088_stale_tick_block_is_top_gate_and_explains_the_emitted_gap():
+    mod = load_post_market_audit_module()
+    rec = _parity_record(
+        mod, 1264, emitted=1, executed=0, backtest=1,
+        gates={"stale_tick_suspect": 1},
+    )
+    assert rec["emitted_but_not_executed"] == 1
+    assert rec["top_gate"] == "stale_tick_suspect"
+    assert rec["emitted_gap_explainable"] is True
+
+
+def test_2088_sl_bar_overlap_never_outranks_a_real_blocking_gate():
+    """sid 913: an observation-only marker became top_gate ahead of the gate
+    that actually refused the entry."""
+    mod = load_post_market_audit_module()
+    rec = _parity_record(
+        mod, 913, emitted=2, executed=0, backtest=2, instrument="GC.v.0",
+        gates={"sl_bar_overlap": 7, "stale_tick_suspect": 2},
+    )
+    assert rec["top_gate"] == "stale_tick_suspect"
+    assert rec["emitted_gap_explainable"] is True
+
+
+def test_2088_sl_bar_overlap_alone_is_neither_top_gate_nor_an_explanation():
+    mod = load_post_market_audit_module()
+    rec = _parity_record(
+        mod, 913, emitted=2, executed=0, backtest=3, instrument="GC.v.0",
+        gates={"sl_bar_overlap": 9},
+    )
+    assert rec["suppression_gates_fired"] == {"sl_bar_overlap": 9}  # forensics kept
+    assert rec["top_gate"] is None
+    assert rec["emitted_gap_explainable"] is False
+    assert rec["expected_gap_explainable"] is False
+
+    _lines, findings = mod.render_signal_parity([rec])
+    assert any(
+        f["kind"] == "I_SUPPRESSION_DIVERGENCE" and f["strategy_id"] == 913
+        for f in findings
+    )
+    assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
