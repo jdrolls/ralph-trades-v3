@@ -1516,8 +1516,12 @@ def session_enabled_from_history(
         else:
             opening = current_enabled.get(sid)
         in_window = [row for row in later if row[0] < window_end]
+        # Either side of an in-window transition being enabled (or unknown)
+        # proves/admits the seat was live during the window, even when the
+        # prior history disagrees — contradictory evidence stays alerting.
         if opening is None or opening or any(
-            row[2] is None or row[2] for row in in_window
+            row[1] is None or row[1] or row[2] is None or row[2]
+            for row in in_window
         ):
             enabled.add(sid)
     return enabled

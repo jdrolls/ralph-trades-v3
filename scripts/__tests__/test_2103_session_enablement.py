@@ -52,6 +52,31 @@ def test_disabled_mid_session_counts_as_enabled():
     assert enabled == {7}
 
 
+def test_in_window_enabled_before_state_overrides_disabled_prior_history():
+    # Sol review: prior history says disabled, but an in-window row records
+    # the seat as enabled immediately before it was disabled. Contradictory
+    # evidence must stay alerting.
+    transitions = [
+        _upd(9, "true", "false", datetime(2026, 9, 1, 12, 0)),
+        _upd(9, "true", "false", datetime(2026, 10, 7, 18, 0)),
+    ]
+    enabled = pma.session_enabled_from_history(
+        [9], {9: False}, transitions, START, END
+    )
+    assert enabled == {9}
+
+
+def test_in_window_unknown_before_state_is_fail_safe_enabled():
+    transitions = [
+        _upd(10, "true", "false", datetime(2026, 9, 1, 12, 0)),
+        _upd(10, None, "false", datetime(2026, 10, 7, 18, 0)),
+    ]
+    enabled = pma.session_enabled_from_history(
+        [10], {10: False}, transitions, START, END
+    )
+    assert enabled == {10}
+
+
 def test_enabled_mid_session_counts_as_enabled():
     transitions = [
         _upd(8, "true", "false", datetime(2026, 9, 1, 12, 0)),
