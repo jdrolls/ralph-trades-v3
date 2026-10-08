@@ -68,7 +68,10 @@ _ACTIVE_FOLLOWER_STATUSES = (
 # two weeks with nothing paging. This pass reads Rejected Copied order events.
 _RESTRICTION_ALERT_TYPE = "dark-follower-liveness-restriction"
 _RESTRICTION_SUBJECT_PREFIX = "restriction:"
-_DEFAULT_RESTRICTION_LOOKBACK_HOURS = 24
+# 7 days: BX103090-09's first two rejected entries were 5 days apart (09-25,
+# 09-30); a 24h window would not have paged until 10-07. A seat marked blown drops
+# out of scope, so the daily reminder stops once the operator confirms.
+_DEFAULT_RESTRICTION_LOOKBACK_HOURS = 168
 # Re-page a persisting restriction roughly once per day (1440 min).
 _RESTRICTION_REMINDER_MINUTES = 1440
 # Candidate (no native text) needs repeated entry rejections: one rejected market
@@ -979,8 +982,8 @@ def evaluate_follower_restrictions(
     * confirmed — at least one reject's native text names an account restriction
       (``administrators only`` / ``liquidation only``).
     * candidate — at least ``_RESTRICTION_CANDIDATE_MIN_MARKET_REJECTS`` rejected
-      Market (entry) copies and none of those market rejects carries a known
-      non-restriction explanation. NULL native text is unknown, not exculpatory:
+      Market (entry) copies that do not carry a known non-restriction
+      explanation (benign rejects are excluded from the count, not a veto). NULL native text is unknown, not exculpatory:
       before the issue2100 addon is compiled every reason is NULL.
     """
     by_account: dict[str, list[RejectedCopyRow]] = {}
@@ -992,13 +995,16 @@ def evaluate_follower_restrictions(
         account_rows = sorted(by_account[account_name], key=lambda r: _to_aware_utc(r.nt_time))
         restricted = [r for r in account_rows
                       if _reason_matches(r.native_reason, _RESTRICTION_REASON_PATTERNS)]
-        market = [r for r in account_rows if (r.order_type or "").strip().lower() == "market"]
+        # Benign market rejects (price/session/no-data) are dropped from the count
+        # rather than vetoing the account: one earlier price-limit reject must not
+        # hide a later run of unexplained entry rejections (Sol review, #2100).
+        market = [r for r in account_rows
+                  if (r.order_type or "").strip().lower() == "market"
+                  and not _reason_matches(r.native_reason, _NON_RESTRICTION_REASON_PATTERNS)]
         if restricted:
             classification = "confirmed"
             sample = restricted[-1].native_reason
-        elif (len(market) >= _RESTRICTION_CANDIDATE_MIN_MARKET_REJECTS
-              and not any(_reason_matches(r.native_reason, _NON_RESTRICTION_REASON_PATTERNS)
-                          for r in market)):
+        elif len(market) >= _RESTRICTION_CANDIDATE_MIN_MARKET_REJECTS:
             classification = "candidate"
             sample = next((r.native_reason for r in reversed(market) if r.native_reason), None)
         else:

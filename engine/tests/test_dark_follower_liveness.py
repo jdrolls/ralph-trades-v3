@@ -1258,13 +1258,29 @@ class FollowerRestrictionTests(unittest.TestCase):
                     [self.reject(reason=reason, minutes_ago=90),
                      self.reject(reason=reason, minutes_ago=30)]))
 
+    def test_benign_market_reject_does_not_veto_unknown_rejects(self) -> None:
+        # Sol review: one earlier price-limit reject must not hide a later run of
+        # unexplained entry rejections.
+        findings = monitor.evaluate_follower_restrictions(
+            [self.reject(reason="The current price is outside the price limits set for this product.",
+                         minutes_ago=1200),
+             self.reject(minutes_ago=90), self.reject(minutes_ago=30)])
+        self.assertEqual(1, len(findings))
+        self.assertEqual("candidate", findings[0].classification)
+        self.assertEqual(2, findings[0].market_reject_count)
+
+    def test_one_unknown_plus_one_benign_is_not_a_candidate(self) -> None:
+        self.assertEqual((), monitor.evaluate_follower_restrictions(
+            [self.reject(reason="sell order stop price must be below trade price", minutes_ago=90),
+             self.reject(minutes_ago=30)]))
+
     def test_non_market_rejects_alone_are_not_a_candidate(self) -> None:
         self.assertEqual((), monitor.evaluate_follower_restrictions(
             [self.reject(order_type="StopMarket"), self.reject(order_type="Limit")]))
 
     def test_restriction_threshold_constants(self) -> None:
         self.assertEqual(2, monitor._RESTRICTION_CANDIDATE_MIN_MARKET_REJECTS)
-        self.assertEqual(24, monitor._DEFAULT_RESTRICTION_LOOKBACK_HOURS)
+        self.assertEqual(168, monitor._DEFAULT_RESTRICTION_LOOKBACK_HOURS)
         self.assertIn("administrators only", monitor._RESTRICTION_REASON_PATTERNS)
         self.assertIn("liquidation only", monitor._RESTRICTION_REASON_PATTERNS)
 
