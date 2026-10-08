@@ -47,6 +47,7 @@ UTC = timezone.utc
 # Shape of the verified production row: SimRalph-60 / ZF DEC26 / Market Sell /
 # no OCO / qty 1 / Rejected ~20s after Initialized.
 CREATED = datetime(2026, 10, 8, 14, 0, 0, tzinfo=UTC)
+ACCEPTED = CREATED + timedelta(seconds=10.088)  # transport_accepted_at (25410 timings)
 NATIVE_ID = "1f7c0277aa4e41cdad085310b2665fae"
 ACCOUNT = "SimRalph-60"
 
@@ -174,6 +175,7 @@ def _intent_row(**changes):
         intent_id="00000000-0000-0000-0000-000000002113", live_order_id=25410,
         source_account=ACCOUNT, canonical_contract="ZF 12-26", requested_action="Sell",
         requested_quantity=1, created_at=CREATED, native_order_id=None,
+        accepted_at=ACCEPTED, live_strategy_id=60,
     )
     row.update(changes)
     return row
@@ -189,7 +191,10 @@ def _event(state, seconds, **changes):
     return row
 
 
-ZF_LIFECYCLE = [_event("Initialized", 3), _event("Submitted", 3.2), _event("Rejected", 23)]
+# Verified production timings for live_order 25410 (#1646 dispatch interval):
+# intent.created_at 13:30:24.327 (pre-dispatch), native Initialized 13:30:33.818,
+# transport_accepted_at 13:30:34.415 (written after the HTTP call returns).
+ZF_LIFECYCLE = [_event("Initialized", 9.491), _event("Submitted", 9.6), _event("Rejected", 29.5)]
 
 
 def test_native_order_summary_shape_matches_production_zf_rejection():
@@ -237,11 +242,64 @@ def test_native_order_with_fill_lifecycle_is_never_linkable_as_rejection():
     assert not reconciler._native_order_is_linkable_rejection(_intent_row(), summary)
 
 
-def test_native_order_first_seen_outside_match_window_is_not_linkable():
-    late = [{**event, "nt_time": event["nt_time"] + timedelta(seconds=reconciler.MATCH_WINDOW_SECONDS + 5)}
-            for event in ZF_LIFECYCLE]
+def _interval():
+    return reconciler._dispatch_interval(_intent_row())
+
+
+def test_dispatch_interval_is_created_at_to_accepted_plus_two_seconds():
+    assert _interval() == (CREATED, ACCEPTED + timedelta(seconds=2))
+    assert reconciler._dispatch_interval(_intent_row(accepted_at=None)) is None
+    assert reconciler._dispatch_interval(_intent_row(accepted_at=CREATED - timedelta(seconds=1))) is None
+
+
+def test_sol_manual_order_predating_dispatch_is_never_linked():
+    # Cross-vendor repro: a manual OCO-free Market order Initialized at
+    # created_at-20s and Rejected at -10s fit the old symmetric window.
+    manual = [
+        _event("Initialized", -20, order_id="MANUAL"),
+        _event("Submitted", -19.9, order_id="MANUAL"),
+        _event("Rejected", -10, order_id="MANUAL"),
+    ]
+    summary = reconciler._summarize_native_order(manual)
+    assert not reconciler._native_order_is_linkable_rejection(_intent_row(), summary)
+    assert reconciler._native_orders_created_in_interval(manual, _interval()) == []
+
+
+def test_native_order_with_any_event_before_created_at_is_not_linkable():
+    straddling = [_event("Initialized", -1)] + ZF_LIFECYCLE[1:]
+    summary = reconciler._summarize_native_order(straddling)
+    assert not reconciler._native_order_is_linkable_rejection(_intent_row(), summary)
+    assert reconciler._native_orders_created_in_interval(straddling, _interval()) == []
+
+
+def test_native_order_first_seen_after_acceptance_grace_is_not_linkable():
+    after = 10.088 + reconciler.DISPATCH_ACCEPTANCE_GRACE_SECONDS + 0.5
+    late = [_event("Initialized", after), _event("Rejected", after + 20)]
     summary = reconciler._summarize_native_order(late)
     assert not reconciler._native_order_is_linkable_rejection(_intent_row(), summary)
+    # Inside the 2s grace is still this dispatch.
+    within = [_event("Initialized", 11.5), _event("Rejected", 31)]
+    assert reconciler._native_order_is_linkable_rejection(
+        _intent_row(), reconciler._summarize_native_order(within),
+    )
+
+
+def test_first_event_must_be_creation_state():
+    rejected_first = [_event("Rejected", 9.5)]
+    summary = reconciler._summarize_native_order(rejected_first)
+    assert not reconciler._native_order_is_linkable_rejection(_intent_row(), summary)
+
+
+def test_any_second_native_order_created_in_interval_is_reported():
+    other = [
+        _event("Initialized", 9.7, order_id="OTHER", order_action="Buy", instrument="ES DEC26",
+               order_type="Limit", oco_id=""),
+    ]
+    created = reconciler._native_orders_created_in_interval(ZF_LIFECYCLE + other, _interval())
+    assert sorted(order_id for order_id, _ in created) == sorted([NATIVE_ID, "OTHER"])
+    bracket_leg = [_event("Initialized", 9.8, order_id="LEG", order_type="StopMarket", oco_id="oco-9")]
+    created = reconciler._native_orders_created_in_interval(ZF_LIFECYCLE + bracket_leg, _interval())
+    assert len(created) == 2
 
 
 def test_inconsistent_native_lifecycle_is_not_summarized():
@@ -306,7 +364,10 @@ def pg():
             cur.execute(f'SET search_path TO "{schema}"')
             cur.execute("""
                 CREATE TABLE sim_accounts (id integer PRIMARY KEY, name text NOT NULL, broker_account_name text);
-                CREATE TABLE live_strategies (id integer PRIMARY KEY, sim_account_id integer NOT NULL);
+                CREATE TABLE live_strategies (
+                    id integer PRIMARY KEY, sim_account_id integer NOT NULL,
+                    is_enabled boolean NOT NULL DEFAULT TRUE
+                );
                 CREATE TABLE live_orders (
                     id integer PRIMARY KEY, created_at timestamp without time zone NOT NULL,
                     live_strategy_id integer NOT NULL, contract_symbol text NOT NULL,
@@ -328,7 +389,7 @@ def pg():
                 );
                 CREATE TABLE execution_transport_attempts (
                     id bigserial PRIMARY KEY, execution_intent_id uuid NOT NULL,
-                    transport_state text NOT NULL
+                    transport_state text NOT NULL, transport_accepted_at timestamptz
                 );
                 CREATE TABLE nt_executions (
                     id bigserial PRIMARY KEY, execution_id text NOT NULL, order_id text,
@@ -342,8 +403,10 @@ def pg():
                     order_state text NOT NULL, oco_id text, quantity integer,
                     nt_time timestamptz NOT NULL
                 );
-                INSERT INTO sim_accounts VALUES (1, 'SimRalph-60', 'SimRalph-60');
-                INSERT INTO live_strategies VALUES (60, 1), (61, 1);
+                INSERT INTO sim_accounts VALUES (1, 'SimRalph-60', 'SimRalph-60'),
+                                                (2, 'SimRalph-61', 'SimRalph-61');
+                -- Exclusive seats by default: one enabled strategy per account.
+                INSERT INTO live_strategies VALUES (60, 1, TRUE), (61, 2, TRUE);
             """)
         conn.autocommit = False
         yield conn
@@ -357,8 +420,9 @@ def pg():
 
 def _seed_intent(pg, *, order_id=25410, created=CREATED, action="Sell", quantity=1,
                  native_order_id=None, finality_state="uncertain", status="Uncertain",
-                 strategy_id=60, contract="ZF 12-26", account=ACCOUNT):
+                 strategy_id=60, contract="ZF 12-26", account=ACCOUNT, accepted=None):
     intent_id = str(uuid.uuid4())
+    accepted = accepted or created + (ACCEPTED - CREATED)
     with pg.cursor() as cur:
         cur.execute(
             "INSERT INTO live_orders VALUES (%s,%s,%s,'ZF.v.0',%s,%s,%s,%s,%s)",
@@ -371,8 +435,9 @@ def _seed_intent(pg, *, order_id=25410, created=CREATED, action="Sell", quantity
              native_order_id),
         )
         cur.execute(
-            "INSERT INTO execution_transport_attempts (execution_intent_id, transport_state) "
-            "VALUES (%s::uuid, 'accepted')", (intent_id,),
+            "INSERT INTO execution_transport_attempts "
+            "(execution_intent_id, transport_state, transport_accepted_at) "
+            "VALUES (%s::uuid, 'accepted', %s)", (intent_id, accepted),
         )
     pg.commit()
     return intent_id
@@ -496,6 +561,70 @@ def test_pg_native_id_already_owned_by_another_intent_is_not_reused(pg):
     stats = _link(pg)
     assert stats["linked"] == 0
     assert _native_id_for(pg, intent_id) is None
+
+
+def test_pg_sol_manual_order_predating_dispatch_is_not_linked(pg):
+    """Cross-vendor repro: manual OCO-free Market Initialized -20s / Rejected -10s."""
+    intent_id = _seed_intent(pg)
+    _seed_native(pg, [
+        _event("Initialized", -20, order_id="MANUAL"),
+        _event("Submitted", -19.9, order_id="MANUAL"),
+        _event("Rejected", -10, order_id="MANUAL"),
+    ])
+    stats = _link(pg)
+    assert stats["linked"] == 0
+    assert _native_id_for(pg, intent_id) is None
+
+
+def test_pg_manual_predating_order_does_not_block_the_real_dispatch_order(pg):
+    # Predating orders are not this dispatch's orders; the one order created
+    # inside [created_at, accepted+2s] is still uniquely identified.
+    intent_id = _seed_intent(pg)
+    _seed_native(pg, [_event("Initialized", -20, order_id="MANUAL"), _event("Rejected", -10, order_id="MANUAL")])
+    _seed_native(pg, ZF_LIFECYCLE)
+    stats = _link(pg)
+    assert stats["linked"] == 1
+    assert _native_id_for(pg, intent_id) == NATIVE_ID
+
+
+def test_pg_native_first_seen_after_acceptance_grace_is_not_linked(pg):
+    intent_id = _seed_intent(pg)
+    after = 10.088 + reconciler.DISPATCH_ACCEPTANCE_GRACE_SECONDS + 0.5
+    _seed_native(pg, [_event("Initialized", after), _event("Rejected", after + 20)])
+    stats = _link(pg)
+    assert stats["linked"] == 0
+    assert _native_id_for(pg, intent_id) is None
+
+
+def test_pg_second_non_oco_order_of_any_shape_in_interval_is_ambiguous(pg):
+    intent_id = _seed_intent(pg)
+    _seed_native(pg, ZF_LIFECYCLE)
+    _seed_native(pg, [_event("Initialized", 9.8, order_id="OTHER", order_action="Buy",
+                             instrument="ES DEC26", order_type="Limit")])
+    stats = _link(pg)
+    assert stats["linked"] == 0 and stats["ambiguous"] == 1
+    assert _native_id_for(pg, intent_id) is None
+
+
+def test_pg_shared_seat_is_not_linked(pg):
+    with pg.cursor() as cur:
+        cur.execute("UPDATE live_strategies SET sim_account_id = 1 WHERE id = 61")
+    pg.commit()
+    intent_id = _seed_intent(pg)
+    _seed_native(pg, ZF_LIFECYCLE)
+    stats = _link(pg)
+    assert stats["linked"] == 0 and stats["refused"] == 1
+    assert _native_id_for(pg, intent_id) is None
+
+
+def test_pg_disabled_second_strategy_keeps_seat_exclusive(pg):
+    with pg.cursor() as cur:
+        cur.execute("UPDATE live_strategies SET sim_account_id = 1, is_enabled = FALSE WHERE id = 61")
+    pg.commit()
+    intent_id = _seed_intent(pg)
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link(pg)["linked"] == 1
+    assert _native_id_for(pg, intent_id) == NATIVE_ID
 
 
 def test_pg_linked_rejection_drives_finality_to_rejected(pg):

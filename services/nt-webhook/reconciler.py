@@ -1425,38 +1425,59 @@ def _notify_orphan_alert(
 # native_order_id was never written and #1660 finality could never terminalize a
 # native rejection: the source order stayed Uncertain and its seat stayed
 # quarantined forever. This linker writes that ID only for a native order that is
-# provably the one NinjaTrader order created for one source entry. Admission is
-# at least as strict as try_match_to_order (same account, exact resolved
-# contract, equal quantity, entry-compatible action, MATCH_WINDOW, uniqueness in
-# both directions) and stricter where cheap: Market type, empty OCO, a Rejected
-# lifecycle with no fill lifecycle and no nt_executions, no execution on the
-# account/root in the window, no other source order on the account/root around
-# the entry, and no open/overlapping ledger position on the seat. It never
-# overwrites an existing native_order_id. A native order that filled is left
-# entirely to the fill reconciler above.
+# provably the one NinjaTrader order created for one source entry.
+#
+# Identity follows the #1646 native contract (docs/CAMPAIGN_CAPACITY_PROBE.md,
+# "Native contract and identity boundary"): CrossTrade's marker is not retained
+# in NT, so identity = exclusive seat + exact contract + exactly ONE new native
+# order whose first lifecycle event (Initialized/Submitted) lies inside the
+# recorded HTTP dispatch interval [intent.created_at (written pre-dispatch),
+# transport_accepted_at + 2s]. Any other native order first seen in that
+# interval on the account makes the link ambiguous; an order with any event
+# before intent.created_at predates dispatch and is never ours (a manual order
+# at created_at-20s cannot be adopted). A symmetric time window is deliberately
+# NOT used for admission.
+#
+# On top of that: same account, exact resolved contract, equal quantity,
+# entry-compatible action, Market type, empty OCO, a Rejected lifecycle with no
+# fill lifecycle and no nt_executions, no execution on the account/root around
+# the interval, no other source order on the account/root, no open/overlapping
+# ledger position, the account mapped to exactly one enabled strategy (the
+# intent's), and the native order owned by exactly one dispatch interval. It
+# never overwrites an existing native_order_id. A native order that filled is
+# left entirely to the fill reconciler above.
 # ---------------------------------------------------------------------------
 
 _NATIVE_ENTRY_ACTIONS = {"Buy": {"buy"}, "Sell": {"sell", "sellshort"}}
 _NATIVE_FILL_STATES = {"filled", "fill", "partfilled", "partfill", "partiallyfilled"}
 _NATIVE_REJECT_STATES = {"rejected", "reject"}
+_NATIVE_CREATION_STATES = {"initialized", "submitted"}
+# #1646: native acceptance may trail the recorded HTTP acceptance by up to 2s.
+DISPATCH_ACCEPTANCE_GRACE_SECONDS = 2
 
 NATIVE_REJECTION_LINK_INTENTS_SQL = """
 SELECT ei.id::text AS intent_id, ei.live_order_id, ei.source_account,
        ei.canonical_contract, ei.requested_action, ei.requested_quantity,
-       ei.created_at, ei.native_order_id, lo.live_strategy_id
+       ei.created_at, ei.native_order_id, lo.live_strategy_id,
+       acc.accepted_at
   FROM execution_intents ei
   JOIN live_orders lo ON lo.id = ei.live_order_id
+  JOIN LATERAL (
+       SELECT COUNT(*) AS accepted_count, MAX(eta.transport_accepted_at) AS accepted_at
+         FROM execution_transport_attempts eta
+        WHERE eta.execution_intent_id = ei.id AND eta.transport_state = 'accepted'
+  ) acc ON TRUE
  WHERE ei.finality_state IN ('pending', 'uncertain')
    AND lo.status IN ('Sent', 'Pending', 'Uncertain')
    AND lo.signal_reason LIKE CASE WHEN ei.requested_action = 'Buy'
                                   THEN 'entry_long%%' ELSE 'entry_short%%' END
-   AND EXISTS (
-       SELECT 1 FROM execution_transport_attempts eta
-        WHERE eta.execution_intent_id = ei.id AND eta.transport_state = 'accepted'
-   )
+   -- Exactly one accepted HTTP dispatch bounds the identity interval.
+   AND acc.accepted_count = 1
+   AND acc.accepted_at IS NOT NULL
+   AND acc.accepted_at >= ei.created_at
    AND ei.created_at >= %(now)s - make_interval(hours => %(lookback_hours)s)
-   -- Decide uniqueness only after the whole candidate window is observable.
-   AND ei.created_at <= %(now)s - make_interval(secs => %(settle_seconds)s)
+   -- Decide uniqueness only after the whole interval (+ margin) is observable.
+   AND acc.accepted_at <= %(now)s - make_interval(secs => %(settle_seconds)s)
  ORDER BY ei.created_at DESC, ei.id DESC
  LIMIT %(limit)s
 """
@@ -1477,12 +1498,22 @@ SELECT e.order_id, e.account, e.instrument, e.order_type, e.order_action,
  ORDER BY e.order_id, e.nt_time, e.id
 """
 
+# Reverse uniqueness: every source intent on the account whose dispatch interval
+# could contain the native order's first event (in any state, any shape). An
+# intent with no accepted attempt yet is treated as open-ended (fail closed).
 NATIVE_REJECTION_INTENT_COMPETITORS_SQL = """
-SELECT ei.id::text AS intent_id, ei.canonical_contract, ei.requested_action,
-       ei.requested_quantity, ei.created_at
+SELECT ei.id::text AS intent_id
   FROM execution_intents ei
- WHERE ei.source_account = %(account)s
-   AND ei.created_at BETWEEN %(start)s AND %(end)s
+  LEFT JOIN LATERAL (
+       SELECT MAX(eta.transport_accepted_at) AS accepted_at
+         FROM execution_transport_attempts eta
+        WHERE eta.execution_intent_id = ei.id AND eta.transport_state = 'accepted'
+  ) acc ON TRUE
+ WHERE LOWER(BTRIM(ei.source_account)) = LOWER(BTRIM(%(account)s))
+   AND ei.created_at <= %(first_seen)s
+   AND ei.created_at >= %(first_seen)s - make_interval(hours => 1)
+   AND (acc.accepted_at IS NULL
+        OR acc.accepted_at + make_interval(secs => %(grace_seconds)s) >= %(first_seen)s)
 """
 
 NATIVE_REJECTION_SEAT_GUARD_SQL = """
@@ -1515,7 +1546,21 @@ SELECT
   ) AS seat_positions,
   (SELECT COUNT(*) FROM execution_intents other
     WHERE other.native_order_id = %(native_order_id)s
-      AND other.id <> %(intent_id)s::uuid) AS other_owners
+      AND other.id <> %(intent_id)s::uuid) AS other_owners,
+  -- Seat exclusivity (#1646): the broker account must map to exactly one
+  -- enabled strategy, and it must be this intent's. Same account resolution
+  -- as engine/scripts/repair_flat_native_positions.py.
+  (SELECT COUNT(*) FROM live_strategies ls
+     JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+    WHERE ls.is_enabled
+      AND ls.id <> %(strategy_id)s
+      AND LOWER(BTRIM(COALESCE(NULLIF(BTRIM(sa.broker_account_name), ''), sa.name)))
+          = LOWER(BTRIM(%(account)s))) AS other_seat_strategies,
+  (SELECT COUNT(*) FROM live_strategies ls
+     JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+    WHERE ls.id = %(strategy_id)s
+      AND LOWER(BTRIM(COALESCE(NULLIF(BTRIM(sa.broker_account_name), ''), sa.name)))
+          = LOWER(BTRIM(%(account)s))) AS own_seat_mapping
 """
 
 NATIVE_REJECTION_LINK_UPDATE_SQL = """
@@ -1595,6 +1640,11 @@ def _summarize_native_order(events):
     times = [_utc_aware(event.get("nt_time")) for event in events]
     if any(value is None for value in times):
         return None
+    first_seen = min(times)
+    first_states = {
+        str(event.get("order_state") or "").strip().casefold()
+        for event, when in zip(events, times) if when == first_seen
+    }
     return {
         "order_id": next(iter(order_ids)),
         "account": next(iter(accounts)),
@@ -1603,17 +1653,30 @@ def _summarize_native_order(events):
         "order_type": next(iter(order_types)),
         "oco_id": next(iter(oco_ids)),
         "quantity": quantity,
-        "first_seen": min(times),
+        "first_seen": first_seen,
+        "first_states": first_states,
         "states": {str(event.get("order_state") or "").strip().casefold() for event in events},
     }
 
 
-def _native_order_shape_matches(intent_row, summary):
-    """Tuple-shape candidacy: any native order that could be this entry.
+def _dispatch_interval(intent_row):
+    """Return the recorded #1646 identity interval, or None when unrecorded.
 
-    Deliberately ignores order type, OCO, and lifecycle so a same-shaped Limit,
-    bracket, or filled order still counts as a competing candidate and makes the
-    link ambiguous instead of being skipped.
+    [intent.created_at (written before the HTTP dispatch),
+     transport_accepted_at (written after the HTTP call returns) + grace].
+    """
+    created_at = _utc_aware(intent_row.get("created_at"))
+    accepted_at = _utc_aware(intent_row.get("accepted_at"))
+    if created_at is None or accepted_at is None or accepted_at < created_at:
+        return None
+    return created_at, accepted_at + timedelta(seconds=DISPATCH_ACCEPTANCE_GRACE_SECONDS)
+
+
+def _native_order_shape_matches(intent_row, summary):
+    """Entry shape only: account, exact contract, entry action, quantity.
+
+    Time admission is the dispatch interval in
+    ``_native_order_is_linkable_rejection``, never a symmetric window.
     """
     if summary is None:
         return False
@@ -1623,21 +1686,26 @@ def _native_order_shape_matches(intent_row, summary):
         quantity = int(intent_row["requested_quantity"])
     except (TypeError, ValueError, OverflowError):
         return False
-    created_at = _utc_aware(intent_row["created_at"])
     return bool(
-        allowed and contract is not None and created_at is not None
+        allowed and contract is not None
         and summary["account"] == str(intent_row["source_account"] or "")
         and summary["contract"] == contract
         and summary["action"] in allowed
         and summary["quantity"] == quantity
-        and abs((summary["first_seen"] - created_at).total_seconds()) <= MATCH_WINDOW_SECONDS
     )
 
 
 def _native_order_is_linkable_rejection(intent_row, summary):
     """Admission for writing native_order_id from a native rejection lifecycle."""
+    interval = _dispatch_interval(intent_row)
     return bool(
-        _native_order_shape_matches(intent_row, summary)
+        interval is not None
+        and _native_order_shape_matches(intent_row, summary)
+        # The order's FIRST lifecycle event is its creation, inside dispatch;
+        # nothing of this order may predate intent.created_at.
+        and interval[0] <= summary["first_seen"] <= interval[1]
+        and summary["first_states"]
+        and summary["first_states"] <= _NATIVE_CREATION_STATES
         and summary["order_type"] == "market"
         and summary["oco_id"] == ""
         and summary["states"] & _NATIVE_REJECT_STATES
@@ -1645,28 +1713,26 @@ def _native_order_is_linkable_rejection(intent_row, summary):
     )
 
 
-def _native_shape_candidates(intent_row, rows, start):
-    """Return [(order_id, summary|None)] for every native order shaped like the entry.
+def _native_orders_created_in_interval(rows, interval):
+    """Return [(order_id, summary|None)] for EVERY native order first seen in interval.
 
-    ``summary`` is None for a competitor that can never itself be linked (an
-    inconsistent lifecycle or one with events before the window start).
+    Any type, action, contract, or OCO: under the #1646 contract, any other
+    native order created during the dispatch makes identity ambiguous. Orders
+    whose first event predates the interval are not this dispatch's orders.
+    ``summary`` is None for an inconsistent lifecycle (never linkable).
     """
     grouped = {}
     for row in rows:
         grouped.setdefault(str(row.get("order_id") or "").strip(), []).append(row)
-    candidates = []
+    created = []
     for order_id, events in grouped.items():
-        clean = all(_utc_aware(event.get("nt_time")) >= start for event in events)
-        summary = _summarize_native_order(events) if clean else None
-        if summary is not None:
-            if _native_order_shape_matches(intent_row, summary):
-                candidates.append((order_id, summary))
-        elif any(
-            _native_order_shape_matches(intent_row, _summarize_native_order([event]))
-            for event in events
-        ):
-            candidates.append((order_id, None))
-    return candidates
+        times = [_utc_aware(event.get("nt_time")) for event in events]
+        if any(value is None for value in times):
+            created.append((order_id, None))  # unreadable lifecycle: fail closed
+            continue
+        if interval[0] <= min(times) <= interval[1]:
+            created.append((order_id, _summarize_native_order(events)))
+    return created
 
 
 def link_native_entry_rejections(cur, now=None):
@@ -1679,10 +1745,10 @@ def link_native_entry_rejections(cur, now=None):
     now = _utc_aware(now or datetime.now(timezone.utc))
     stats = {"examined": 0, "linked": 0, "already_linked": 0, "ambiguous": 0,
              "conflict": 0, "refused": 0, "no_candidate": 0}
-    window = timedelta(seconds=MATCH_WINDOW_SECONDS)
+    margin = timedelta(seconds=MATCH_WINDOW_SECONDS)
     cur.execute(NATIVE_REJECTION_LINK_INTENTS_SQL, {
         "now": now, "lookback_hours": NATIVE_REJECTION_LINK_LOOKBACK_HOURS,
-        "settle_seconds": MATCH_WINDOW_SECONDS + 30,
+        "settle_seconds": DISPATCH_ACCEPTANCE_GRACE_SECONDS + 30,
         "limit": NATIVE_REJECTION_LINK_BATCH_SIZE,
     })
     for intent_row in cur.fetchall():
@@ -1690,21 +1756,29 @@ def link_native_entry_rejections(cur, now=None):
         intent_id = intent_row["intent_id"]
         live_order_id = intent_row["live_order_id"]
         account = str(intent_row["source_account"] or "")
-        created_at = _utc_aware(intent_row["created_at"])
-        start, end = created_at - window, created_at + window
-        cur.execute(NATIVE_REJECTION_CANDIDATE_EVENTS_SQL, {"account": account, "start": start, "end": end})
-        candidates = _native_shape_candidates(intent_row, cur.fetchall(), start)
-        if not candidates:
+        interval = _dispatch_interval(intent_row)
+        if interval is None:
+            stats["refused"] += 1
+            continue
+        cur.execute(NATIVE_REJECTION_CANDIDATE_EVENTS_SQL, {
+            "account": account, "start": interval[0], "end": interval[1],
+        })
+        created = _native_orders_created_in_interval(cur.fetchall(), interval)
+        if not created:
             stats["no_candidate"] += 1
             continue
-        if len(candidates) != 1:
+        if len(created) != 1:
+            # Any other native order created during this dispatch on the
+            # account (any type/action/contract/OCO) breaks #1646 identity.
             stats["ambiguous"] += 1
             log.warning(
-                "native_rejection_link_ambiguous: intent_id=%s live_order_id=%s candidates=%s",
-                intent_id, live_order_id, sorted(order_id for order_id, _ in candidates),
+                "native_rejection_link_ambiguous: intent_id=%s live_order_id=%s "
+                "native_orders_in_dispatch_interval=%s",
+                intent_id, live_order_id, sorted(order_id for order_id, _ in created),
             )
             continue
-        native_order_id, summary = candidates[0]
+        native_order_id, summary = created[0]
+        start, end = interval[0] - margin, interval[1] + margin
         existing = str(intent_row.get("native_order_id") or "").strip()
         if existing:
             if existing == native_order_id:
@@ -1722,16 +1796,13 @@ def link_native_entry_rejections(cur, now=None):
             # a rejection link. A filled order belongs to the fill reconciler.
             stats["refused"] += 1
             continue
-        # Reverse uniqueness: the native order must be the shape candidate for
-        # exactly one source intent (in any state) on this account.
+        # Reverse uniqueness: the native order's creation must fall inside
+        # exactly one source intent's dispatch interval (any state/shape).
         cur.execute(NATIVE_REJECTION_INTENT_COMPETITORS_SQL, {
-            "account": account, "start": summary["first_seen"] - window,
-            "end": summary["first_seen"] + window,
+            "account": account, "first_seen": summary["first_seen"],
+            "grace_seconds": DISPATCH_ACCEPTANCE_GRACE_SECONDS,
         })
-        owners = sorted(
-            row["intent_id"] for row in cur.fetchall()
-            if _native_order_shape_matches({**row, "source_account": account}, summary)
-        )
+        owners = sorted(row["intent_id"] for row in cur.fetchall())
         if owners != [intent_id]:
             stats["ambiguous"] += 1
             log.warning(
@@ -1753,9 +1824,11 @@ def link_native_entry_rejections(cur, now=None):
             blockers = {
                 key: int(guard[key] or 0) for key in (
                     "native_executions", "window_executions", "other_source_orders",
-                    "seat_positions", "other_owners",
+                    "seat_positions", "other_owners", "other_seat_strategies",
                 ) if int(guard[key] or 0)
             }
+            if int(guard["own_seat_mapping"] or 0) != 1:
+                blockers["seat_not_owned_by_intent_strategy"] = 1
         if blockers:
             stats["refused"] += 1
             log.warning(
