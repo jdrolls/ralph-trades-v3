@@ -9,6 +9,9 @@
 #
 # Portable: macOS has no `timeout`/`flock` (Linux-only) — both stubbed.
 set -uo pipefail
+# Issue #2104: notify.sh defaults to RALPH_TELEGRAM_MODE=off (no Telegram send);
+# this harness asserts on Telegram sends, so it runs in `all` mode.
+export RALPH_TELEGRAM_MODE=all
 THIS_DIR="$(cd "$(dirname "$0")" && pwd)"
 WRAPPER="$THIS_DIR/session-grid-score-wrapper.sh"
 PASS=0; FAIL=0

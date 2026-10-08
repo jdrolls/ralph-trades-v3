@@ -15,6 +15,9 @@
 # that a dropped alert hides a real failure.
 
 set -uo pipefail
+# Issue #2104: notify.sh defaults to RALPH_TELEGRAM_MODE=off (no Telegram send);
+# this harness asserts on Telegram sends, so it runs in `all` mode.
+export RALPH_TELEGRAM_MODE=all
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 SCRIPT="$ROOT_DIR/scripts/ralph-live-heartbeat.sh"

@@ -22,6 +22,7 @@ from src.live._alert_audit import (
     SOURCE_RISK,
     record_fire,
 )
+from src.live._telegram_gate import suppress_if_gated
 
 log = logging.getLogger(__name__)
 
@@ -67,6 +68,11 @@ def _post_unloaded_persistent_telegram(
             f"(real_balance_telemetry_missing_persistent). Configured entries "
             "continue; check the balance-refresh pipeline. (#2022)"
         )
+        if suppress_if_gated(
+            "unloaded_persistent", str(strategy_id), severity=SEVERITY_CRITICAL,
+            source=SOURCE_RISK, message=msg, loop=loop,
+        ):
+            return
         response = requests.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
             json={"chat_id": chat_id, "text": msg}, timeout=10,

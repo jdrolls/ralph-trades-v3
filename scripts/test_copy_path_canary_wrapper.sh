@@ -23,6 +23,9 @@
 #  16. SYSTEM-CRITICAL on attempt 1 is never retried and wins escalation (#1875)
 #  17. exit 124 is never retried — a timeout may strand a position (#1875)
 set -uo pipefail
+# Issue #2104: notify.sh defaults to RALPH_TELEGRAM_MODE=off (no Telegram send);
+# this harness asserts on Telegram sends, so it runs in `all` mode.
+export RALPH_TELEGRAM_MODE=all
 
 WRAPPER="$(cd "$(dirname "$0")" && pwd)/copy-path-canary-wrapper.sh"
 PASS=0

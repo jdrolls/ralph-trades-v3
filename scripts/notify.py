@@ -7,7 +7,6 @@ import hashlib
 import json
 import logging
 import os
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -26,7 +25,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from alert_envelope import (  # noqa: E402
     build_alert_envelope,
     parse_alert_envelope,
-    serialize_alert_envelope,
+    serialize_alert_envelope,  # noqa: F401 - re-exported for callers and tests
 )
 from notification_policy import DeliveryAction, Severity, decide_delivery  # noqa: E402
 
@@ -190,6 +189,32 @@ def should_fire(alert_type: str, subject_id: str, window_minutes: int) -> bool:
         return True
 
 
+TELEGRAM_MODE_ENV = "RALPH_TELEGRAM_MODE"
+TELEGRAM_MODES = ("off", "critical", "all")
+
+
+def telegram_mode() -> str:
+    """Return the Telegram delivery mode (issue #2104).
+
+    ``RALPH_TELEGRAM_MODE`` = ``off`` | ``critical`` | ``all``, case-insensitive
+    and whitespace-trimmed. Unset, empty, or unrecognized means ``off``: the
+    owner does not read Telegram, so silence is the default and a typo fails
+    quiet rather than re-enabling the firehose.
+    """
+    raw = os.environ.get(TELEGRAM_MODE_ENV, "").strip().lower()
+    return raw if raw in TELEGRAM_MODES else "off"
+
+
+def telegram_allowed(severity: Severity | str) -> bool:
+    """True when the current mode permits a Telegram send at ``severity``."""
+    mode = telegram_mode()
+    if mode == "all":
+        return True
+    if mode == "critical":
+        return _severity_text(severity) == Severity.CRITICAL.value
+    return False
+
+
 def send_telegram(
     message: str,
     *,
@@ -197,7 +222,15 @@ def send_telegram(
     disable_web_page_preview: bool = False,
     timeout: int = 15,
 ) -> bool:
-    """Send one Telegram message, returning false for every transport failure."""
+    """Send one Telegram message, returning false for every transport failure.
+
+    This low-level transport has no severity, so it honors only the binary part
+    of the #2104 switch: it refuses to send under ``RALPH_TELEGRAM_MODE=off``.
+    ``notify()`` applies the severity-aware ``critical`` gate before calling it.
+    """
+    if telegram_mode() == "off":
+        log.info("Telegram delivery off by RALPH_TELEGRAM_MODE — alert NOT sent")
+        return False
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
     if not token or not chat_id:
@@ -281,44 +314,6 @@ def _append_alert_fire(**row: Any) -> bool:
         return False
 
 
-def _send_buzz_alert(
-    message: str,
-    *,
-    source: str,
-    severity: str,
-    subject: str,
-    envelope_json: str,
-) -> None:
-    """Best-effort secondary delivery; no sink failure may affect Telegram."""
-    try:
-        result = subprocess.run(
-            [
-                "/bin/sh",
-                str(SCRIPTS_DIR / "buzz_alert.sh"),
-                "--source",
-                source,
-                "--severity",
-                severity,
-                "--subject",
-                subject,
-                "--envelope",
-                envelope_json,
-            ],
-            input=message,
-            text=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=20,
-            check=False,
-        )
-        if result.returncode != 0:
-            log.warning("Buzz alert sink failed: exit=%s", result.returncode)
-    except Exception as exc:
-        # OSError (missing script), TimeoutExpired, and a monkeypatched runner
-        # all remain isolated from this notification's existing return contract.
-        log.warning("Buzz alert sink failed: %s", exc)
-
-
 def notify(
     alert_type: str,
     subject_id: str,
@@ -372,20 +367,29 @@ def notify(
         source=source,
         details=effective_payload,
     )
-    # The envelope is the persisted payload shared by Buzz and alert_fires, so
-    # the classification rides with it everywhere (#1781).
+    # The envelope is the persisted alert_fires payload, so the classification
+    # rides with it (#1781).
     envelope["outcome"] = outcome
     delivered = False
-    # Preserve Telegram's existing dedup scope (immediate alerts only), while
-    # retaining the result for Buzz so a suppressed alert cannot reach either
-    # delivery surface. Non-immediate policy actions still publish to Buzz: it is
-    # a durable, non-push log rather than a phone-notification transport.
+    # Switch-suppressed sends report success to the caller (see below).
+    mode_suppressed = False
+    # Dedup applies to immediate alerts only, as before.
     fire_now = True
     if effective_action is DeliveryAction.IMMEDIATE:
         if dedup_minutes is not None:
             fire_now = should_fire(alert_type, subject_id, dedup_minutes)
         if fire_now and not dry_run:
-            if suppress_telegram:
+            if not telegram_allowed(severity_text):
+                # Issue #2104: the owner-level delivery switch. Still audited —
+                # delivered=false, action=drop, reason in the payload — and
+                # reported as success so callers that raise/exit on an
+                # undelivered alert do not start failing because Telegram is muted.
+                mode = telegram_mode()
+                log.info("Telegram delivery off by RALPH_TELEGRAM_MODE=%s: %s", mode, alert_type)
+                envelope["telegram_suppressed"] = f"mode={mode}"
+                effective_action = DeliveryAction.DROP
+                mode_suppressed = True
+            elif suppress_telegram:
                 log.warning("Telegram delivery explicitly suppressed: %s", alert_type)
             else:
                 _load_telegram_environment()
@@ -401,20 +405,6 @@ def notify(
                         timeout=timeout,
                     )
 
-    if fire_now and not dry_run:
-        try:
-            _send_buzz_alert(
-                message,
-                source=source,
-                severity=severity_text,
-                subject=subject_id,
-                envelope_json=serialize_alert_envelope(envelope),
-            )
-        except Exception as exc:
-            # Keep notify() fail-open even if this helper is replaced by a caller
-            # or test double that does not preserve its own best-effort contract.
-            log.warning("Buzz alert sink invocation failed: %s", exc)
-
     _append_alert_fire(
         alert_type=alert_type,
         subject_id=subject_id,
@@ -426,7 +416,7 @@ def notify(
         payload=envelope,
         outcome=outcome,
     )
-    return delivered
+    return delivered or mode_suppressed
 
 
 def _parse_payload(raw: str | None) -> dict | None:
@@ -490,6 +480,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--log-only", action="store_true")
     parser.add_argument("--delivered", type=_parse_bool)
     parser.add_argument(
+        "--telegram-suppressed",
+        help="--log-only: reason Telegram was suppressed by RALPH_TELEGRAM_MODE (#2104)",
+    )
+    parser.add_argument(
         "--delivery-action",
         choices=[action.value for action in DeliveryAction],
     )
@@ -519,6 +513,8 @@ def main(argv: list[str] | None = None) -> int:
                 details=args.payload,
             )
         envelope["outcome"] = args.outcome
+        if args.telegram_suppressed:
+            envelope["telegram_suppressed"] = args.telegram_suppressed
         written = _append_alert_fire(
             alert_type=args.alert_type,
             subject_id=args.subject_id,

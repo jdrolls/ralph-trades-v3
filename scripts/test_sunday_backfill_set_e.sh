@@ -20,6 +20,9 @@
 # Exit: 0 on PASS, non-zero on any FAIL. Designed for CI consumption.
 
 set -uo pipefail  # NB: NOT `set -e` — we want to surface assertion failures explicitly.
+# Issue #2104: notify.sh defaults to RALPH_TELEGRAM_MODE=off (no Telegram send);
+# this harness asserts on Telegram sends, so it runs in `all` mode.
+export RALPH_TELEGRAM_MODE=all
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WRAPPER="$SCRIPT_DIR/sunday-ibkr-backfill.sh"

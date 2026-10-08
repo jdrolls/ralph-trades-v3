@@ -15,6 +15,9 @@
 # No network, no real hosts. Run: bash scripts/__tests__/pull_nt_csv_from_windows.test.sh
 
 set -uo pipefail
+# Issue #2104: notify.sh defaults to RALPH_TELEGRAM_MODE=off (no Telegram send);
+# this harness asserts on Telegram sends, so it runs in `all` mode.
+export RALPH_TELEGRAM_MODE=all
 
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET="$SCRIPT_DIR/pull_nt_csv_from_windows.sh"

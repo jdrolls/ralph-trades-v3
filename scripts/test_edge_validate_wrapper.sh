@@ -13,6 +13,9 @@
 #
 # Run: bash scripts/test_edge_validate_wrapper.sh   (exit 0 = PASS)
 set -uo pipefail
+# Issue #2104: notify.sh defaults to RALPH_TELEGRAM_MODE=off (no Telegram send);
+# this harness asserts on Telegram sends, so it runs in `all` mode.
+export RALPH_TELEGRAM_MODE=all
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WRAPPER="$SCRIPT_DIR/edge-validate-wrapper.sh"

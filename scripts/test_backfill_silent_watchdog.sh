@@ -5,6 +5,9 @@
 # DECISION step runs the real scripts/cache_watchdog_decide.py, so every band, escalation
 # and re-alert assertion below exercises production logic rather than a mock of it.
 set -uo pipefail
+# Issue #2104: notify.sh defaults to RALPH_TELEGRAM_MODE=off (no Telegram send);
+# this harness asserts on Telegram sends, so it runs in `all` mode.
+export RALPH_TELEGRAM_MODE=all
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WATCHDOG="$SCRIPT_DIR/backfill_silent_watchdog.sh"

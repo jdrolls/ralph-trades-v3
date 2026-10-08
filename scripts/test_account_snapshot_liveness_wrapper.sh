@@ -4,6 +4,9 @@
 # network is used. It also executes the monitor's pure peer-gate helper with the
 # real local Python interpreter to prove whole-host stale suppression offline.
 set -uo pipefail
+# Issue #2104: notify.sh defaults to RALPH_TELEGRAM_MODE=off (no Telegram send);
+# this harness asserts on Telegram sends, so it runs in `all` mode.
+export RALPH_TELEGRAM_MODE=all
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WRAPPER="$SCRIPT_DIR/account-snapshot-liveness-wrapper.sh"

@@ -2,10 +2,8 @@ from __future__ import annotations
 
 import importlib
 import os
-import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -83,33 +81,6 @@ def test_explicit_telegram_suppression_still_audits_undelivered_attempt(monkeypa
     assert rows[0]["delivery_action"] == "immediate"
 
 
-def test_buzz_and_alert_fires_share_the_same_envelope(monkeypatch):
-    rows = []
-    buzz_calls = []
-    monkeypatch.setattr(notify_module, "write_alert_fire", lambda **kwargs: rows.append(kwargs))
-    monkeypatch.setattr(notify_module, "send_telegram", lambda *args, **kwargs: True)
-    monkeypatch.setattr(
-        notify_module,
-        "_send_buzz_alert",
-        lambda message, **kwargs: buzz_calls.append((message, kwargs)),
-    )
-
-    notify_module.notify(
-        "copier_gap",
-        "seat-1",
-        "CRITICAL",
-        "body",
-        source="watchdog",
-        payload={"follower": "A1"},
-    )
-
-    assert len(rows) == 1
-    assert len(buzz_calls) == 1
-    buzz_envelope = notify_module.parse_alert_envelope(buzz_calls[0][1]["envelope_json"])
-    assert rows[0]["payload"] == buzz_envelope
-    assert rows[0]["payload"]["details"]["follower"] == "A1"
-
-
 def test_advisory_policy_does_not_suppress(monkeypatch):
     rows = []
     monkeypatch.setattr(notify_module, "write_alert_fire", lambda **kwargs: rows.append(kwargs))
@@ -128,67 +99,6 @@ def test_message_text_is_unmodified(monkeypatch):
 
     assert notify_module.notify("message", "subject", "CRITICAL", message, source="test") is True
     assert messages == [message]
-
-
-def test_buzz_sink_respects_delivery_and_dry_run_boundaries(monkeypatch):
-    buzz_calls = []
-    monkeypatch.setattr(notify_module, "write_alert_fire", lambda **kwargs: None)
-    monkeypatch.setattr(notify_module, "send_telegram", lambda *args, **kwargs: True)
-    monkeypatch.setattr(
-        notify_module,
-        "_send_buzz_alert",
-        lambda message, **kwargs: buzz_calls.append((message, kwargs)),
-    )
-
-    assert notify_module.notify("normal", "subject", "CRITICAL", "body", source="test") is True
-    assert len(buzz_calls) == 1
-    buzz_message, buzz_kwargs = buzz_calls[0]
-    assert buzz_message == "body"
-    assert buzz_kwargs["source"] == "test"
-    assert buzz_kwargs["severity"] == "CRITICAL"
-    assert buzz_kwargs["subject"] == "subject"
-    envelope = notify_module.parse_alert_envelope(buzz_kwargs["envelope_json"])
-    assert envelope["alert_type"] == "normal"
-    assert envelope["mode"] == "monitoring_only"
-
-    buzz_calls.clear()
-    assert notify_module.notify("dry", "subject", "CRITICAL", "body", source="test", dry_run=True) is False
-    assert buzz_calls == []
-
-    monkeypatch.setattr(notify_module, "should_fire", lambda *args: False)
-    assert notify_module.notify("dedup", "subject", "CRITICAL", "body", source="test", dedup_minutes=5) is False
-    assert buzz_calls == []
-
-    batch = SimpleNamespace(action=notify_module.DeliveryAction.BATCH, reason="durable log")
-    assert notify_module.notify(
-        "batch", "subject", "INFO", "body", source="test", enforce_policy=True, decision=batch
-    ) is False
-    assert len(buzz_calls) == 1
-    assert buzz_calls[0][0] == "body"
-    assert buzz_calls[0][1]["severity"] == "INFO"
-    assert notify_module.parse_alert_envelope(buzz_calls[0][1]["envelope_json"])["alert_type"] == "batch"
-
-
-def test_buzz_sink_failures_do_not_change_notify_return(monkeypatch):
-    monkeypatch.setattr(notify_module, "write_alert_fire", lambda **kwargs: None)
-    monkeypatch.setattr(notify_module, "send_telegram", lambda *args, **kwargs: True)
-
-    # A real non-zero subprocess result is swallowed by the helper.
-    monkeypatch.setattr(
-        notify_module.subprocess,
-        "run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], returncode=7),
-    )
-    assert notify_module.notify("nonzero", "subject", "CRITICAL", "body", source="test") is True
-
-    # notify() also protects its historical return contract if the helper itself
-    # is replaced by a runner that raises unexpectedly.
-    monkeypatch.setattr(
-        notify_module,
-        "_send_buzz_alert",
-        lambda *args, **kwargs: (_ for _ in ()).throw(OSError("missing sink")),
-    )
-    assert notify_module.notify("raises", "subject", "CRITICAL", "body", source="test") is True
 
 
 # The autouse fixture above stubs the dotenv fallback out, so hold a reference to
@@ -275,14 +185,8 @@ def test_default_outcome_is_actionable_in_the_audit_row(monkeypatch):
 
 def test_explicit_outcome_is_persisted_in_row_and_envelope(monkeypatch):
     rows = []
-    buzz_calls = []
     monkeypatch.setattr(notify_module, "write_alert_fire", lambda **kwargs: rows.append(kwargs))
     monkeypatch.setattr(notify_module, "send_telegram", lambda *args, **kwargs: True)
-    monkeypatch.setattr(
-        notify_module,
-        "_send_buzz_alert",
-        lambda message, **kwargs: buzz_calls.append(kwargs),
-    )
 
     assert (
         notify_module.notify(
@@ -293,11 +197,9 @@ def test_explicit_outcome_is_persisted_in_row_and_envelope(monkeypatch):
     )
 
     assert rows[0]["outcome"] == "lifecycle_success"
-    # The envelope is the payload persisted on the row AND handed to Buzz, so
-    # the classification must ride in both copies.
+    # The envelope is the payload persisted on the row, so the classification
+    # must ride in it too.
     assert rows[0]["payload"]["outcome"] == "lifecycle_success"
-    buzz_envelope = notify_module.parse_alert_envelope(buzz_calls[0]["envelope_json"])
-    assert buzz_envelope["outcome"] == "lifecycle_success"
 
 
 def test_invalid_outcome_fails_loud(monkeypatch):
@@ -381,3 +283,127 @@ def test_log_only_supplied_envelope_gets_outcome_stamped(monkeypatch):
     assert rc == 0
     assert rows[0]["outcome"] == "lifecycle_resolved"
     assert rows[0]["payload"]["outcome"] == "lifecycle_resolved"
+
+
+# --- issue #2104: RALPH_TELEGRAM_MODE delivery switch -------------------------
+
+
+def _record(monkeypatch):
+    rows, sent = [], []
+    monkeypatch.setattr(notify_module, "write_alert_fire", lambda **kwargs: rows.append(kwargs) or True)
+    monkeypatch.setattr(
+        notify_module, "send_telegram", lambda message, **kwargs: sent.append(message) or True
+    )
+    return rows, sent
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        (None, "off"),
+        ("", "off"),
+        ("   ", "off"),
+        ("off", "off"),
+        ("critical", "critical"),
+        (" CRITICAL \n", "critical"),
+        ("All", "all"),
+        ("yes", "off"),
+        ("1", "off"),
+        ("crit", "off"),
+    ],
+)
+def test_telegram_mode_parsing(monkeypatch, raw, expected):
+    if raw is None:
+        monkeypatch.delenv("RALPH_TELEGRAM_MODE", raising=False)
+    else:
+        monkeypatch.setenv("RALPH_TELEGRAM_MODE", raw)
+    assert notify_module.telegram_mode() == expected
+
+
+def test_default_unset_mode_sends_nothing_but_audits(monkeypatch):
+    monkeypatch.delenv("RALPH_TELEGRAM_MODE", raising=False)
+    rows, sent = _record(monkeypatch)
+
+    # Suppressed is success for the caller: no exception, truthy return.
+    assert notify_module.notify("x", "s", "CRITICAL", "body", source="test") is True
+
+    assert sent == []
+    assert len(rows) == 1
+    assert rows[0]["delivered"] is False
+    assert rows[0]["delivery_action"] == notify_module.DeliveryAction.DROP.value
+    assert rows[0]["payload"]["telegram_suppressed"] == "mode=off"
+
+
+def test_garbage_mode_is_off(monkeypatch):
+    monkeypatch.setenv("RALPH_TELEGRAM_MODE", "loud-please")
+    rows, sent = _record(monkeypatch)
+
+    assert notify_module.notify("x", "s", "CRITICAL", "body", source="test") is True
+    assert sent == []
+    assert rows[0]["delivered"] is False
+    assert rows[0]["payload"]["telegram_suppressed"] == "mode=off"
+
+
+def test_critical_mode_sends_only_critical(monkeypatch):
+    monkeypatch.setenv("RALPH_TELEGRAM_MODE", "critical")
+    rows, sent = _record(monkeypatch)
+
+    assert notify_module.notify("crit", "s", "CRITICAL", "page me", source="test") is True
+    assert notify_module.notify("warn", "s", "WARNING", "not me", source="test") is True
+    assert notify_module.notify("info", "s", "info", "nor me", source="test") is True
+
+    assert sent == ["page me"]
+    assert [row["delivered"] for row in rows] == [True, False, False]
+    assert [row["delivery_action"] for row in rows] == ["immediate", "drop", "drop"]
+    assert "telegram_suppressed" not in rows[0]["payload"]
+    assert rows[1]["payload"]["telegram_suppressed"] == "mode=critical"
+
+
+def test_all_mode_sends_every_severity(monkeypatch):
+    monkeypatch.setenv("RALPH_TELEGRAM_MODE", "ALL")
+    rows, sent = _record(monkeypatch)
+
+    assert notify_module.notify("warn", "s", "WARNING", "w", source="test") is True
+    assert notify_module.notify("info", "s", "INFO", "i", source="test") is True
+    assert sent == ["w", "i"]
+    assert all(row["delivered"] is True for row in rows)
+    assert all("telegram_suppressed" not in row["payload"] for row in rows)
+
+
+def test_off_mode_cli_exit_is_success(monkeypatch):
+    monkeypatch.delenv("RALPH_TELEGRAM_MODE", raising=False)
+    rows, sent = _record(monkeypatch)
+
+    rc = notify_module.main(
+        ["--type", "t", "--subject", "s", "--severity", "WARNING", "--source", "test", "--message", "m"]
+    )
+
+    assert rc == 0
+    assert sent == []
+    assert rows[0]["delivered"] is False
+
+
+def test_send_telegram_transport_refuses_when_off(monkeypatch):
+    monkeypatch.delenv("RALPH_TELEGRAM_MODE", raising=False)
+    opened = []
+    monkeypatch.setattr(notify_module.urlrequest, "urlopen", lambda *a, **k: opened.append(a))
+
+    assert notify_module.send_telegram("m") is False
+    assert opened == []
+
+
+def test_log_only_records_telegram_suppressed_reason(monkeypatch):
+    rows = []
+    monkeypatch.setattr(notify_module, "write_alert_fire", lambda **kwargs: rows.append(kwargs) or True)
+
+    rc = notify_module.main(
+        [
+            "--type", "t", "--subject", "s", "--severity", "WARNING", "--source", "test",
+            "--message", "m", "--log-only", "--delivered", "false", "--delivery-action", "drop",
+            "--telegram-suppressed", "mode=off",
+        ]
+    )
+
+    assert rc == 0
+    assert rows[0]["delivery_action"] == "drop"
+    assert rows[0]["payload"]["telegram_suppressed"] == "mode=off"
