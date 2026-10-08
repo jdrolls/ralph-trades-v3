@@ -9,6 +9,10 @@ Type=oneshot
 # in a --user unit (it fails the supplementary-groups syscall, status=216/GROUP).
 # Paths target ralph-live's checkout (/home/ubuntu/live/ralph-trades-v3) — the box
 # that runs this watchdog. Reads DB + Telegram creds from engine/.env.
+# Manifest box `live` since #2107: it had shipped inert (`none`) on the theory
+# that the sweep alerts on its own, but the sweep's alerting cannot fire when its
+# ExecStartPre source fence refuses — scoring then went dark for three weeks
+# unpaged. This consumer-side freshness check is the independent backstop.
 WorkingDirectory=%h/live/ralph-trades-v3
 EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
 ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/firm_score_staleness_watchdog.sh

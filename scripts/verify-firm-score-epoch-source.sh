@@ -1,6 +1,11 @@
 #!/bin/bash
 # Refuse to run an epoch-pinned scorer when its deployed producer tree differs
 # from the source revision recorded by that immutable epoch.
+#
+# Since #2107 the nightly unit points this at the dedicated pinned worktree that
+# scripts/ensure-firm-score-producer-tree.sh maintains, never at the git-pull
+# deploy checkout. Untracked files under the producer paths are rejected too:
+# `git diff` cannot see them, yet a stray engine/src module is importable code.
 set -euo pipefail
 
 EXPECTED_REVISION="${1:-}"
@@ -26,5 +31,12 @@ PRODUCER_PATHS=(
 
 if ! git -C "${REPO}" diff --quiet "${EXPECTED_REVISION}" -- "${PRODUCER_PATHS[@]}"; then
     echo "firm-score source fence: deployed producer tree differs from epoch revision" >&2
+    exit 1
+fi
+
+UNTRACKED="$(git -C "${REPO}" ls-files --others --exclude-standard -- "${PRODUCER_PATHS[@]}")"
+if [[ -n "${UNTRACKED}" ]]; then
+    echo "firm-score source fence: untracked files in producer tree:" >&2
+    printf '%s\n' "${UNTRACKED}" | sed 's/^/  /' >&2
     exit 1
 fi

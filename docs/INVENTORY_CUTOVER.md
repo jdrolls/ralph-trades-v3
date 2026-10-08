@@ -248,6 +248,42 @@ A failed preflight, missing view, changed assignment hash, unresolved priority r
 or service-state mismatch aborts activation. Store commands, exit codes, row counts,
 epoch states, and hashes in the cutover artifact directory.
 
+## Pinned producer tree and repin
+
+Every row in an epoch must come from exactly the epoch's `source_revision`, so
+the nightly `ralph-firm-score.service` on ralph-discovery never runs from the
+git-pull checkout. It runs from a detached worktree at
+`~/ralph-worktrees/firm-score-producer` pinned at that revision (issue #2107,
+gotcha #124). Main keeps deploying engine changes underneath it without tripping
+the source fence.
+
+Two `ExecStartPre=` steps guard each run:
+
+1. `scripts/ensure-firm-score-producer-tree.sh <rev> <primary> <producer>`
+   creates the worktree, or repins it in place when it is clean. It refuses a
+   dirty or foreign tree. It symlinks `engine/{.venv,data,.env}` to the primary
+   checkout. It also refuses when `engine/pyproject.toml` or
+   `engine/requirements.lock` in the primary differ from `<rev>`, because the
+   shared venv would then not match the epoch.
+2. `scripts/verify-firm-score-epoch-source.sh <rev> <producer>` fences that tree.
+   It checks tracked diffs and untracked producer files.
+
+`ExecStopPost=` pages through `notify-unit-failure.sh` on any failure, including
+a refusal from either guard.
+
+**Repin step** (only after the new epoch is activated by this procedure):
+
+1. Stop `ralph-firm-score.timer` so no sweep is running while the tree moves.
+2. In `scripts/systemd/ralph-firm-score.service`, replace the 40-hex revision in
+   all three places: both `ExecStartPre=` lines and `RALPH_CODE_REVISION=`.
+   Change `--target-epoch` to the new epoch key at the same time.
+   `scripts/__tests__/ensure_firm_score_producer_tree.test.sh` fails if these
+   disagree.
+3. Merge and deploy the change, then start the timer again. The next run repins
+   the clean worktree to the new revision.
+4. If the ensure script reports dependency drift, the new epoch needs its own
+   venv; a shared venv is not enough. Build that venv before the producer can run.
+
 ## Rollback
 
 The schema migration captures `winner_firm_scores_pre_1899` exactly once, before
