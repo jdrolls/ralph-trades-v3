@@ -165,6 +165,18 @@ def test_repair_lane_reselects_uncertain_rows_for_durable_re_evaluation():
     assert "ei.native_order_id" in sql
 
 
+def test_repair_lane_cannot_be_starved_by_unpersistable_or_unlinked_rows():
+    # Prod 2026-10-08: 28 Discarded + 2 Filled + 37 older Uncertain rows filled
+    # the 20-row oldest-first repair batch, so newly linked rejections were
+    # never re-evaluated. Unwritable statuses are excluded and linked rows lead.
+    sql = finality._INTENTS_SQL
+    repair = sql[sql.index("repair AS ("):sql.index("SELECT id, live_order_id", sql.index("repair AS ("))]
+    assert "status IN ('Sent', 'Pending', 'PartiallyFilled', 'Uncertain', 'Filled', 'Rejected')" in repair
+    assert "Discarded" not in repair.split("ORDER BY")[0].replace("e.g. Discarded", "")
+    order = repair.split("ORDER BY", 1)[1]
+    assert order.index("native_order_id") < order.index("status IN ('Filled', 'Rejected')") < order.index("created_at ASC")
+
+
 # ---------------------------------------------------------------------------
 # A. reconciler linker — pure admission rules
 # ---------------------------------------------------------------------------

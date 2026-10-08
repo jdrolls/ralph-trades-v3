@@ -500,10 +500,19 @@ WITH accepted_intents AS (
      ORDER BY created_at DESC, id DESC
      LIMIT %s
 ), repair AS (
+    -- #2113: the repair lane must not starve. Only live statuses that
+    -- _persist_outcome can ever write (eligible + matching terminal) are
+    -- admitted, so permanently unpersistable rows (e.g. Discarded) cannot pin
+    -- the bounded batch. Rows carrying a durable native_order_id link are
+    -- served first because they are the ones that can actually terminalize;
+    -- then non-terminal live rows; oldest first within each tier.
     SELECT *, 1 AS repair_lane
       FROM accepted_intents
-     WHERE status = 'Uncertain' OR finality_state IN ('uncertain', 'ambiguous')
-     ORDER BY created_at ASC, id ASC
+     WHERE (status = 'Uncertain' OR finality_state IN ('uncertain', 'ambiguous'))
+       AND status IN ('Sent', 'Pending', 'PartiallyFilled', 'Uncertain', 'Filled', 'Rejected')
+     ORDER BY (NULLIF(BTRIM(native_order_id), '') IS NULL) ASC,
+              (status IN ('Filled', 'Rejected')) ASC,
+              created_at ASC, id ASC
      LIMIT %s
 )
 SELECT id, live_order_id, source_account, canonical_contract, requested_action,
