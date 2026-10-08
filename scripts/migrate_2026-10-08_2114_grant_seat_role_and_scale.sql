@@ -303,6 +303,17 @@ BEGIN
     IF v_open_position THEN
         RAISE EXCEPTION 'scale_live_strategy refused — seat has an open live_positions row';
     END IF;
+    -- Lock every current account before status filtering so account edits serialize.
+    -- An account concurrently re-pointed INTO this seat remains a phantom not covered by
+    -- row locks; that residual is acceptable because scaling is a manual operator step.
+    PERFORM 1 FROM prop_farm_accounts pfa
+     WHERE pfa.sim_account_id = v_strategy.sim_account_id
+     ORDER BY pfa.id FOR UPDATE;
+    PERFORM 1 FROM firm_contract_limits fcl
+      JOIN prop_farm_accounts pfa ON fcl.firm = lower(pfa.firm)
+                                  AND fcl.account_size = pfa.account_size
+     WHERE pfa.sim_account_id = v_strategy.sim_account_id
+     FOR SHARE OF fcl;
     SELECT array_agg(pfa.id ORDER BY pfa.id), MIN(
         CASE WHEN lower(pfa.status) LIKE 'pa%' OR lower(pfa.status) IN ('funded', 'live', 'payout_received')
              THEN fcl.pa_max_contracts ELSE fcl.eval_max_contracts END)

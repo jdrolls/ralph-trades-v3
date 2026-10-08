@@ -337,9 +337,9 @@ ok "#2114 re-apply preserves firm-contract-limit seed count"
 
 # #2114 — provenance is based on the source seat, not the mutable row role.
 psql_db >/dev/null <<'SQL' || die "#2114 setup"
-INSERT INTO sim_accounts(id,name,role) VALUES (300,'bench-promoted','bench'),(301,'not-bench','copy_master'),(302,'bulenox-pa','copy_master'),(303,'bulenox-eval','copy_master'),(304,'unmapped','copy_master'),(305,'missing-limit','copy_master');
+INSERT INTO sim_accounts(id,name,role) VALUES (300,'bench-promoted','bench'),(301,'not-bench','copy_master'),(302,'bulenox-pa','copy_master'),(303,'bulenox-eval','copy_master'),(304,'unmapped','copy_master'),(305,'missing-limit','copy_master'),(306,'apex-eval','copy_master'),(307,'apex-pa','copy_master');
 INSERT INTO prop_farm_accounts(sim_account_id,status,firm,account_size) VALUES
- (302,'pa_active','bulenox',50000),(303,'eval','bulenox',50000),(305,'eval','unknown',50000);
+ (302,'pa_active','bulenox',50000),(303,'eval','bulenox',50000),(305,'eval','unknown',50000),(306,'eval','apex',50000),(307,'pa_active','apex',50000);
 INSERT INTO winners(id,name,instrument_id,parameters,strategy_type_id,edge_status) VALUES
  ('cccccccc-cccc-cccc-cccc-cccccccccccc','W12','ES','{"sl_ticks":10}','orb','edge_validated'),
  ('dddddddd-dddd-dddd-dddd-dddddddddddd','W13','ES','{"sl_ticks":10}','orb','edge_validated');
@@ -357,6 +357,31 @@ DO $$ DECLARE r record; BEGIN
 END $$;
 SQL
 ok "#2114 grant accepts promoted row on bench seat and refuses bench-role row on non-bench seat"
+
+# Guard-specific refusal helper: every rejected scale must leave both state and audit unchanged.
+psql_db >/dev/null <<'SQL' || die "#2114 refusal assertion helper"
+CREATE OR REPLACE FUNCTION assert_scale_refusal(p_id int, p_size numeric, p_actor text, p_reason text, p_fragment text, p_case text)
+RETURNS void AS $$
+DECLARE v_size numeric; v_events int;
+BEGIN
+  SELECT contract_size INTO v_size FROM live_strategies WHERE id=p_id;
+  SELECT count(*) INTO v_events FROM live_strategy_scale_events;
+  BEGIN
+    PERFORM * FROM scale_live_strategy(p_id,p_size,p_actor,p_reason);
+    RAISE EXCEPTION 'unexpected success: %', p_case;
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLERRM NOT LIKE '%' || p_fragment || '%' THEN RAISE; END IF;
+  END;
+  IF (SELECT contract_size FROM live_strategies WHERE id=p_id) IS DISTINCT FROM v_size THEN
+    RAISE EXCEPTION 'refusal changed contract_size: %', p_case;
+  END IF;
+  IF (SELECT count(*) FROM live_strategy_scale_events) <> v_events THEN
+    RAISE EXCEPTION 'refusal wrote audit row: %', p_case;
+  END IF;
+END;
+$$ LANGUAGE plpgsql;
+SQL
+
 # AC replay: the grant is promoted by the existing guarded path, then scaled on PA.
 psql_db >/dev/null <<'SQL' || die "#2114 scale refusals and success"
 DO $$
@@ -366,37 +391,43 @@ BEGIN
  SELECT * INTO r FROM promote_live_strategy(ARRAY[v_id], 'cccccccc-cccc-cccc-cccc-cccccccccccc', 1, 'test');
  IF r.promoted IS DISTINCT FROM true THEN RAISE EXCEPTION 'AC replay promotion failed'; END IF;
  SELECT count(*) INTO before_events FROM live_strategy_scale_events;
- BEGIN PERFORM * FROM scale_live_strategy(v_id,2,' ','r'); EXCEPTION WHEN OTHERS THEN IF SQLERRM NOT LIKE 'scale_live_strategy refused%' THEN RAISE; END IF; END;
- BEGIN PERFORM * FROM scale_live_strategy(v_id,2,'a',' '); EXCEPTION WHEN OTHERS THEN IF SQLERRM NOT LIKE 'scale_live_strategy refused%' THEN RAISE; END IF; END;
- BEGIN PERFORM * FROM scale_live_strategy(v_id,1.5,'a','r'); EXCEPTION WHEN OTHERS THEN IF SQLERRM NOT LIKE 'scale_live_strategy refused%' THEN RAISE; END IF; END;
- BEGIN PERFORM * FROM scale_live_strategy(v_id,0,'a','r'); EXCEPTION WHEN OTHERS THEN IF SQLERRM NOT LIKE 'scale_live_strategy refused%' THEN RAISE; END IF; END;
- BEGIN PERFORM * FROM scale_live_strategy(v_id,-1,'a','r'); EXCEPTION WHEN OTHERS THEN IF SQLERRM NOT LIKE 'scale_live_strategy refused%' THEN RAISE; END IF; END;
- BEGIN PERFORM * FROM scale_live_strategy(v_id,1,'a','r'); EXCEPTION WHEN OTHERS THEN IF SQLERRM NOT LIKE 'scale_live_strategy refused%' THEN RAISE; END IF; END;
+ PERFORM assert_scale_refusal(v_id,2,' ','r','actor must be non-empty','blank actor');
+ PERFORM assert_scale_refusal(v_id,2,'a',' ','reason must be non-empty','blank reason');
+ PERFORM assert_scale_refusal(v_id,1.5,'a','r','positive whole number','fractional size');
+ PERFORM assert_scale_refusal(v_id,0,'a','r','positive whole number','zero size');
+ PERFORM assert_scale_refusal(v_id,-1,'a','r','positive whole number','negative size');
+ PERFORM assert_scale_refusal(v_id,1,'a','r','unchanged','unchanged size');
  UPDATE live_strategies SET current_position=1 WHERE id=v_id;
- BEGIN PERFORM * FROM scale_live_strategy(v_id,2,'a','r'); EXCEPTION WHEN OTHERS THEN IF SQLERRM NOT LIKE 'scale_live_strategy refused%' THEN RAISE; END IF; END;
+ PERFORM assert_scale_refusal(v_id,2,'a','r','current_position is not flat','non-flat position');
  UPDATE live_strategies SET current_position=0 WHERE id=v_id; INSERT INTO live_positions(live_strategy_id,closed_at) VALUES(v_id,NULL);
- BEGIN PERFORM * FROM scale_live_strategy(v_id,2,'a','r'); EXCEPTION WHEN OTHERS THEN IF SQLERRM NOT LIKE 'scale_live_strategy refused%' THEN RAISE; END IF; END;
+ PERFORM assert_scale_refusal(v_id,2,'a','r','open live_positions row','open position row');
  UPDATE live_positions SET closed_at=now() WHERE live_strategy_id=v_id;
  IF (SELECT count(*) FROM live_strategy_scale_events) <> before_events OR (SELECT contract_size FROM live_strategies WHERE id=v_id) <> 1 THEN RAISE EXCEPTION 'refusal mutated state'; END IF;
  SELECT * INTO r FROM scale_live_strategy(v_id,2,'tester','approved PA scale');
  IF r.new_contract_size<>2 OR (SELECT count(*) FROM live_strategy_scale_events)<>before_events+1 OR NOT EXISTS(SELECT 1 FROM live_strategies WHERE id=v_id AND contract_size=2 AND role='live' AND is_enabled=true AND execution_status='execution_verified') THEN RAISE EXCEPTION 'success did not preserve state/audit exactly once'; END IF;
- BEGIN PERFORM * FROM scale_live_strategy(v_id,7,'a','too high'); EXCEPTION WHEN OTHERS THEN IF SQLERRM NOT LIKE 'scale_live_strategy refused%' THEN RAISE; END IF; END;
+ PERFORM assert_scale_refusal(v_id,7,'a','too high','exceeds effective firm maximum','PA maximum');
 END $$;
 SQL
 ok "#2114 scale refuses unsafe inputs/positions and audits bounded PA success"
 # Explicit missing-account/eval-limit cases remain separate so each refusal leaves no audit row.
 psql_db >/dev/null <<'SQL' || die "#2114 remaining scale gates"
-DO $$ DECLARE u uuid:='eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee'; a int; b int; c int; BEGIN
+DO $$ DECLARE u uuid:='eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee'; a int; b int; c int; d int; e int; r record; BEGIN
  INSERT INTO winners(id,name,instrument_id,parameters,strategy_type_id,edge_status) VALUES(u,'W14','ES','{"sl_ticks":10}','orb','edge_validated');
  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status,execution_verified_at,contract_size) VALUES(u,304,'live',false,'execution_verified',now(),1) RETURNING id INTO a;
  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status,execution_verified_at,contract_size) VALUES(u,305,'live',false,'execution_verified',now(),1) RETURNING id INTO b;
  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status,execution_verified_at,contract_size) VALUES(u,303,'live',false,'execution_verified',now(),1) RETURNING id INTO c;
- BEGIN PERFORM * FROM scale_live_strategy(a,2,'a','r'); EXCEPTION WHEN OTHERS THEN IF SQLERRM NOT LIKE 'scale_live_strategy refused%' THEN RAISE; END IF; END;
- BEGIN PERFORM * FROM scale_live_strategy(b,2,'a','r'); EXCEPTION WHEN OTHERS THEN IF SQLERRM NOT LIKE 'scale_live_strategy refused%' THEN RAISE; END IF; END;
- BEGIN PERFORM * FROM scale_live_strategy(c,7,'a','r'); EXCEPTION WHEN OTHERS THEN IF SQLERRM NOT LIKE 'scale_live_strategy refused%' THEN RAISE; END IF; END;
- IF EXISTS(SELECT 1 FROM live_strategy_scale_events WHERE live_strategy_id IN(a,b,c)) THEN RAISE EXCEPTION 'failed scale wrote audit'; END IF;
+ INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status,execution_verified_at,contract_size) VALUES(u,306,'live',false,'execution_verified',now(),1) RETURNING id INTO d;
+ INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status,execution_verified_at,contract_size) VALUES(u,307,'live',false,'execution_verified',now(),1) RETURNING id INTO e;
+ PERFORM assert_scale_refusal(a,2,'a','r','no active prop account mapped','unmapped seat');
+ PERFORM assert_scale_refusal(b,2,'a','r','firm contract limit is missing','missing firm limit');
+ PERFORM assert_scale_refusal(c,7,'a','r','exceeds effective firm maximum','bulenox eval maximum');
+ SELECT * INTO r FROM scale_live_strategy(d,5,'a','Apex eval scale');
+ IF r.max_contracts <> 6 OR r.new_contract_size <> 5 THEN RAISE EXCEPTION 'Apex eval did not route to max 6'; END IF;
+ PERFORM assert_scale_refusal(e,5,'a','r','exceeds effective firm maximum','Apex PA max 4');
+ SELECT * INTO r FROM scale_live_strategy(e,4,'a','Apex PA scale');
+ IF r.max_contracts <> 4 OR r.new_contract_size <> 4 THEN RAISE EXCEPTION 'Apex PA did not route to max 4'; END IF;
 END $$;
 SQL
-ok "#2114 refuses unmapped, missing-limit, and eval-limit scaling"
+ok "#2114 refuses unmapped/missing-limit/eval scaling and routes Apex 50K eval/PA limits"
 
 echo "═══ ALL $PASS ASSERTIONS PASSED ═══"
