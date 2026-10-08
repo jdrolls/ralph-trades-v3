@@ -1260,3 +1260,21 @@ def test_post_session_flat_path_resolves_natively_rejected_entry(monkeypatch):
     assert harness.release_calls == 1
     assert pending not in harness._pending_orders
     assert harness.ct_trader.flatten_calls == []
+
+
+def test_fresh_unlinked_fill_on_continuous_intent_stays_pending_until_settlement():
+    """Prod 2026-10-08 18:34: once ZF.v.0 intents resolved, a healthy fresh fill
+    (not yet linked by the fill reconciler) was written Sent -> Uncertain
+    (native_fill_missing_durable_correlation). Before settlement it must stay
+    pending so the fill reconciler and executor book it normally."""
+    source = _intent(contract="ZF.v.0")
+    fill = finality._as_evidence({
+        "id": 50670, "account": ACCOUNT, "contract": "ZF DEC26", "side": "Short", "quantity": 1,
+        "occurred_at": CREATED + timedelta(seconds=2), "reason": None,
+        "decision_fingerprint": None, "native_order_id": "fresh-fill-order",
+    }, "fill")
+    assert finality._tuple_matches(source, fill)
+    early = finality.finality_for_intent(source, [fill], now=CREATED + timedelta(seconds=60))
+    assert (early.state, early.status) == ("pending", None)
+    late = finality.finality_for_intent(source, [fill], now=CREATED + timedelta(minutes=10))
+    assert (late.state, late.reason) == ("uncertain", "native_fill_missing_durable_correlation")
