@@ -143,7 +143,7 @@ def test_2092_distant_unreconciled_fill_is_never_bound_as_a_leg():
     assert findings and findings[0]["source_fill_pnl"] == 0.0
 
 
-def test_2092_unreconciled_label_cannot_masquerade_as_an_exact_link():
+def test_2092_pending_close_label_cannot_masquerade_as_an_exact_link():
     assert pma._copy_trade_source_fill_classification({"classification": UNRECONCILED})
     assert not pma._copy_trade_source_fill_classification(
         {"classification": UNRECONCILED, "matched_position_id": 22489}
@@ -151,9 +151,68 @@ def test_2092_unreconciled_label_cannot_masquerade_as_an_exact_link():
     assert not pma._copy_trade_source_fill_classification({"classification": None})
 
 
-def test_2092_loader_admits_only_never_reconciled_unlinked_rows():
+def test_2092_loader_admits_only_pending_native_close_orders():
     source = inspect.getsource(pma.load_copy_trade_parity_records)
     assert "classification IS NULL" in source
     assert "AND reconciled_at IS NULL" in source
     assert "AND matched_position_id IS NULL" in source
+    # Only a Filled NT "Close" order qualifies: it can never open a position,
+    # so an unrelated entry on the same account cannot stand in for an exit.
+    assert "FROM nt_order_events oe" in source
+    assert "oe.order_id = nt_executions.order_id" in source
+    assert "LOWER(BTRIM(COALESCE(oe.order_name, ''))) = 'close'" in source
     assert '"unreconciled": COPY_TRADE_UNRECONCILED_SOURCE_CLASSIFICATION' in source
+
+
+def test_2092_pending_close_fill_is_never_used_as_an_entry_leg():
+    """Entry leg missing from the ledger link: a Close fill must not fill the gap."""
+    positions, mirror_fills, _ = _strategy_561_2026_10_07(UNRECONCILED)
+    source_fills = [
+        _fill("SimCT-Tradeify-3", "M2K DEC26", "Long", 2, 2820.6,
+              _utc(2026, 10, 7, 13, 35, 32), UNRECONCILED),
+        _fill("SimCT-Tradeify-3", "M2K DEC26", "Short", 2, 2811.0,
+              _utc(2026, 10, 7, 19, 59, 20), UNRECONCILED),
+    ]
+    records = pma.build_copy_trade_parity_records(positions, mirror_fills, source_fills)
+
+    findings = _actionable(records)
+    assert findings, "a source entry proven only by a Close order must stay actionable"
+    assert findings[0]["source_fill_pnl"] == 0.0
+
+
+def _ng_dark_follower_case(other_follower_live):
+    """2026-10-07 strategy 1326: copier tab bound to expired NG OCT26."""
+    source, mirror = "SimCT-Bulenox-4", "BX103090-11"
+    positions = [_position(
+        22529, source, mirror, "NG.v.0", "NG", -2,
+        _utc(2026, 10, 7, 14, 50, 4), _utc(2026, 10, 7, 18, 0, 43), 1060.0,
+    )]
+    positions[0]["live_strategy_id"] = 1326
+    source_fills = [
+        _fill(source, "NG NOV26", "Short", 2, 3.500, _utc(2026, 10, 7, 14, 50, 4), "matched_order"),
+        _fill(source, "NG NOV26", "Long", 2, 3.447, _utc(2026, 10, 7, 18, 0, 40), UNRECONCILED),
+    ]
+    mirror_fills = []
+    if other_follower_live:
+        m2k_positions, m2k_mirror, m2k_source = _strategy_561_2026_10_07(UNRECONCILED)
+        positions += m2k_positions
+        source_fills += m2k_source
+        mirror_fills += m2k_mirror
+    return positions, mirror_fills, source_fills
+
+
+def test_2092_dark_follower_beside_live_followers_stays_actionable():
+    positions, mirror_fills, source_fills = _ng_dark_follower_case(other_follower_live=True)
+    records = pma.build_copy_trade_parity_records(positions, mirror_fills, source_fills)
+
+    by_strategy = {r["live_strategy_id"]: r["kind"] for r in records}
+    assert by_strategy == {1326: "F_COPY_TRADE_PNL_DIVERGENCE"}, records
+
+
+def test_2092_feed_dark_for_every_follower_is_degraded_not_actionable():
+    positions, mirror_fills, source_fills = _ng_dark_follower_case(other_follower_live=False)
+    records = pma.build_copy_trade_parity_records(positions, mirror_fills, source_fills)
+
+    assert [(r["kind"], r.get("degraded_cause")) for r in records] == [
+        ("G_DATA_QUALITY_DEGRADED", "mirror_telemetry_absent")
+    ]

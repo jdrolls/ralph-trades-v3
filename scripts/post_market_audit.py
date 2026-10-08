@@ -6082,11 +6082,13 @@ def detect_price_frame_divergence(
 # Source executions the live reconciler has never classified. Since #2049 the
 # reconciler deliberately leaves an executor-issued exit (EOD flatten, market
 # close) pending forever when the fill carries a native order ID but no saved
-# bracket identity, so those exits never become matched_* rows. The loader tags
-# them with this label so they can serve ONLY as unlinked time-window fallback
-# legs — they never carry matched_position_id, so the exact-link path cannot
-# select them (#2092).
-COPY_TRADE_UNRECONCILED_SOURCE_CLASSIFICATION = "unreconciled"
+# bracket identity, so those exits never become matched_* rows. The loader admits
+# such a fill only when its native order is a Filled NinjaTrader "Close" order —
+# an order that can only flatten an existing position, never open one — and tags
+# it with this label. The builder uses it ONLY as an unlinked time-window
+# fallback for an EXIT leg; it never carries matched_position_id, so the
+# exact-link path cannot select it (#2092).
+COPY_TRADE_UNRECONCILED_SOURCE_CLASSIFICATION = "unreconciled_close"
 
 
 def _copy_trade_source_fill_classification(fill: dict) -> bool:
@@ -6153,9 +6155,9 @@ def build_copy_trade_parity_records(
         root = _copy_trade_instrument_root(fill.get("instrument"))
         if account and root:
             mirror_by_account_root[(account, root)].append((idx, fill))
-    # #1191: a mirror account with no classified fills anywhere in this session
-    # cannot attest copy-trade parity. Keep that account-level condition distinct
-    # from a real per-position replication gap on an otherwise-live stream.
+    # #1191: when NO mirror account produced classified fills this session the
+    # feed itself was dark and copy-trade parity cannot be attested. One dark
+    # follower beside live ones is a replication failure, not a feed outage (#2092).
     mirror_accounts_with_telemetry = {
         account for account, _root in mirror_by_account_root
     }
@@ -6222,6 +6224,7 @@ def build_copy_trade_parity_records(
         only_unlinked: bool = False,
         not_before: pd.Timestamp | None = None,
         before: pd.Timestamp | None = None,
+        allow_unreconciled_close: bool = False,
     ) -> list[tuple[int, dict]]:
         center_ts = _ts_naive(center)
         candidates = []
@@ -6229,6 +6232,12 @@ def build_copy_trade_parity_records(
             if fill_idx in used_indices:
                 continue
             if only_unlinked and _copy_trade_fill_matched_position_id(fill) is not None:
+                continue
+            if (
+                not allow_unreconciled_close
+                and str(fill.get("classification") or "").lower()
+                == COPY_TRADE_UNRECONCILED_SOURCE_CLASSIFICATION
+            ):
                 continue
             if str(fill.get("side") or "").strip().lower() != expected_side.lower():
                 continue
@@ -6314,10 +6323,13 @@ def build_copy_trade_parity_records(
             # matched_position_id. Exact links win per leg; only truly
             # unlinked legacy rows can supplement the still-missing quantity,
             # bounded before the next source position's entry anchor.
+            # A pending Close-order fill can only ever be an exit (#2092).
+            allow_close = leg_name == "exit"
             strict = _select_time_window_leg(
                 all_fills, reserved_indices, center, expected_side, leg_needed_qty,
                 window_padding_secs, only_unlinked=True,
                 not_before=not_before, before=next_entry_anchor,
+                allow_unreconciled_close=allow_close,
             )
             if _leg_qty(strict) >= leg_needed_qty or extended_window_padding_secs <= window_padding_secs:
                 return strict
@@ -6325,6 +6337,7 @@ def build_copy_trade_parity_records(
                 all_fills, reserved_indices, center, expected_side, leg_needed_qty,
                 extended_window_padding_secs, only_unlinked=True,
                 not_before=not_before, before=next_entry_anchor,
+                allow_unreconciled_close=allow_close,
             )
             if _leg_qty(extended) <= _leg_qty(strict):
                 return strict
@@ -6989,8 +7002,14 @@ def build_copy_trade_parity_records(
             "positions": [],
             "_has_actionable": False,
             "_has_actionable_beyond_mirror": False,
+            # #1191 / PR #1261: "can't attest" means the mirror feed was dark
+            # for EVERY follower this session (a telemetry outage). A single
+            # dark follower while others stream is positive evidence the copier
+            # did not replicate (e.g. a tab bound to an expired contract, #2092)
+            # and stays actionable.
             "_mirror_telemetry_absent": (
                 mirror_account not in mirror_accounts_with_telemetry
+                and not mirror_accounts_with_telemetry
             ),
             "_mirror_account_status": pos.get("mirror_account_status"),
             "_mirror_account_blown_date": pos.get("mirror_account_blown_date"),
@@ -7433,11 +7452,21 @@ def load_copy_trade_parity_records(db, target_date: date) -> list[dict]:
                         AND matched_position_id IS NOT NULL
                     )
                     -- #2092: executor-issued exits the reconciler leaves
-                    -- pending (ambiguous_entry since #2049). Fallback-only.
+                    -- pending (ambiguous_entry since #2049). Admitted only
+                    -- when the native order is a Filled NT "Close" order,
+                    -- which can never open a position. Exit-leg fallback only.
                     OR (
                         classification IS NULL
                         AND reconciled_at IS NULL
                         AND matched_position_id IS NULL
+                        AND EXISTS (
+                            SELECT 1
+                            FROM nt_order_events oe
+                            WHERE oe.account = nt_executions.account
+                              AND oe.order_id = nt_executions.order_id
+                              AND LOWER(BTRIM(COALESCE(oe.order_name, ''))) = 'close'
+                              AND LOWER(BTRIM(oe.order_state)) IN ('filled', 'fill')
+                        )
                     )
                   )
             ORDER BY account, instrument, nt_time

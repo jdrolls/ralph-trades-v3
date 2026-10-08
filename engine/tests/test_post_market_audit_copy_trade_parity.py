@@ -2028,12 +2028,17 @@ def test_copy_trade_records_never_leak_private_grouping_keys():
 
     records = audit.build_copy_trade_parity_records(positions, mirror_fills, source_fills)
 
+    # #2092: a dark follower beside live ones is a replication failure (F_).
     assert {record["kind"] for record in records} == {
         "F_COPY_TRADE_PNL_DIVERGENCE",
         "B_COPY_TRADE_VARIANCE",
-        "G_DATA_QUALITY_DEGRADED",
     }
     assert all(not key.startswith("_") for record in records for key in record)
+
+    # A feed dark for every follower is the "can't attest" G_ path (#1191).
+    all_dark = audit.build_copy_trade_parity_records(positions, [], source_fills)
+    assert {record["kind"] for record in all_dark} == {"G_DATA_QUALITY_DEGRADED"}
+    assert all(not key.startswith("_") for record in all_dark for key in record)
 
 
 def test_2026_07_09_copy_trade_fixture_pins_one_f_and_four_b_records():
