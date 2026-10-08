@@ -648,6 +648,12 @@ router.get('/api/categories/firm/:firm', async (c) => {
   const eligibilityFilter = eligibleOnly
     ? sql`AND eligibility_status = 'Eligible' AND fresh_data_end > NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day')`
     : sql``;
+  // #2108: non-Apex fresh_data_end is the strategy's own freshness, so
+  // eligible_only must additionally require FRESH FIRM evidence (Apex has no
+  // separate firm score and keeps eligibilityFilter unchanged).
+  const firmEligibilityFilter = eligibleOnly
+    ? sql`AND eligibility_status = 'Eligible' AND firm_score_data_end > NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day') AND fresh_data_end > NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day')`
+    : sql``;
 
   // #1489: verdict filter — orthogonal to eligibility (#1460). Whitelisted to a
   // fixed set, so the filter is a static fragment (never interpolated from input).
@@ -859,6 +865,9 @@ router.get('/api/categories/firm/:firm', async (c) => {
         w.recent_score_at,
         w.forward_score,
         w.forward_score_at,
+        -- #2108: strategy freshness drives hide_stale (same semantics as Apex);
+        -- firm-score freshness stays separate as firm_data_end.
+        w.fresh_data_end,
         ${scoreCol} AS firm_score,
         ${passRateCol} AS firm_pass_rate,
         ${durationCol} AS firm_duration,
@@ -891,6 +900,8 @@ router.get('/api/categories/firm/:firm', async (c) => {
         PARTITION BY strategy_type_id, instrument_id, timeframe
         ORDER BY
           (edge_status IN ('edge_rejected', 'edge_rejected_final')) ASC,
+          -- #2108: strategy freshness first, then firm-score freshness.
+          COALESCE(fresh_data_end > NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day'), false) DESC,
           COALESCE(firm_data_end > NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day'), false) DESC,
           (contract_compatible IS TRUE) DESC,
           (firm_score > 0) DESC,
@@ -935,11 +946,15 @@ router.get('/api/categories/firm/:firm', async (c) => {
         ${phase === 'pa' ? 'Average PA cycles' : 'Average eval days to pass'}::text AS duration_label,
         ${phase === 'pa' ? 'cycles' : 'days'}::text AS duration_unit,
         scored_at AS rescored_at,
-        firm_data_end AS fresh_data_end,
+        -- #2108: winner freshness (hide_stale) and firm-score freshness are separate.
+        fresh_data_end,
+        firm_data_end AS firm_score_data_end,
+        -- #2108: a stale or undated firm score can never back an Eligible badge.
         CASE
           WHEN NOT has_firm_score_row THEN 'Pending'
           WHEN contract_compatible IS FALSE THEN 'Ineligible'
           WHEN contract_compatible IS NULL THEN 'Pending'
+          WHEN firm_data_end IS NULL OR firm_data_end <= NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day') THEN 'Pending'
           WHEN firm_score IS NULL OR firm_score <= 0 THEN 'Unscored'
           ELSE 'Eligible'
         END AS eligibility_status,
@@ -947,6 +962,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
           WHEN NOT has_firm_score_row THEN 'Firm scoring has not evaluated this category yet'
           WHEN contract_compatible IS FALSE THEN 'Representative contract is incompatible with firm rules'
           WHEN contract_compatible IS NULL THEN 'Firm compatibility evidence is pending'
+          WHEN firm_data_end IS NULL OR firm_data_end <= NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day') THEN 'Firm score evidence is stale or its data cutoff is unknown'
           WHEN firm_score IS NULL OR firm_score <= 0 THEN 'No positive current firm score is available'
           ELSE 'Compatible and positively scored for this firm'
         END AS status_reason
@@ -959,7 +975,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
     const categories = await sql`
       ${firmCte}
       SELECT * FROM normalized
-      WHERE 1=1 ${staleFilter} ${eligibilityFilter} ${verdictFilter}
+      WHERE 1=1 ${staleFilter} ${firmEligibilityFilter} ${verdictFilter}
       ORDER BY
         COALESCE(fresh_data_end > NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day'), false) DESC,
         CASE eligibility_status WHEN 'Eligible' THEN 0 WHEN 'Unscored' THEN 1 WHEN 'Pending' THEN 1 ELSE 2 END ASC,
@@ -974,7 +990,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
     const countResult = await sql`
       ${firmCte}
       SELECT COUNT(*) AS count FROM normalized
-      WHERE 1=1 ${staleFilter} ${eligibilityFilter} ${verdictFilter}
+      WHERE 1=1 ${staleFilter} ${firmEligibilityFilter} ${verdictFilter}
     `;
     const decoratedCategories = normalizeFirmCategoryFreshness(categories);
     const total = parseInt(countResult[0]?.count || '0');
@@ -990,6 +1006,8 @@ router.get('/api/categories/firm/:firm', async (c) => {
         forward_score: 'Out-of-sample proxy score from the winner discovery date forward (0-100); 0.0 can also mean fewer than 10 trades in the window',
         pass_rate: 'Representative winner pass/survival rate (percentage points)',
         duration: phase === 'pa' ? 'Representative winner average PA cycles' : 'Representative winner average eval days to pass',
+        fresh_data_end: 'Representative winner re-score data cutoff; drives stale/hide_stale (#2108)',
+        firm_score_data_end: 'Firm score data cutoff; a stale or missing value keeps status Pending, never Eligible (#2108)',
         universe: 'All active winner categories for the selected phase; status explains firm eligibility',
       },
       pagination: { limit, offset, total, page: Math.floor(offset / limit) + 1, totalPages: Math.ceil(total / limit), hasMore: offset + decoratedCategories.length < total },

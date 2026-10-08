@@ -581,6 +581,8 @@ export interface FirmCategory {
   max_drawdown?: number | null;
   rescored_at: string | null;
   fresh_data_end: string | null;
+  // #2108: non-Apex firm-score data cutoff, separate from strategy freshness.
+  firm_score_data_end?: string | null;
   staleness_days: number | null;
   stale: boolean;
   eligibility_status: FirmCategoryStatus;
