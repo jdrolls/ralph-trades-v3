@@ -522,17 +522,18 @@ _POST_SESSION_FLATTEN_ALERT_AFTER = 3
 _SESSION_FLATTEN_RECONCILE_GUARD_MINUTES = 1
 # Emergency close webhooks are bounded so a large fleet is not serially delayed
 # past the session deadline while still avoiding an unbounded broker burst.
-# #2106: each seat costs ~6 CrossTrade REST calls (preflight + verify). At 10
-# concurrent seats the close minute hit 77 calls/min on top of the ~60/min
-# baseline and CrossTrade answered 18x HTTP 429, which timed out preflights and
-# failed verify reads. 3 in flight keeps the pass under the limit; copy-master
-# seats are dispatched first so they never queue behind sim-only seats.
-_SESSION_FLATTEN_CONCURRENCY = 3
+# #2106: the cap gates only the PRE-SEND phase (gates, preflight, the
+# closeposition webhook). Verification runs outside it and the preflight read
+# is batched once per pass, so the REST burst that caused the 429s no longer
+# scales with this cap. It must stay wide enough that webhook ACK latency
+# (~3s each) cannot push the last of ~50 seats past the exit-send cutoff:
+# 10 slots send 50 seats in ~15-18s. Copy-master seats dispatch first.
+_SESSION_FLATTEN_CONCURRENCY = 10
 _SESSION_FLATTEN_POSITION_PREFLIGHT_TIMEOUT_SECONDS = 5.0
 # #2106: jittered minimum gap between successive seat starts in one pass, so
 # the semaphore slots do not all issue their first REST read at the same instant.
-_SESSION_FLATTEN_START_STAGGER_MIN_SECONDS = 0.2
-_SESSION_FLATTEN_START_STAGGER_MAX_SECONDS = 0.35
+_SESSION_FLATTEN_START_STAGGER_MIN_SECONDS = 0.05
+_SESSION_FLATTEN_START_STAGGER_MAX_SECONDS = 0.15
 # #2106: one strict global GET /positions per pass. It may only CONFIRM an open
 # seat (absence/ambiguity falls back to the per-account strict read) and is
 # trusted only for a bounded age. The timeout matches one per-account read so
@@ -13425,9 +13426,13 @@ class StrategyExecutor:
         #2106: ``send_slot`` (dispatcher only) bounds the pre-send phase; it is
         released when the close send returns and, at the latest, on exit.
         """
-        if send_slot is not None:
-            await send_slot.acquire()
         try:
+            # Acquire inside the try: a cancellation while waiting for the
+            # stagger (permit already held) must still return the permit.
+            # A cancellation before the permit is taken leaves nothing held,
+            # and release() is then a no-op.
+            if send_slot is not None:
+                await send_slot.acquire()
             await self._flatten_session_strategy_claimed(strategy, batch_snapshot, send_slot)
         finally:
             if send_slot is not None:

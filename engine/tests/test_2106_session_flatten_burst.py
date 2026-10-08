@@ -62,7 +62,7 @@ class BatchBroker(StrictBroker):
 async def test_copy_masters_dispatch_first_and_concurrency_is_capped(monkeypatch) -> None:
     clock = FakeClock(datetime(2026, 9, 25, 16, 59, 0, tzinfo=ET))
     executor, _ = _executor(clock, StrictBroker(clock, fill_on_send=False))
-    sims = [_seat(i) for i in range(1, 7)]
+    sims = [_seat(i) for i in range(1, 15)]
     masters = [_seat(50, followers=["APEX-1"]), _seat(51, real=True)]
     executor.strategies = sims[:3] + [masters[0]] + sims[3:] + [masters[1]]
     executor._take_session_flatten_batch_snapshot = AsyncMock(return_value=None)
@@ -79,7 +79,7 @@ async def test_copy_masters_dispatch_first_and_concurrency_is_capped(monkeypatch
             in_flight += 1
             max_in_flight = max(max_in_flight, in_flight)
             starts.append((strategy.id, _time.monotonic()))
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.4)  # longer than cap x stagger, so the cap binds
             in_flight -= 1
         finally:
             send_slot.release()
@@ -90,8 +90,7 @@ async def test_copy_masters_dispatch_first_and_concurrency_is_capped(monkeypatch
     order = [sid for sid, _ in starts]
     assert order[:2] == [50, 51], "copy-master / real-follower seats start first"
     assert order[2:] == [s.id for s in sims], "fleet order is stable within the sim group"
-    assert ex_mod._SESSION_FLATTEN_CONCURRENCY == 3
-    assert max_in_flight == 3
+    assert max_in_flight == ex_mod._SESSION_FLATTEN_CONCURRENCY, "cap reached, never exceeded"
     gaps = [b - a for (_, a), (_, b) in zip(starts, starts[1:])]
     assert all(gap >= 0.018 for gap in gaps), gaps
 
@@ -530,6 +529,8 @@ async def test_hung_verifies_do_not_hold_send_slots_for_later_seats(monkeypatch)
     executor.ct_trader = broker
     seats = [_seat(i) for i in range(1, 6)] + [_seat(60, followers=["APEX-60"])]
     executor.strategies = seats
+    # A cap below the seat count proves verification does not hold slots.
+    monkeypatch.setattr(ex_mod, "_SESSION_FLATTEN_CONCURRENCY", 3)
     monkeypatch.setattr(ex_mod, "_session_flatten_jitter", lambda low, high: 0.0)
     monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
 
@@ -604,3 +605,86 @@ async def test_session_verify_rereads_stop_at_overall_deadline(monkeypatch, capl
     assert caplog.text.count("flatten_verify_read_retry:") < 3, "budget cut the re-reads short"
     assert "ORPHANED" in caplog.text
     executor._quarantine_failed_flatten.assert_called_once()
+
+
+# Review round 2 ───────────────────────────────────────────────────────────
+@pytest.mark.asyncio
+async def test_fifty_seats_with_slow_acks_all_send_before_cutoff(monkeypatch) -> None:
+    """Sol's timing harness, time-scaled 10x: production cap and stagger, 3s ACKs.
+
+    Dispatch at 16:59:00 ET; the exit-send cutoff is 16:59:40. Every seat must
+    send well inside it, copy masters in the first wave.
+    """
+    scale = 0.1  # 1 virtual second = 0.1 real seconds
+    origin = datetime(2026, 9, 25, 16, 59, tzinfo=ET)
+    started = _time.monotonic()
+
+    class ScaledClock:
+        @property
+        def now(self) -> datetime:
+            return origin + timedelta(seconds=(_time.monotonic() - started) / scale)
+
+    clock = ScaledClock()
+    seats = [_seat(i) for i in range(1, 49)] + [
+        _seat(49, followers=["APEX-49"]), _seat(50, real=True),
+    ]
+    sent: list[tuple[str, float]] = []
+
+    class Broker:
+        def _instrument_for_nt(self, _instrument):
+            return "NQ 12-26"
+
+        async def get_positions(self, account_name=None, raise_on_degraded=False, strict_rows=False):
+            assert raise_on_degraded
+            if account_name is None:
+                assert strict_rows
+                return [_open_row(s.broker_account_name) for s in seats]
+            return [] if any(a == account_name for a, _ in sent) else [_open_row(account_name)]
+
+        async def flatten_position(self, account_name, _instrument):
+            sent.append((account_name, (clock.now - origin).total_seconds()))
+            await _native_sleep(3 * scale)  # 3s webhook ACK latency
+            return True
+
+        async def get_executions(self, *_a, **_k):
+            return []
+
+        async def get_orders(self, *_a, **_k):
+            return []
+
+    executor, _ = _executor(clock, Broker())
+    executor.strategies = seats
+    executor._quarantine_failed_flatten = MagicMock()
+
+    async def scaled_sleep(seconds: float) -> None:
+        await _native_sleep(max(0.0, seconds) * scale)
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", scaled_sleep)
+    await executor._flatten_session_snapshot({s.id for s in seats})
+
+    assert len(sent) == 50 and len({a for a, _ in sent}) == 50
+    assert executor._notify_flatten_deadline_missed.await_count == 0, "no cutoff refusals"
+    assert max(t for _, t in sent) <= 20.0, sent[-1]
+    first_wave = [a for a, _ in sent[: ex_mod._SESSION_FLATTEN_CONCURRENCY]]
+    assert first_wave[:2] == ["SimRalph-49", "SimRalph-50"], "copy masters send first"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_during_stagger_returns_the_send_slot() -> None:
+    semaphore = asyncio.Semaphore(1)
+    pacing = asyncio.Event()
+
+    async def hung_pace() -> None:
+        pacing.set()
+        await asyncio.Event().wait()
+
+    slot = ex_mod._SessionFlattenSendSlot(semaphore, hung_pace)
+    executor = ex_mod.StrategyExecutor.__new__(ex_mod.StrategyExecutor)
+    task = asyncio.create_task(executor._flatten_session_strategy(object(), send_slot=slot))
+    await pacing.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert slot._held is False
+    await asyncio.wait_for(semaphore.acquire(), timeout=0.5)  # permit not leaked
