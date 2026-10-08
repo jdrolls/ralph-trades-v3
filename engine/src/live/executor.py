@@ -11962,9 +11962,13 @@ class StrategyExecutor:
 
     async def _notify_flatten_deadline_missed(
         self, strategy: LiveStrategy, instrument: str, reason: str,
-        *, alert_class: str = "deadline",
+        *, alert_class: str = "deadline", episode_token: Optional[str] = None,
     ) -> bool:
         """Page a missed session deadline without risking a closed-market order.
+
+        ``alert_class="dll_breach_latched_seat"`` (#1639) pages a DLL breach on a
+        seat whose close intent is already latched; ``episode_token`` (the
+        quarantine timestamp) scopes its dedup subject to one latch episode.
 
         ``record_fire`` is unconditional so the audit trail survives missing
         Telegram credentials or a forward-test suppression decision.
@@ -11976,7 +11980,7 @@ class StrategyExecutor:
         subject_kind = (
             alert_class if alert_class in (
                 "pre_send_refusal", "entry_identity_unresolved", "ledger_booking_failed",
-                "prior_close_unresolved",
+                "prior_close_unresolved", "dll_breach_latched_seat",
             ) else "market_closed"
         )
         subject = f"{getattr(strategy, 'id', 'unknown')}:{instrument}:{subject_kind}:"
@@ -11986,6 +11990,8 @@ class StrategyExecutor:
             subject += "pre_send_refusal:"
         elif alert_class in ("entry_identity_unresolved", "ledger_booking_failed", "prior_close_unresolved"):
             subject += f"{alert_class}:"
+        elif alert_class == "dll_breach_latched_seat":
+            subject += f"{episode_token}:"
         subject += page_day
         title = (
             "Ralph product calendar unavailable"
@@ -11998,6 +12004,8 @@ class StrategyExecutor:
             if alert_class == "ledger_booking_failed"
             else "Ralph prior close outcome unresolved — no resend"
             if alert_class == "prior_close_unresolved"
+            else "Ralph DLL breached on latched seat — auto-flatten impossible"
+            if alert_class == "dll_breach_latched_seat"
             else "Ralph session flatten deadline missed"
         )
         footer = (
@@ -12007,6 +12015,8 @@ class StrategyExecutor:
             if alert_class == "ledger_booking_failed" else
             "A prior close claim has an unresolved outcome. No new close was sent; verify native close evidence before any retry."
             if alert_class == "prior_close_unresolved" else
+            "Close intent is already latched, so no <code>closeposition</code> will be sent. Verify the broker position and flatten/clear manually."
+            if alert_class == "dll_breach_latched_seat" else
             "No after-hours <code>closeposition</code> was sent. Verify the broker position and protective orders immediately."
             if alert_class != "pre_send_refusal" else
             "This attempt sent no <code>closeposition</code>. Verify broker position and working orders; retry only after checking the cause and safe window."
@@ -12033,6 +12043,8 @@ class StrategyExecutor:
             if alert_class == "ledger_booking_failed"
             else "prior_close_outcome_unresolved_safety"
             if alert_class == "prior_close_unresolved"
+            else "dll_breach_latched_seat_safety"
+            if alert_class == "dll_breach_latched_seat"
             else "session_flatten_deadline_safety"
         )
         attempt_key = f"{alert_type}:{subject}"
@@ -13461,6 +13473,282 @@ class StrategyExecutor:
                 )
             await asyncio.sleep(_SESSION_FLATTEN_MONITOR_INTERVAL_SECONDS)
 
+    @staticmethod
+    def _close_intent_latched(strategy: LiveStrategy) -> bool:
+        """#1639: True when a DEFAULT close-intent claim is deterministically refused.
+
+        Exactly the refusal predicate `_claim_ambiguous_close_intent` applies
+        when called without ``allow_unconfirmed_entry_quarantine``: the seat
+        already latched a close intent (recovery suppressed) or is orphan
+        quarantined, so `_flatten_with_verify` can never send for it.
+        """
+        return bool(
+            getattr(strategy, "orphan_recovery_suppressed", False)
+            or getattr(strategy, "_session_close_recovery_suppressed", False)
+            or getattr(strategy, "orphan_quarantined_at", None) is not None
+        )
+
+    async def _run_protective_dll_flatten(self) -> None:
+        """Per-tick V4.1.14 DLL protective flatten (extracted from run() for #1639)."""
+        # V4.1.14: Mid-session force-flatten when unrealized + realized P&L
+        # breaches daily_loss_limit. Without this, an open position accumulates
+        # unrealized losses all session without triggering the limit, since
+        # daily_pnl only increments on position close. Incident: strategy 33
+        # (bb_fade MNQ) lost $740.50 against a $700 limit on 2026-04-15.
+        for _s in list(self.strategies):
+            if (
+                _s.current_position != 0
+                and _unrealized_dll_breached(
+                    _s.daily_pnl,
+                    _s.unrealized_pnl,
+                    _s.daily_loss_limit,
+                )
+                and _s.id not in self._flatten_pending
+            ):
+                # #1639: a latched seat's flatten is deterministically refused
+                # (no send). Skip instead of re-firing + re-paging every tick.
+                _latch_skip = self._skip_latched_per_tick_flatten(
+                    _s, "daily_loss_limit_flatten_skipped_close_intent_latched",
+                    f" daily_pnl={_s.daily_pnl:.2f} unrealized={_s.unrealized_pnl:.2f}"
+                    f" limit={_s.daily_loss_limit:.2f}",
+                )
+                if _latch_skip is not None:
+                    if not _latch_skip["paged"]:
+                        # The DLL breach is new information the latch-time page
+                        # did not carry: page once per latch episode, retrying
+                        # on later ticks until the notifier reports delivery (or
+                        # dedup). The notifier's own retry guard
+                        # (_claim_session_safety_page_attempt, 30s after a
+                        # failed attempt) returns False without sending or
+                        # auditing, so per-tick retries cannot spam.
+                        _ct_instr = _s.live_instrument_id or _s.instrument_id
+                        _paged = False
+                        try:
+                            _paged = bool(await self._notify_flatten_deadline_missed(
+                                _s, _ct_instr,
+                                f"DLL breached on latched seat (daily_pnl={_s.daily_pnl:.2f} "
+                                f"unrealized={_s.unrealized_pnl:.2f} limit={_s.daily_loss_limit:.2f}); "
+                                "auto-flatten impossible (close intent already latched)",
+                                alert_class="dll_breach_latched_seat",
+                                episode_token=_latch_skip["token"],
+                            ))
+                        except Exception as _page_e:  # noqa: BLE001 — paging must not break the tick
+                            log.error(
+                                "daily_loss_limit_latched_page_failed: strategy_id=%d error_type=%s",
+                                _s.id, type(_page_e).__name__,
+                            )
+                        _latch_skip["paged"] = _paged
+                    continue
+                log.warning(
+                    "daily_loss_limit_unrealized_hit: strategy_id=%d "
+                    "daily_pnl=%.2f unrealized=%.2f limit=%.2f — flattening",
+                    _s.id, _s.daily_pnl, _s.unrealized_pnl, _s.daily_loss_limit,
+                )
+                _ct_instr = _s.live_instrument_id or _s.instrument_id
+                self._flatten_pending.add(_s.id)
+                try:
+                    if self.broker == "crosstrade":
+                        _flatten_ok = await self._flatten_with_verify(_s, _ct_instr)
+                    else:
+                        await self.trader.flatten_position(_s.tradovate_account_id, _s.contract_id)
+                        _flatten_ok = True
+
+                    if _flatten_ok:
+                        _bars = self.md_feed.get_bars(_s.instrument_id, limit=1)
+                        _exit = float(_bars.iloc[-1]["Close"]) if not _bars.empty else 0.0
+                        _exit, _verified_exit = self._flatten_booking_price(_s, _exit)
+                        if self._close_position(
+                            _s, _exit, _EXIT_KIND_FLATTEN, _verified_exit,
+                        ):
+                            _s._last_entry_bar_time = None
+                    else:
+                        # V4.1.16: DLL-triggered flatten failed at the broker.
+                        # Quarantine — DO NOT zero current_position or write
+                        # phantom close. There is no backoff here: once the
+                        # seat is latched, the #1639 skip above stops this
+                        # loop from re-firing; the post-session sweep
+                        # (_orphan_retry_due) is the only throttled retry.
+                        log.error(
+                            "daily_loss_limit_flatten_unconfirmed: strategy_id=%d instrument=%s",
+                            _s.id, _ct_instr,
+                        )
+                        await self._report_failed_flatten(
+                            _s, _ct_instr,
+                            suppress_recovery=self.broker == "crosstrade",
+                        )
+                except Exception as _e:
+                    log.error(
+                        "daily_loss_limit_flatten_error: strategy_id=%d error=%s",
+                        _s.id, str(_e),
+                    )
+                finally:
+                    self._flatten_pending.discard(_s.id)
+
+    async def _run_heartbeat_time_exit(self) -> None:
+        """Per-tick heartbeat time-exit (extracted from run() for #1639)."""
+        # Heartbeat-safety per-trade TIME-EXIT. A heartbeat seat opens one
+        # deterministic clock-driven position per day (see
+        # strategies/heartbeat_safety.py) and must force-flatten it once it
+        # has been held >= max_hold_minutes. This is a MONITORING exit, not
+        # a risk exit; it reuses the EXACT proven flatten path as the V4.1.14
+        # DLL force-flatten block above (_flatten_with_verify → _close_position,
+        # or _quarantine_orphan on failure) — it places NO order of its own and
+        # CANNOT bypass the atomic place_bracket entry path (it only closes an
+        # already-open, already-bracketed position).
+        #
+        # ZERO BLAST RADIUS: this branch is gated to heartbeat seats only via
+        # _is_heartbeat_time_exit_due, which requires BOTH (a) the resolved
+        # strategy-type name == "heartbeat_safety" AND (b) a positive
+        # max_hold_minutes parameter. A non-heartbeat seat fails the gate and
+        # its exit timing is left completely unchanged.
+        _now_utc_hb = datetime.now(timezone.utc)
+        for _hb in list(self.strategies):
+            if _hb.current_position == 0 or _hb.id in self._flatten_pending:
+                continue
+            # Gate call wrapped: a gate bug (e.g. AttributeError) must not
+            # propagate to the outer loop try and starve the rest of the
+            # tick body (deferred-entry dispatch, signal eval). Skip this
+            # seat on gate error; the protective stop + session-close
+            # flatten still cap the position.
+            try:
+                _hb_due = self._is_heartbeat_time_exit_due(_hb, now_utc=_now_utc_hb)
+            except Exception as _hb_gate_e:  # noqa: BLE001
+                log.error(
+                    "heartbeat_time_exit_gate_error: strategy_id=%d error=%s",
+                    _hb.id, str(_hb_gate_e),
+                )
+                continue
+            if not _hb_due:
+                continue
+            # #1639: latched seat — the flatten would be refused (no send).
+            if self._skip_latched_per_tick_flatten(
+                _hb, "heartbeat_time_exit_skipped_close_intent_latched",
+            ):
+                continue
+            log.info(
+                "heartbeat_time_exit_flattening: strategy_id=%d held>=max_hold_minutes",
+                _hb.id,
+            )
+            _hb_instr = _hb.live_instrument_id or _hb.instrument_id
+            self._flatten_pending.add(_hb.id)
+            try:
+                if self.broker == "crosstrade":
+                    _hb_ok = await self._flatten_with_verify(_hb, _hb_instr)
+                else:
+                    await self.trader.flatten_position(
+                        _hb.tradovate_account_id, _hb.contract_id,
+                    )
+                    _hb_ok = True
+
+                if _hb_ok:
+                    _hb_bars = self.md_feed.get_bars(_hb.instrument_id, limit=1)
+                    _hb_exit = (
+                        float(_hb_bars.iloc[-1]["Close"])
+                        if not _hb_bars.empty
+                        else 0.0
+                    )
+                    _hb_exit, _hb_verified_exit = self._flatten_booking_price(_hb, _hb_exit)
+                    if self._close_position(
+                        _hb, _hb_exit, _EXIT_KIND_FLATTEN, _hb_verified_exit,
+                    ):
+                        _hb._last_entry_bar_time = None
+                    else:
+                        log.error(
+                            "heartbeat_time_exit_close_not_durable: strategy_id=%d "
+                            "— preserving retryable non-flat state",
+                            _hb.id,
+                        )
+                else:
+                    # Flatten failed at the broker. Mirror the DLL path:
+                    # do NOT zero current_position or book a phantom close —
+                    # the broker still holds it. Quarantine + page the operator.
+                    log.error(
+                        "heartbeat_time_exit_flatten_unconfirmed: strategy_id=%d instrument=%s",
+                        _hb.id, _hb_instr,
+                    )
+                    await self._report_failed_flatten(
+                        _hb, _hb_instr,
+                        suppress_recovery=self.broker == "crosstrade",
+                    )
+            except Exception as _hb_e:  # noqa: BLE001 — log + continue, never break the tick
+                log.error(
+                    "heartbeat_time_exit_error: strategy_id=%d error=%s",
+                    _hb.id, str(_hb_e),
+                )
+            finally:
+                self._flatten_pending.discard(_hb.id)
+
+    def _skip_latched_per_tick_flatten(
+        self, strategy: LiveStrategy, event: str, detail: str = "",
+    ) -> Optional[dict]:
+        """#1639: skip a per-tick CrossTrade flatten once recovery is suppressed.
+
+        Skips only when a SUPPRESSION latch is set (`orphan_recovery_suppressed`
+        or `_session_close_recovery_suppressed`). A seat that is merely orphan
+        quarantined still takes the legacy path once: the claim refuses, and
+        `_report_failed_flatten(suppress_recovery=True)` durably upgrades the
+        suppression flags; from the next tick on it is skipped. (The claim's
+        own refusal predicate, `_close_intent_latched`, is deliberately wider.)
+
+        Logs ONE warning per latch episode and re-arms when the latch clears.
+        Non-CrossTrade brokers never claim, so never skip.
+
+        Returns None (do not skip) or the episode record (truthy dict) with
+        ``token`` (dedup token: quarantine timestamp, else an in-memory
+        episode-start token) and ``paged`` (caller-owned page bookkeeping).
+        """
+        episodes: dict = self.__dict__.setdefault("_latched_flatten_skip_logged", {})
+        key = (event, strategy.id)
+        suppressed = bool(
+            getattr(strategy, "orphan_recovery_suppressed", False)
+            or getattr(strategy, "_session_close_recovery_suppressed", False)
+        )
+        if self.broker != "crosstrade" or not suppressed:
+            episodes.pop(key, None)
+            return None
+        state = (
+            getattr(strategy, "orphan_quarantined_at", None),
+            bool(getattr(strategy, "orphan_recovery_suppressed", False)),
+            bool(getattr(strategy, "_session_close_recovery_suppressed", False)),
+        )
+        record = episodes.get(key)
+        if record is None or record["state"] != state:
+            seq = self.__dict__.get("_latched_flatten_episode_seq", 0) + 1
+            self._latched_flatten_episode_seq = seq
+            token = (
+                str(state[0]) if state[0] is not None
+                else f"episode-{datetime.now(timezone.utc).isoformat()}-{seq}"
+            )
+            record = {"state": state, "token": token, "paged": False}
+            episodes[key] = record
+            log.warning(
+                "%s: strategy_id=%d%s "
+                "quarantined_at=%s recovery_suppressed=%s session_close_suppressed=%s "
+                "— close intent already latched; no resend",
+                event, strategy.id, detail, state[0], state[1], state[2],
+            )
+        return record
+
+    @classmethod
+    def _close_intent_claim_refused_as_latched(
+        cls, strategy: LiveStrategy, *,
+        allow_unconfirmed_entry_quarantine: bool = False,
+    ) -> bool:
+        """Refusal predicate of `_claim_ambiguous_close_intent`, incl. transfer nuance.
+
+        A transfer-eligible entry quarantine (quarantined, orphan recovery not
+        suppressed, caller allows the transfer) is only refused when the
+        session-close latch is also set.
+        """
+        transfer_entry_quarantine = bool(
+            allow_unconfirmed_entry_quarantine
+            and getattr(strategy, "orphan_quarantined_at", None) is not None
+            and not getattr(strategy, "orphan_recovery_suppressed", False)
+        )
+        if transfer_entry_quarantine:
+            return bool(getattr(strategy, "_session_close_recovery_suppressed", False))
+        return cls._close_intent_latched(strategy)
+
     def _claim_ambiguous_close_intent(
         self, strategy: LiveStrategy, instrument: str, *,
         allow_unconfirmed_entry_quarantine: bool = False,
@@ -13473,13 +13761,9 @@ class StrategyExecutor:
             and getattr(strategy, "orphan_quarantined_at", None) is not None
             and not getattr(strategy, "orphan_recovery_suppressed", False)
         )
-        if (
-            getattr(strategy, "orphan_recovery_suppressed", False)
-            or getattr(strategy, "_session_close_recovery_suppressed", False)
-            or (
-                getattr(strategy, "orphan_quarantined_at", None) is not None
-                and not transfer_entry_quarantine
-            )
+        if StrategyExecutor._close_intent_claim_refused_as_latched(
+            strategy,
+            allow_unconfirmed_entry_quarantine=allow_unconfirmed_entry_quarantine,
         ):
             log.critical(
                 "close_intent_already_claimed_no_resend: strategy_id=%d instrument=%s",
@@ -13787,6 +14071,12 @@ class StrategyExecutor:
                     alert_class="calendar_unavailable" if send_status is None else "deadline",
                 )
                 return False
+            # #1639: classify the refusal BEFORE claiming — a successful claim
+            # sets the latch itself, so the predicate must see pre-claim state.
+            close_intent_latched = StrategyExecutor._close_intent_claim_refused_as_latched(
+                strategy,
+                allow_unconfirmed_entry_quarantine=allow_unconfirmed_entry_quarantine,
+            )
             if allow_unconfirmed_entry_quarantine:
                 close_intent_claimed = self._claim_ambiguous_close_intent(
                     strategy, ct_instrument,
@@ -13797,10 +14087,18 @@ class StrategyExecutor:
                     strategy, ct_instrument,
                 )
             if not close_intent_claimed:
-                log.critical(
-                    "flatten_send_blocked_intent_not_durable: strategy_id=%d account=%s instrument=%s",
-                    strategy.id, strategy.broker_account_name, ct_instrument,
-                )
+                if close_intent_latched:
+                    # The seat already holds a durable close-intent latch; the
+                    # claim refused a resend. Nothing failed to commit.
+                    log.warning(
+                        "flatten_send_blocked_close_intent_latched: strategy_id=%d account=%s instrument=%s",
+                        strategy.id, strategy.broker_account_name, ct_instrument,
+                    )
+                else:
+                    log.critical(
+                        "flatten_send_blocked_intent_not_durable: strategy_id=%d account=%s instrument=%s",
+                        strategy.id, strategy.broker_account_name, ct_instrument,
+                    )
                 return False
             t0 = _time_mod.monotonic()
             attempt_started = (
@@ -22996,149 +23294,9 @@ class StrategyExecutor:
                     _strategies_to_flatten = set()
 
                 self._timing_start("protective_flatten")
-                # V4.1.14: Mid-session force-flatten when unrealized + realized P&L
-                # breaches daily_loss_limit. Without this, an open position accumulates
-                # unrealized losses all session without triggering the limit, since
-                # daily_pnl only increments on position close. Incident: strategy 33
-                # (bb_fade MNQ) lost $740.50 against a $700 limit on 2026-04-15.
-                for _s in list(self.strategies):
-                    if (
-                        _s.current_position != 0
-                        and _unrealized_dll_breached(
-                            _s.daily_pnl,
-                            _s.unrealized_pnl,
-                            _s.daily_loss_limit,
-                        )
-                        and _s.id not in self._flatten_pending
-                    ):
-                        log.warning(
-                            "daily_loss_limit_unrealized_hit: strategy_id=%d "
-                            "daily_pnl=%.2f unrealized=%.2f limit=%.2f — flattening",
-                            _s.id, _s.daily_pnl, _s.unrealized_pnl, _s.daily_loss_limit,
-                        )
-                        _ct_instr = _s.live_instrument_id or _s.instrument_id
-                        self._flatten_pending.add(_s.id)
-                        try:
-                            if self.broker == "crosstrade":
-                                _flatten_ok = await self._flatten_with_verify(_s, _ct_instr)
-                            else:
-                                await self.trader.flatten_position(_s.tradovate_account_id, _s.contract_id)
-                                _flatten_ok = True
+                await self._run_protective_dll_flatten()
 
-                            if _flatten_ok:
-                                _bars = self.md_feed.get_bars(_s.instrument_id, limit=1)
-                                _exit = float(_bars.iloc[-1]["Close"]) if not _bars.empty else 0.0
-                                _exit, _verified_exit = self._flatten_booking_price(_s, _exit)
-                                if self._close_position(
-                                    _s, _exit, _EXIT_KIND_FLATTEN, _verified_exit,
-                                ):
-                                    _s._last_entry_bar_time = None
-                            else:
-                                # V4.1.16: DLL-triggered flatten failed at the broker.
-                                # Quarantine — DO NOT zero current_position or write
-                                # phantom close. Sweep will retry with backoff.
-                                log.error(
-                                    "daily_loss_limit_flatten_unconfirmed: strategy_id=%d instrument=%s",
-                                    _s.id, _ct_instr,
-                                )
-                                await self._report_failed_flatten(
-                                    _s, _ct_instr,
-                                    suppress_recovery=self.broker == "crosstrade",
-                                )
-                        except Exception as _e:
-                            log.error(
-                                "daily_loss_limit_flatten_error: strategy_id=%d error=%s",
-                                _s.id, str(_e),
-                            )
-                        finally:
-                            self._flatten_pending.discard(_s.id)
-
-                # Heartbeat-safety per-trade TIME-EXIT. A heartbeat seat opens one
-                # deterministic clock-driven position per day (see
-                # strategies/heartbeat_safety.py) and must force-flatten it once it
-                # has been held >= max_hold_minutes. This is a MONITORING exit, not
-                # a risk exit; it reuses the EXACT proven flatten path as the V4.1.14
-                # DLL force-flatten block above (_flatten_with_verify → _close_position,
-                # or _quarantine_orphan on failure) — it places NO order of its own and
-                # CANNOT bypass the atomic place_bracket entry path (it only closes an
-                # already-open, already-bracketed position).
-                #
-                # ZERO BLAST RADIUS: this branch is gated to heartbeat seats only via
-                # _is_heartbeat_time_exit_due, which requires BOTH (a) the resolved
-                # strategy-type name == "heartbeat_safety" AND (b) a positive
-                # max_hold_minutes parameter. A non-heartbeat seat fails the gate and
-                # its exit timing is left completely unchanged.
-                _now_utc_hb = datetime.now(timezone.utc)
-                for _hb in list(self.strategies):
-                    if _hb.current_position == 0 or _hb.id in self._flatten_pending:
-                        continue
-                    # Gate call wrapped: a gate bug (e.g. AttributeError) must not
-                    # propagate to the outer loop try and starve the rest of the
-                    # tick body (deferred-entry dispatch, signal eval). Skip this
-                    # seat on gate error; the protective stop + session-close
-                    # flatten still cap the position.
-                    try:
-                        _hb_due = self._is_heartbeat_time_exit_due(_hb, now_utc=_now_utc_hb)
-                    except Exception as _hb_gate_e:  # noqa: BLE001
-                        log.error(
-                            "heartbeat_time_exit_gate_error: strategy_id=%d error=%s",
-                            _hb.id, str(_hb_gate_e),
-                        )
-                        continue
-                    if not _hb_due:
-                        continue
-                    log.info(
-                        "heartbeat_time_exit_flattening: strategy_id=%d held>=max_hold_minutes",
-                        _hb.id,
-                    )
-                    _hb_instr = _hb.live_instrument_id or _hb.instrument_id
-                    self._flatten_pending.add(_hb.id)
-                    try:
-                        if self.broker == "crosstrade":
-                            _hb_ok = await self._flatten_with_verify(_hb, _hb_instr)
-                        else:
-                            await self.trader.flatten_position(
-                                _hb.tradovate_account_id, _hb.contract_id,
-                            )
-                            _hb_ok = True
-
-                        if _hb_ok:
-                            _hb_bars = self.md_feed.get_bars(_hb.instrument_id, limit=1)
-                            _hb_exit = (
-                                float(_hb_bars.iloc[-1]["Close"])
-                                if not _hb_bars.empty
-                                else 0.0
-                            )
-                            _hb_exit, _hb_verified_exit = self._flatten_booking_price(_hb, _hb_exit)
-                            if self._close_position(
-                                _hb, _hb_exit, _EXIT_KIND_FLATTEN, _hb_verified_exit,
-                            ):
-                                _hb._last_entry_bar_time = None
-                            else:
-                                log.error(
-                                    "heartbeat_time_exit_close_not_durable: strategy_id=%d "
-                                    "— preserving retryable non-flat state",
-                                    _hb.id,
-                                )
-                        else:
-                            # Flatten failed at the broker. Mirror the DLL path:
-                            # do NOT zero current_position or book a phantom close —
-                            # the broker still holds it. Quarantine + page the operator.
-                            log.error(
-                                "heartbeat_time_exit_flatten_unconfirmed: strategy_id=%d instrument=%s",
-                                _hb.id, _hb_instr,
-                            )
-                            await self._report_failed_flatten(
-                                _hb, _hb_instr,
-                                suppress_recovery=self.broker == "crosstrade",
-                            )
-                    except Exception as _hb_e:  # noqa: BLE001 — log + continue, never break the tick
-                        log.error(
-                            "heartbeat_time_exit_error: strategy_id=%d error=%s",
-                            _hb.id, str(_hb_e),
-                        )
-                    finally:
-                        self._flatten_pending.discard(_hb.id)
+                await self._run_heartbeat_time_exit()
 
                 self._timing_finish()
 
