@@ -88,6 +88,14 @@ def _actionable(records):
     return [r for r in records if str(r.get("finding") or r.get("kind") or "").startswith("F_")]
 
 
+def _source_replay_gaps(records):
+    """#2101: an entry-only source replay whose mirror matched the source realized
+    P&L (diff and gross_diff within tolerance) is a visible coverage note, not F."""
+    gaps = [r for r in records if r.get("audit_coverage_note")]
+    assert all(r["kind"] == "B_COPY_TRADE_VARIANCE" for r in gaps), records
+    return gaps
+
+
 def test_2092_unreconciled_eod_exit_reconstructs_source_pnl():
     positions, mirror_fills, source_fills = _strategy_561_2026_10_07(UNRECONCILED)
     records = pma.build_copy_trade_parity_records(positions, mirror_fills, source_fills)
@@ -104,8 +112,9 @@ def test_2092_without_the_exit_leg_the_old_false_divergence_reproduces():
     positions, mirror_fills, source_fills = _strategy_561_2026_10_07(None)
     records = pma.build_copy_trade_parity_records(positions, mirror_fills, source_fills)
 
-    findings = _actionable(records)
-    assert findings, "an entry-only source replay must still be flagged"
+    assert _actionable(records) == [], records
+    findings = _source_replay_gaps(records)
+    assert findings, "an entry-only source replay must still be visible"
     assert findings[0]["source_fill_pnl"] == 0.0
 
 
@@ -139,7 +148,7 @@ def test_2092_distant_unreconciled_fill_is_never_bound_as_a_leg():
     ))
     records = pma.build_copy_trade_parity_records(positions, mirror_fills, source_fills)
 
-    findings = _actionable(records)
+    findings = _source_replay_gaps(records)
     assert findings and findings[0]["source_fill_pnl"] == 0.0
 
 
@@ -175,8 +184,8 @@ def test_2092_pending_close_fill_is_never_used_as_an_entry_leg():
     ]
     records = pma.build_copy_trade_parity_records(positions, mirror_fills, source_fills)
 
-    findings = _actionable(records)
-    assert findings, "a source entry proven only by a Close order must stay actionable"
+    findings = _source_replay_gaps(records)
+    assert findings, "a source entry proven only by a Close order must stay visible"
     assert findings[0]["source_fill_pnl"] == 0.0
 
 
