@@ -152,9 +152,53 @@ def build_observation(*, feature, seat, strategy, signals, orders, fills,
         live_strategy_id=seat['id'], executor_revision='canary', detail=json_value(detail))
 
 
+# Prod nt_executions.side is Long/Short; Buy/Sell mirror build_observation's accepted set.
+NT_SIDE_SIGN = {'Long': 1, 'Buy': 1, 'Short': -1, 'Sell': -1}
+
+
+def seat_covered_by_export(db, seat, params, orders, coverage):
+    """#2105: the NT export must reach ALL seat activity in the window, and the seat
+    must be flat by then. Account fills are read regardless of order linkage or
+    classification (bracket exits carry no ``matched_order_id``). Flatness is
+    NT-native: a DB ``closed_at`` without an NT exit is not proof."""
+    account_fills = db.execute(text("""
+        SELECT nt_time, instrument, side, quantity FROM nt_executions
+        WHERE account = :account AND nt_time >= :start AND nt_time < :end
+    """), {**params, 'account': seat['account']}).mappings().all()
+    events = db.execute(text("""
+        SELECT created_at FROM executor_canary_events
+        WHERE live_strategy_id = :sid AND created_at >= :start AND created_at < :end
+          AND detail->>'action' IS DISTINCT FROM 'canary_session_observation'
+    """), params).mappings().all()
+    positions = db.execute(text("""
+        SELECT opened_at, closed_at FROM live_positions
+        WHERE live_strategy_id = :sid AND opened_at < :end
+          AND (closed_at IS NULL OR closed_at >= :start)
+    """), params).mappings().all()
+    if any(row['closed_at'] is None for row in positions):
+        return False  # still open: not flat at export time
+    net = {}  # per contract: opposite fills in different instruments never cancel
+    for row in account_fills:
+        sign = NT_SIDE_SIGN.get(row['side'])
+        if sign is None or not positive_int(row['quantity']) or not row['instrument']:
+            return False  # unknown side / quantity / instrument: flatness unprovable
+        net[row['instrument']] = net.get(row['instrument'], 0) + sign * row['quantity']
+    if any(net.values()):
+        return False  # NT shows an unexited entry, whatever the DB says
+    stamps = ([row['created_at'] for row in orders] + [row['nt_time'] for row in account_fills]
+              + [row['created_at'] for row in events]
+              + [row[key] for row in positions for key in ('opened_at', 'closed_at')])
+    return all(utc(stamp) <= coverage for stamp in stamps)
+
+
 def emit_observations(db, *, target_date, categories, strategies, audit_complete, audit_run_id,
-                      audit_source_commit, strategy_context=lambda value: value, now=None):
-    """Append only verified sessions; report each refused seat to the audit log."""
+                      audit_source_commit, strategy_context=lambda value: value, now=None,
+                      nt_coverage_max_ts=None):
+    """Append only verified sessions; report each refused seat to the audit log.
+
+    #2105: the NT export (16:05 ET) never covers the whole session, so coverage
+    is judged per seat (``seat_covered_by_export``). Later activity is unverified.
+    """
     now = now or datetime.now(timezone.utc)
     start = datetime.combine(target_date, time.min, ZoneInfo('America/Denver')).astimezone(timezone.utc)
     end = datetime.combine(target_date, time(17), ZoneInfo('America/New_York')).astimezone(timezone.utc)
@@ -187,6 +231,11 @@ def emit_observations(db, *, target_date, categories, strategies, audit_complete
             WHERE lo.live_strategy_id = :sid AND lo.created_at >= :start AND lo.created_at < :end
             ORDER BY ne.id
         """), params).mappings()]
+        try:
+            seat_complete = (audit_complete is True and nt_coverage_max_ts is not None
+                             and seat_covered_by_export(db, seat, params, orders, utc(nt_coverage_max_ts)))
+        except (KeyError, TypeError, ValueError):
+            seat_complete = False  # unprovable coverage fails safe to a blocked seat
         verdicts = [cat for cat, rows in categories.items() for row in rows if row['id'] == sid]
         for feature in features:
             events = [dict(row) for row in db.execute(text("""
@@ -207,7 +256,7 @@ def emit_observations(db, *, target_date, categories, strategies, audit_complete
             try:
                 receipt = build_observation(feature=dict(feature), seat=dict(seat), strategy=strategy_context(strategies[sid]),
                     signals=events, orders=orders, fills=fills, session_date=target_date, now=now,
-                    audit={'complete': audit_complete, 'category': verdicts[0] if len(verdicts) == 1 else None,
+                    audit={'complete': seat_complete, 'category': verdicts[0] if len(verdicts) == 1 else None,
                            'run_id': audit_run_id, 'source_commit': audit_source_commit})
                 # Audit run identity changes on retries; physical source evidence
                 # must not. Preserve the first receipt and never add its fills twice.

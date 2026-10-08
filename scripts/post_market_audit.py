@@ -9938,7 +9938,7 @@ def write_signal_parity_jsonl(
     path = os.path.join(log_dir, "signal_parity.jsonl")
     payload = {
         "audit_date": target_date.isoformat(),
-        "completed_at": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "completed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "signal_parity": [
             {
                 "strategy_id": r["strategy_id"],
@@ -11641,6 +11641,7 @@ def main() -> int:
     nt_findings: list = []
     bench_nt_observations: list = []
     nt_csv_path = None
+    nt_coverage_max_ts = None  # #2105: passed to the canary producer even without a CSV
     csv_skipped = False
     if not args.skip_nt_csv:
         nt_csv_path = args.nt_csv or find_nt_csv_for_date(target_date)
@@ -11772,7 +11773,6 @@ def main() -> int:
                     args.run_backtests and not warnings and not csv_skipped
                     and not log_info.get("_log_source_empty")
                     and nt_coverage_max_ts is not None
-                    and nt_coverage_max_ts >= ET.localize(datetime.combine(target_date, dtime(17))).astimezone(pytz.utc)
                     and not nt_findings and not live_bar_degraded
                     and not audit_degradation.get("blocked_count")
                     and not audit_degradation.get("degraded_signal_count")
@@ -11781,6 +11781,9 @@ def main() -> int:
                 audit_run_id=(os.getenv("RALPH_POST_MARKET_AUDIT_RUN_ID", "").strip()
                               or f"post-market-audit:{target_date.isoformat()}"),
                 audit_source_commit=AUDIT_SOURCE_COMMIT,
+                # #2105: the 16:05-ET export never reaches the 17:00-ET close;
+                # coverage is checked per seat against its own orders/fills.
+                nt_coverage_max_ts=nt_coverage_max_ts,
             )
             canary_db.commit()
         print("CANARY_SESSION_OBSERVATIONS=" + json.dumps(canary_result, sort_keys=True))

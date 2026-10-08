@@ -116,3 +116,187 @@ def test_fractional_contract_scale_preserves_decimal_database_identity():
     event['detail']['contract_size']=0.1
     event['event_hash']=content_hash({k:event[k] for k in ('feature_name','phase','live_strategy_id','executor_revision','detail')})
     assert producer.build_observation(**kwargs)['detail']['matched_real_fills']==1
+
+
+class _Result:
+    def __init__(self, rows=(), rowcount=0):
+        self._rows, self.rowcount = list(rows), rowcount
+    def mappings(self): return self
+    def all(self): return self._rows
+    def __iter__(self): return iter(self._rows)
+
+
+class _FakeDB:
+    """SQL-faithful in-memory stand-in for emit_observations' queries (one seat).
+
+    ``fills`` is the whole nt_executions table: the evidence query keeps only rows
+    joined to an in-window seat order, the coverage query keeps every in-window
+    row on the seat account regardless of ``matched_order_id``/classification.
+    """
+    def __init__(self, data):
+        self.data, self.inserted = data, []
+    def execute(self, statement, params=None):
+        sql, d, p = str(statement), self.data, params or {}
+        window = lambda ts: p['start'] <= producer.utc(ts) < p['end']
+        orders = lambda: [o for o in d['orders'] if o['live_strategy_id'] == p['sid'] and window(o['created_at'])]
+        events = lambda: [e for e in d['signals'] + d.get('events', [])
+                          if e['live_strategy_id'] == p['sid'] and window(e['created_at'])]
+        if 'INSERT INTO executor_canary_events' in sql:
+            self.inserted.append(params); return _Result(rowcount=1)
+        if 'FROM executor_feature_flags' in sql: return _Result([d['feature']])
+        if 'FROM live_strategies' in sql: return _Result([d['seat']])
+        if 'JOIN live_orders' in sql:
+            ids = {o['id'] for o in orders()}
+            return _Result([f for f in d['fills'] if f['matched_order_id'] in ids])
+        if 'FROM nt_executions' in sql:
+            return _Result([f for f in d['fills'] if f['account'] == p['account'] and window(f['nt_time'])])
+        if 'FROM live_orders' in sql: return _Result(orders())
+        if 'FROM live_positions' in sql:
+            return _Result([r for r in d.get('positions', []) if r['live_strategy_id'] == p['sid']
+                            and producer.utc(r['opened_at']) < p['end']
+                            and (r['closed_at'] is None or producer.utc(r['closed_at']) >= p['start'])])
+        if "IS DISTINCT FROM 'canary_session_observation'" in sql:
+            return _Result([e for e in events() if e['detail'].get('action') != 'canary_session_observation'])
+        if "'canary_signal_exercised'" in sql:
+            return _Result([e for e in events() if e['detail'].get('action') == 'canary_signal_exercised'
+                            and e['feature_name'] == p['feature']])
+        if "'canary_session_observation'" in sql: return _Result([])
+        raise AssertionError(sql)
+
+
+def _emit(data, coverage, audit_complete=True):
+    db = _FakeDB(data)
+    result = producer.emit_observations(db, target_date=data['session_date'],
+        categories={'A_MATCH': [{'id': 1}]}, strategies={1: data['strategy']},
+        audit_complete=audit_complete, audit_run_id='run', audit_source_commit=COMMIT,
+        now=data['now'], nt_coverage_max_ts=coverage)
+    return result, db
+
+
+# #2105: the 16:05-ET NT export can never cover the 17:00-ET close, so coverage
+# is judged per seat against that seat's own in-window orders and fills.
+EXPORT_UTC = datetime(2026, 9, 8, 20, 5, tzinfo=timezone.utc)
+INCOMPLETE = {'inserted': 0, 'blocked': [{'seat_id': 1, 'reason': 'audit_not_complete_exact_match'}]}
+
+
+def exit_fill(data, at='2026-09-08T16:00:00+00:00', fill_id=50):
+    """Bracket exit: real NT fill on the seat account with no matched_order_id."""
+    return dict(data['fills'][0], id=fill_id, execution_id=f'export-{fill_id}', side='Short',
+                nt_time=at, matched_order_id=None, classification='unmatched')
+
+
+def flat(data):
+    data['fills'].append(exit_fill(data)); return data
+
+
+def test_seat_activity_before_coverage_is_complete():
+    import json
+    result, db = _emit(flat(inputs()), EXPORT_UTC)
+    assert result == {'inserted': 1, 'blocked': []}
+    assert json.loads(db.inserted[0]['detail'])['audit']['complete'] is True
+
+
+@pytest.mark.parametrize('surface,key', [('orders', 'created_at'), ('fills', 'nt_time')])
+def test_seat_activity_after_coverage_is_incomplete(surface, key):
+    data = inputs(); data[surface][0][key] = '2026-09-08T20:10:00+00:00'
+    result, db = _emit(data, EXPORT_UTC)
+    assert result == INCOMPLETE and db.inserted == []
+
+
+@pytest.mark.parametrize('coverage', [EXPORT_UTC, EXPORT_UTC.replace(tzinfo=None)])
+def test_naive_db_timestamps_and_coverage_do_not_raise(coverage):
+    data = inputs()
+    data['orders'][0]['created_at'] = datetime(2026, 9, 8, 15, 0)  # live_orders: timestamp w/o tz
+    data['fills'][0]['nt_time'] = datetime(2026, 9, 8, 15, 0, tzinfo=timezone.utc)
+    flat(data)['fills'][-1]['nt_time'] = datetime(2026, 9, 8, 16, 0, tzinfo=timezone.utc)
+    result, _ = _emit(data, coverage)
+    assert result == {'inserted': 1, 'blocked': []}
+
+
+@pytest.mark.parametrize('coverage,audit_complete', [(None, True), (EXPORT_UTC, False)])
+def test_missing_coverage_or_incomplete_audit_blocks(coverage, audit_complete):
+    result, db = _emit(inputs(), coverage, audit_complete)
+    assert result == INCOMPLETE and db.inserted == []
+
+
+def test_seat_without_activity_needs_only_some_coverage(monkeypatch):
+    seen = []
+    def spy(**kwargs):
+        seen.append(kwargs['audit']['complete']); raise ValueError('spy')
+    monkeypatch.setattr(producer, 'build_observation', spy)
+    data = inputs(); data['orders'] = []; data['fills'] = []
+    _emit(data, EXPORT_UTC)
+    _emit(data, None)
+    assert seen == [True, False]
+
+
+# Sol review (#2105): coverage must reach ALL seat activity in the window and the
+# seat must be provably flat at export time, not just its order-joined fills.
+AFTER_EXPORT = '2026-09-08T20:10:00+00:00'
+
+
+def test_exercised_signal_after_coverage_blocks():
+    data = inputs()
+    detail = dict(data['signals'][0]['detail'], decision_fingerprint='c' * 64)
+    late = executor_event_receipt(feature_name='canary_selfcheck', phase='canary',
+        live_strategy_id=1, executor_revision='canary', detail=detail)
+    late['created_at'] = AFTER_EXPORT
+    data['events'] = [late]
+    result, db = _emit(data, EXPORT_UTC)
+    assert result == INCOMPLETE and db.inserted == []
+
+
+def test_unmatched_exit_fill_after_coverage_blocks():
+    data = inputs()
+    data['fills'].append(exit_fill(data, at=AFTER_EXPORT, fill_id=6))
+    result, db = _emit(data, EXPORT_UTC)
+    assert result == INCOMPLETE and db.inserted == []
+
+
+@pytest.mark.parametrize('closed_at', [None, AFTER_EXPORT])
+def test_open_or_late_closed_position_blocks(closed_at):
+    data = flat(inputs())
+    data['positions'] = [dict(id=9, live_strategy_id=1, opened_at=datetime(2026, 9, 8, 15, 0),
+                              closed_at=closed_at)]
+    result, db = _emit(data, EXPORT_UTC)
+    assert result == INCOMPLETE and db.inserted == []
+
+
+def test_flat_position_closed_before_coverage_is_complete():
+    data = flat(inputs())
+    data['positions'] = [dict(id=9, live_strategy_id=1, opened_at=datetime(2026, 9, 8, 15, 0),
+                              closed_at=datetime(2026, 9, 8, 16, 0))]  # naive like prod
+    result, _ = _emit(data, EXPORT_UTC)
+    assert result == {'inserted': 1, 'blocked': []}
+
+
+# Sol review round 2 (#2105): a DB close is not proof of flatness; the seat
+# account's NT fills in the window must net to zero.
+def test_db_closed_position_without_nt_exit_blocks():
+    data = inputs()  # one Long qty-1 entry, no NT exit
+    data['positions'] = [dict(id=9, live_strategy_id=1, opened_at=datetime(2026, 9, 8, 15, 0),
+                              closed_at=datetime(2026, 9, 8, 16, 0))]
+    result, db = _emit(data, EXPORT_UTC)
+    assert result == INCOMPLETE and db.inserted == []
+
+
+def test_entry_without_exit_and_no_position_rows_blocks():
+    result, db = _emit(inputs(), EXPORT_UTC)
+    assert result == INCOMPLETE and db.inserted == []
+
+
+@pytest.mark.parametrize('key,value', [('side', 'Flat'), ('side', None), ('quantity', None), ('instrument', None)])
+def test_unprovable_exit_fill_blocks(key, value):
+    data = flat(inputs()); data['fills'][-1][key] = value
+    result, db = _emit(data, EXPORT_UTC)
+    assert result == INCOMPLETE and db.inserted == []
+
+
+def test_opposite_fills_in_different_contracts_do_not_cancel():
+    # Sol round 3: Long MES entry + unrelated Short MNQ must not net to flat.
+    data = inputs(); exit_ = exit_fill(data); exit_['instrument'] = 'MNQ SEP26'
+    data['fills'].append(exit_)
+    data['positions'] = [dict(id=9, live_strategy_id=1, opened_at='2026-09-08T15:00:00+00:00',
+                              closed_at='2026-09-08T16:00:00+00:00')]
+    result, db = _emit(data, EXPORT_UTC)
+    assert result == INCOMPLETE and db.inserted == []

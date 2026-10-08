@@ -24,7 +24,8 @@ def database():
     assert url.host in {'127.0.0.1', 'localhost'} and url.database == 'canary_1097_test'
     engine = create_engine(url, isolation_level='SERIALIZABLE')
     schema = '''
-    DROP TABLE IF EXISTS executor_feature_flags, live_strategies, sim_accounts, live_orders, nt_executions, executor_canary_events, live_signal_decisions;
+    DROP TABLE IF EXISTS executor_feature_flags, live_strategies, sim_accounts, live_orders, nt_executions, executor_canary_events, live_signal_decisions, live_positions;
+    CREATE TABLE live_positions(id int primary key, live_strategy_id int, opened_at timestamp, closed_at timestamp);
     CREATE TABLE live_signal_decisions(id serial primary key, live_strategy_id int, candidate_time timestamp,
       action text, signal_reason text, decision_fingerprint text, source_bars jsonb, source_window jsonb,
       strategy_snapshot jsonb, candidate jsonb, captured_at timestamptz default now(),
@@ -49,6 +50,9 @@ def database():
             :action,:quantity,:status,:decision_fingerprint,:created_at)'''),data['orders'][0])
         conn.execute(text('''INSERT INTO nt_executions VALUES (:id,:execution_id,:order_id,:account,:price,:instrument,:side,
             :quantity,:nt_time,:classification,:reconciled_at,:matched_order_id)'''),data['fills'][0])
+        # #2105: bracket exit (no matched order) so the seat account nets flat in NT.
+        conn.execute(text("""INSERT INTO nt_executions SELECT 50,'export-50',order_id,account,price,instrument,'Short',
+            quantity,'2026-09-08T16:00:00+00:00','unmatched',reconciled_at,NULL FROM nt_executions WHERE id=5"""))
         insert_executor_event(conn, data['signals'][0])
         conn.execute(text('UPDATE executor_canary_events SET created_at=:stamp'),{'stamp':data['signals'][0]['created_at']})
     yield engine, data
@@ -59,7 +63,8 @@ def emit(engine, data, complete=True, run_id='first'):
     with Session(engine) as db:
         result=producer.emit_observations(db,target_date=data['session_date'], categories={'A_MATCH':[{'id':1}]},
             strategies={1:data['strategy']}, audit_complete=complete, audit_run_id=run_id,
-            audit_source_commit=data['audit']['source_commit'], now=data['now'])
+            audit_source_commit=data['audit']['source_commit'], now=data['now'],
+            nt_coverage_max_ts=data['now'])
         db.commit()
         return result
 
@@ -73,6 +78,35 @@ def test_sql_producer_is_idempotent_and_preserves_source_evidence(database):
     assert len(details)==1
     assert details[0]['source_native_fills'][0]['execution_id']=='export-5'
     assert details[0]['matched_real_fills']==1
+
+
+def test_unmatched_exit_fill_or_open_position_after_export_blocks(database):
+    """#2105 Sol review: coverage spans all account fills and positions, not only joined fills."""
+    from datetime import datetime, timezone
+    engine,data=database
+    export=datetime(2026,9,8,20,5,tzinfo=timezone.utc)
+    def run():
+        with Session(engine) as db:
+            return producer.emit_observations(db,target_date=data['session_date'],categories={'A_MATCH':[{'id':1}]},
+                strategies={1:data['strategy']},audit_complete=True,audit_run_id='r',
+                audit_source_commit=data['audit']['source_commit'],now=data['now'],nt_coverage_max_ts=export)
+    blocked={'inserted':0,'blocked':[{'seat_id':1,'reason':'audit_not_complete_exact_match'}]}
+    with engine.begin() as conn:
+        conn.execute(text("""INSERT INTO nt_executions SELECT 6,'export-6',order_id,account,price,instrument,'Short',quantity,
+            '2026-09-08T20:10:00+00:00','unmatched',reconciled_at,NULL FROM nt_executions WHERE id=5"""))
+    assert run()==blocked
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM nt_executions WHERE id=6"))
+        conn.execute(text("INSERT INTO live_positions VALUES (9,1,'2026-09-08 15:00',NULL)"))
+    assert run()==blocked
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE live_positions SET closed_at='2026-09-08 16:00'"))
+        conn.execute(text("DELETE FROM nt_executions WHERE id=50"))
+    assert run()==blocked  # Sol round 2: a DB close without an NT exit is not flat
+    with engine.begin() as conn:
+        conn.execute(text("""INSERT INTO nt_executions SELECT 50,'export-50',order_id,account,price,instrument,'Short',
+            quantity,'2026-09-08T16:00:00+00:00','unmatched',reconciled_at,NULL FROM nt_executions WHERE id=5"""))
+    assert run()=={'inserted':1,'blocked':[]}
 
 
 def test_later_degraded_audit_invalidates_old_green(database):
@@ -134,7 +168,8 @@ def test_runtime_needs_no_feature_flag_update_privilege(database):
         assert not db.execute(text("SELECT has_table_privilege(current_user,'executor_feature_flags','UPDATE')")).scalar()
         result=producer.emit_observations(db,target_date=data['session_date'],categories={'A_MATCH':[{'id':1}]},
             strategies={1:data['strategy']},audit_complete=True,audit_run_id='restricted-role',
-            audit_source_commit=data['audit']['source_commit'],now=data['now'])
+            audit_source_commit=data['audit']['source_commit'],now=data['now'],
+            nt_coverage_max_ts=data['now'])
         assert result=={'inserted':1,'blocked':[]}
         db.commit()
 
@@ -151,6 +186,8 @@ def test_two_sql_sessions_reach_slo_then_attributable_fault_fails(database):
             :action,:quantity,:status,:decision_fingerprint,:created_at)'''), second['orders'][0])
         conn.execute(text('''INSERT INTO nt_executions VALUES (:id,:execution_id,:order_id,:account,:price,:instrument,:side,
             :quantity,:nt_time,:classification,:reconciled_at,:matched_order_id)'''), second['fills'][0])
+        conn.execute(text("""INSERT INTO nt_executions SELECT 51,'export-51',order_id,account,price,instrument,'Short',
+            quantity,'2026-09-09T16:00:00+00:00','unmatched',reconciled_at,NULL FROM nt_executions WHERE id=6"""))
         insert_executor_event(conn, second['signals'][0])
         conn.execute(text('UPDATE executor_canary_events SET created_at=:stamp WHERE event_hash=:hash'),
                      {'stamp':second['signals'][0]['created_at'], 'hash':second['signals'][0]['event_hash']})
