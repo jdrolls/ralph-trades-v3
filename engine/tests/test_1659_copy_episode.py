@@ -52,11 +52,15 @@ def test_bulenox_mym_copy_pass_allows_one_tick_lag_and_never_halts():
     tracker = CopyEpisodeTracker(exit_debounce=timedelta(seconds=2))
     tracker.observe(BULENOX_MYM, source_position=-1, follower_position=0, observed_at=T0)
     tracker.observe(BULENOX_MYM, source_position=-1, follower_position=-1, observed_at=T0 + timedelta(seconds=1))
-    result = tracker.observe(BULENOX_MYM, source_position=0, follower_position=0, observed_at=T0 + timedelta(seconds=2), halt_enabled=True)
+    pending = tracker.observe(BULENOX_MYM, source_position=0, follower_position=0, observed_at=T0 + timedelta(seconds=2), halt_enabled=True)
+    # #2141: one flat follower read is provisional until a second confirms it.
+    assert pending and pending.state == "open"
+    result = tracker.observe(BULENOX_MYM, source_position=0, follower_position=0, observed_at=T0 + timedelta(minutes=5), halt_enabled=True)
 
     assert result and result.state == "copy_pass"
     assert result.causal_classification == "follower_entry_observed"
     assert result.follower_entry_at == T0 + timedelta(seconds=1)
+    assert result.follower_exit_at == T0 + timedelta(seconds=2)
     assert not tracker.is_halted(BULENOX_MYM)
 
 
@@ -71,6 +75,11 @@ def test_copy_pass_is_immutable_on_duplicate_source_trade_observation():
     passed = tracker.observe(
         BULENOX_MYM, source_position=0, follower_position=0,
         observed_at=T0 + timedelta(seconds=2), source_order_id="source-exit",
+    )
+    # #2141: a confirming second flat follower read terminalizes the pass.
+    passed = tracker.observe(
+        BULENOX_MYM, source_position=0, follower_position=0,
+        observed_at=T0 + timedelta(minutes=5),
     )
     assert passed and passed.state == "copy_pass"
     evidence_before_duplicate = passed.evidence()

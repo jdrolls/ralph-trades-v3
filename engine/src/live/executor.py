@@ -43,6 +43,8 @@ from src.live.execution_ledger import ShadowExecutionLedger
 from src.live._containment_audit import ContainmentAudit
 from src.live._loop_timing import LoopTiming
 from src.live.copy_episode import (
+    INCIDENT_STATES as COPY_EPISODE_INCIDENT_STATES,
+    TERMINAL_STATES as COPY_EPISODE_TERMINAL_STATES,
     CopyEpisode,
     CopyEpisodeTracker,
     CopyRoute,
@@ -1762,8 +1764,24 @@ class StrategyExecutor:
                 )
             except Exception:
                 exit_debounce_seconds = 5.0
+            # #2141 knobs are read independently so a settings object without
+            # them keeps the tracker defaults rather than dropping the others.
+            try:
+                late_exit_tolerance_seconds = float(
+                    get_settings().ralph_copy_episode_late_exit_tolerance_seconds
+                )
+            except Exception:
+                late_exit_tolerance_seconds = 120.0
+            try:
+                follower_flat_confirm_seconds = float(
+                    get_settings().ralph_copy_episode_follower_flat_confirm_seconds
+                )
+            except Exception:
+                follower_flat_confirm_seconds = 30.0
             tracker = CopyEpisodeTracker(
                 exit_debounce=timedelta(seconds=max(0.0, exit_debounce_seconds)),
+                late_exit_tolerance=timedelta(seconds=max(0.0, late_exit_tolerance_seconds)),
+                follower_flat_confirm=timedelta(seconds=max(0.0, follower_flat_confirm_seconds)),
                 persist=lambda episode: persist_copy_episode(get_db, episode, logger=log),
                 persist_halt=lambda route, episode: persist_copy_route_halt(get_db, route, episode, logger=log),
                 record_containment=self._record_copy_episode_containment,
@@ -2068,9 +2086,7 @@ class StrategyExecutor:
             episode = self._copy_episode_state().episode(
                 CopyRoute(source_account, follower, canonical_contract, source_trade_id)
             )
-            if episode is not None and episode.state in (
-                "follower_missed_roundtrip", "follower_early_exit", "copy_pass",
-            ):
+            if episode is not None and episode.state in COPY_EPISODE_TERMINAL_STATES:
                 identities.pop(identity_key, None)
 
     async def _observe_copy_episode(
@@ -2101,7 +2117,7 @@ class StrategyExecutor:
                 canonical_contract, source_trade_id,
             )
             tracker = self._copy_episode_state()
-            was_missed = (tracker.episode(route) is not None and tracker.episode(route).state in ("follower_missed_roundtrip", "follower_early_exit"))
+            was_missed = (tracker.episode(route) is not None and tracker.episode(route).state in COPY_EPISODE_INCIDENT_STATES)
             halt_enabled = self._copy_episode_halts_enabled(strategy)
             # Tracker callbacks are synchronous. Keep context only for this exact
             # observation so repeated route identities cannot grow a stale cache.
@@ -2131,7 +2147,7 @@ class StrategyExecutor:
             if (
                 not was_missed
                 and episode is not None
-                and episode.state in ("follower_missed_roundtrip", "follower_early_exit")
+                and episode.state in COPY_EPISODE_INCIDENT_STATES
             ):
                 # Preserve the audited/deduplicated critical alert even though
                 # route containment is retired. Delivery failures stay isolated.

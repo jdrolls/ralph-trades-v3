@@ -502,6 +502,13 @@ class Settings(BaseSettings):
     # Copy divergence and copy-episode state are evidence/alerting only; neither
     # is an autonomous source-entry lock.
     ralph_copy_episode_exit_debounce_seconds: float = Field(default=5.0, ge=0)
+    # #2141: a follower observed still holding the copied leg more than this
+    # long after the source exit is a follower_late_exit, not copier lag.
+    ralph_copy_episode_late_exit_tolerance_seconds: float = Field(default=120.0, ge=0)
+    # #2141: two consecutive follower-flat reads at/after the source exit must
+    # span at least this long before the first is accepted as the follower
+    # exit, so a broker reconnect blip cannot end the follower leg.
+    ralph_copy_episode_follower_flat_confirm_seconds: float = Field(default=30.0, ge=0)
 
     # #575: Auto-flatten a naked position when a bracket entry FILLS but the
     # protective TP/SL never become trackable Working orders (CrossTrade

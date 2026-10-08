@@ -194,9 +194,43 @@ async def test_bulenox_mym_copy_pass_and_expected_lag_do_not_halt():
         source_position=0, follower_position=0, observed_at=T0 + timedelta(seconds=2),
         source_trade_id=route.source_trade_id, complete=True,
     )
+    # #2141: the first flat follower read is provisional; the next confirms it.
+    assert executor._copy_episode_tracker.episode(route).state == "open"
+    await executor._observe_copy_episode(
+        strategy, follower_account=route.follower_account, canonical_contract=route.canonical_contract,
+        source_position=0, follower_position=0, observed_at=T0 + timedelta(minutes=5),
+        source_trade_id=route.source_trade_id, complete=True,
+    )
 
     assert executor._copy_episode_tracker.episode(route).state == "copy_pass"
     assert not executor._copy_episode_tracker.is_halted(route)
+
+
+@pytest.mark.asyncio
+async def test_2141_follower_open_after_source_exit_pages_late_exit_once():
+    """2026-10-08 episode 4006 shape: follower held the leg after source exit."""
+    executor = _executor()
+    strategy = _strategy(source="SimCT-Apex-4", followers=("APEX2573690000066",), contract="NG.v.0")
+    route = CopyRoute(strategy.broker_account_name, strategy.follower_accounts[0], "NG.v.0", "local-ng")
+
+    with patch("src.live._alert_dedup.should_fire", AsyncMock(return_value=True)), patch.object(
+        executor, "_notify_copy_episode_missed_roundtrip", AsyncMock()
+    ) as notifier:
+        for offset, source, follower in [
+            (timedelta(0), 1, 1), (timedelta(minutes=25), 0, 1),
+            (timedelta(minutes=31), 0, 1), (timedelta(minutes=36), 0, 1),
+        ]:
+            await executor._observe_copy_episode(
+                strategy, follower_account=route.follower_account, canonical_contract=route.canonical_contract,
+                source_position=source, follower_position=follower, observed_at=T0 + offset,
+                source_trade_id=route.source_trade_id, complete=True,
+            )
+
+    episode = executor._copy_episode_tracker.episode(route)
+    assert episode.state == "follower_late_exit"
+    assert episode.causal_classification == "follower_open_after_source_exit"
+    notifier.assert_awaited_once()
+    assert executor._copy_episode_entry_permitted(strategy, "NG.v.0") == (True, None)
 
 
 @pytest.mark.asyncio
