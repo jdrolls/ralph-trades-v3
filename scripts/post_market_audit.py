@@ -7089,6 +7089,25 @@ def build_copy_trade_parity_records(
             and not price_frame["diverged"]
             and not confirmed_mirror_rejection
         )
+        # #2101: the SOURCE replay is diagnostic only — the authoritative source
+        # P&L is live_positions.realized_pnl. When the mirror replays a complete,
+        # flat roundtrip that matches it, a source replay warning (e.g. an exit
+        # fill the loader could not admit) is an audit-coverage gap, not
+        # evidence the copy diverged. Mirror-side replay warnings stay
+        # actionable: an unclosed mirror quantity can be a live follower position.
+        source_replay_gap_only = (
+            bool(source_warnings)
+            and not source_missing_diagnostics
+            and not missing_or_bad_mirror_fills
+            and not entry_suspect
+            and not sign_mismatch
+            and not delayed_mirror_lifecycle
+            and not early_mirror_lifecycle
+            and not price_frame["diverged"]
+            and not telemetry_incomplete_roundtrip
+            and not confirmed_mirror_rejection
+            and abs(diff) <= pnl_tolerance
+        )
         variance = (
             abs(diff) > pnl_tolerance
             or sign_mismatch
@@ -7190,6 +7209,7 @@ def build_copy_trade_parity_records(
             "possible_cross_follower_fills": possible_cross_follower_fills,
             "actionable": actionable,
             "telemetry_gap_only": telemetry_gap_only,
+            "source_replay_gap_only": source_replay_gap_only,
             "variance": variance,
             "diverged": actionable or variance,
         })
@@ -7290,6 +7310,17 @@ def build_copy_trade_parity_records(
             p.get("unrecorded_filled_entry_order") is not None
             for p in group["positions"]
         )
+        # #2101: a group whose only actionable signal is a source replay gap,
+        # with net AND gross source-vs-mirror divergence inside tolerance, is a
+        # coverage note — never Category F.
+        source_replay_coverage_gap_only = (
+            abs(group["diff"]) <= pnl_tolerance
+            and group["gross_diff"] <= pnl_tolerance
+            and all(
+                not p.get("actionable") or p.get("source_replay_gap_only")
+                for p in group["positions"]
+            )
+        )
         if has_actionable:
             if mirror_account_terminal:
                 as_of_part = (
@@ -7323,6 +7354,14 @@ def build_copy_trade_parity_records(
                     "[MIRROR ENTRY EXECUTION MISSING] a unique Filled copied-order event "
                     "and opposite-side exit execution corroborate a roundtrip, but the "
                     "entry execution row is absent; mirror P&L cannot be reconstructed"
+                )
+            elif source_replay_coverage_gap_only:
+                group["kind"] = "B_COPY_TRADE_VARIANCE"
+                group["audit_coverage_note"] = (
+                    "[SOURCE REPLAY INCOMPLETE] mirror replayed a complete roundtrip "
+                    "matching the source realized P&L (net and gross diff within "
+                    f"${pnl_tolerance:,.2f}); the source execution replay could not be "
+                    "closed, so this is an audit-coverage gap, not a copy divergence"
                 )
             else:
                 if mirror_account_status_terminal and not mirror_fill_gap:
@@ -7957,6 +7996,8 @@ def print_copy_trade_parity(records: list[dict]) -> None:
             f" degraded_reason={f['degraded_reason']}"
             if f.get("degraded_reason") else ""
         )
+        if f.get("audit_coverage_note"):
+            degraded_reason += f" coverage_note={f['audit_coverage_note']}"
         gross_part = (
             f" gross_diff=${f['gross_diff']:,.2f}"
             if f.get("gross_diff") is not None else ""
@@ -11127,7 +11168,10 @@ def main() -> int:
         if cat == "F_COPY_TRADE_PNL_DIVERGENCE":
             label = "copy-trade parity failure"
         elif cat == "B_COPY_TRADE_VARIANCE":
-            label = "copy-trade complete fill variance"
+            label = (
+                "copy-trade parity matched; source replay coverage incomplete"
+                if f.get("audit_coverage_note") else "copy-trade complete fill variance"
+            )
         else:
             label = {
                 "mirror_account_terminal": "copy-trade divergence expected (mirror prop account terminal)",
@@ -11184,6 +11228,8 @@ def main() -> int:
         )
         if degraded_reason:
             explanation += f"; {degraded_reason}"
+        if f.get("audit_coverage_note"):
+            explanation += f"; {f['audit_coverage_note']}"
         category_item = {
             "id": sid,
             "type": s[1] if s is not None else "unknown",

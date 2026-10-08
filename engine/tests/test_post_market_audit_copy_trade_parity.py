@@ -677,7 +677,7 @@ def test_invalid_source_fill_classification_is_reported_as_missing_diagnostics()
     assert records[0]["positions"][0]["source_missing_diagnostics"] is True
 
 
-def test_unclosed_source_quantity_is_actionable_diagnostic():
+def test_unclosed_source_quantity_with_matched_mirror_is_coverage_note_not_cat_f():
     audit = load_post_market_audit_module()
     positions = [
         _position(8403, _utc(2026, 7, 9, 14, 0), _utc(2026, 7, 9, 14, 1), 100.0),
@@ -693,7 +693,12 @@ def test_unclosed_source_quantity_is_actionable_diagnostic():
     records = audit.build_copy_trade_parity_records(positions, mirror_fills, source_fills)
 
     assert len(records) == 1
-    assert records[0]["kind"] == "F_COPY_TRADE_PNL_DIVERGENCE"
+    # #2101: the mirror roundtrip matches the source realized P&L ($100, diff
+    # and gross_diff $0), so a source replay warning alone is a visible
+    # coverage note — never Category F.
+    assert records[0]["kind"] == "B_COPY_TRADE_VARIANCE"
+    assert "[SOURCE REPLAY INCOMPLETE]" in records[0]["audit_coverage_note"]
+    assert records[0]["positions"][0]["actionable"] is True
     assert records[0]["positions"][0]["source_missing_diagnostics"] is False
     assert records[0]["positions"][0]["source_warnings"] == ["unclosed mirror quantity 1 after replay"]
 
@@ -1013,7 +1018,10 @@ def test_adjacent_same_direction_unlinked_source_exit_is_not_stolen_by_prior_unc
     records = audit.build_copy_trade_parity_records(positions, mirror_fills, source_fills)
 
     assert len(records) == 1
-    assert records[0]["kind"] == "F_COPY_TRADE_PNL_DIVERGENCE"
+    # #2101: both mirrors match the source realized P&L, so 8521's source
+    # replay gap is a coverage note rather than Category F.
+    assert records[0]["kind"] == "B_COPY_TRADE_VARIANCE"
+    assert "[SOURCE REPLAY INCOMPLETE]" in records[0]["audit_coverage_note"]
     by_id = {p["position_id"]: p for p in records[0]["positions"]}
     assert [fill["price"] for fill in by_id[8521]["source_fills"]] == [62.000]
     assert by_id[8521]["source_warnings"] == ["unclosed mirror quantity 1 after replay"]
