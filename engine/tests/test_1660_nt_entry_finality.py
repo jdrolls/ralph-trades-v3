@@ -101,7 +101,12 @@ def test_fingerprinted_intent_can_fill_from_unfingerprinted_native_execution_whe
 
 
 def test_tuple_only_native_fill_is_uncertain_not_source_order_finality():
-    outcome = finality.finality_for_intent(intent(), [evidence()], now=T0)
+    # #2113: before settlement expiry an unlinked tuple fill stays pending so the
+    # fill reconciler/executor can book a healthy entry without a Sent ->
+    # Uncertain mislabel; after expiry it is observable uncertainty.
+    pending = finality.finality_for_intent(intent(), [evidence()], now=T0)
+    assert (pending.state, pending.status) == ("pending", None)
+    outcome = finality.finality_for_intent(intent(), [evidence()], now=T0 + timedelta(minutes=10))
     assert (outcome.state, outcome.status, outcome.reason) == (
         "uncertain", "Uncertain", "native_fill_missing_durable_correlation"
     )
@@ -137,7 +142,8 @@ def test_historical_m2k_sellshort_rejection_without_a_durable_link_stays_uncerta
         quantity=fixture["quantity"], contract=fixture["instrument"], reason=fixture["reason"],
         occurred_at=datetime.fromisoformat(fixture["timestamp"].replace("Z", "+00:00")),
     )
-    outcome = finality.finality_for_intent(intent(), [rejection], now=T0)
+    assert finality.finality_for_intent(intent(), [rejection], now=T0).state == "pending"
+    outcome = finality.finality_for_intent(intent(), [rejection], now=T0 + timedelta(minutes=10))
     assert (outcome.state, outcome.status, outcome.alert) == ("uncertain", "Uncertain", True)
     assert outcome.reason == "native_rejection_missing_durable_correlation"
     assert outcome.evidence_ids == (rejection.id,)

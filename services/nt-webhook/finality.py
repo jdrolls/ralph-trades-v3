@@ -432,6 +432,14 @@ def finality_for_intent(intent: Intent, evidence: Iterable[Evidence], *, now: da
         if len(reasons) > 1:
             return Outcome("ambiguous", "Uncertain", "native_rejection_reason_collision", ids, True)
         return Outcome("rejected", "Rejected", next(iter(reasons)) or "native_order_rejected", ids, True)
+    deadline = _utc(intent.created_at) + timedelta(seconds=SETTLEMENT_SECONDS + CLOCK_SKEW_SECONDS)
+    # #2113: tuple-shaped but unlinked native events are observable uncertainty
+    # only once settlement has expired. Before that, the fill reconciler and the
+    # executor's own pending loop own the order; writing Sent -> Uncertain while
+    # a normal fill is still being linked mislabels healthy entries (observed
+    # in prod once continuous intent contracts began resolving).
+    if (uncorrelated_fills or uncorrelated_rejections) and _utc(now) < deadline:
+        return Outcome("pending", None, None)
     if uncorrelated_fills or uncorrelated_rejections:
         if uncorrelated_fills and uncorrelated_rejections:
             reason = "native_events_missing_durable_correlation"
@@ -444,7 +452,6 @@ def finality_for_intent(intent: Intent, evidence: Iterable[Evidence], *, now: da
             tuple(sorted(event.id for event in uncorrelated_fills + uncorrelated_rejections)), True,
         )
 
-    deadline = _utc(intent.created_at) + timedelta(seconds=SETTLEMENT_SECONDS + CLOCK_SKEW_SECONDS)
     if _utc(now) >= deadline:
         if fills:
             return Outcome("uncertain", "Uncertain", "partial_fill_unresolved", ids, True)
