@@ -11,6 +11,11 @@ Type=oneshot
 # never updated, so a re-install from the repo would re-break the chain. The
 # run-firm-score.sh wrapper is now path-agnostic (derives its own REPO); these
 # absolute paths still need to be correct because systemd cannot derive them.
+#
+# WorkingDirectory stays on the PRIMARY checkout on purpose: systemd checks it
+# BEFORE ExecStartPre runs, so it must name a directory that always exists — the
+# producer worktree below may not exist until the first ExecStartPre creates it.
+# run-firm-score.sh cds into its own (producer) engine dir before exec anyway.
 WorkingDirectory=%h/live/ralph-trades-v3/engine
 # Explicit Environment= per CLAUDE.md gotcha #41 — EnvironmentFile alone
 # can silently fail to expose POSTGRES_* to child processes.
@@ -19,15 +24,41 @@ Environment=POSTGRES_PORT=5432
 Environment=POSTGRES_USER=ralph
 Environment=POSTGRES_PASSWORD=ralph
 Environment=POSTGRES_DB=ralph
-Environment=PYTHONPATH=%h/live/ralph-trades-v3/engine
+Environment=PYTHONPATH=%h/ralph-worktrees/firm-score-producer/engine
 EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
-# Bind the unattended producer to the activated #1899 epoch. ExecStartPre
-# verifies this revision against the deployed producer tree before the worker
-# can trust the label or open a write transaction. The /usr/bin/env assignment
-# deliberately overrides any inherited or EnvironmentFile value.
-ExecStartPre=%h/live/ralph-trades-v3/scripts/verify-firm-score-epoch-source.sh 339a257b9f75e45d3705052baccf84e3d1fcd5bd %h/live/ralph-trades-v3
+# Bind the unattended producer to the activated #1899 epoch.
+#
+# Pinned producer tree (issue #2107): the producer runs from a dedicated DETACHED
+# git worktree at %h/ralph-worktrees/firm-score-producer, pinned at the epoch's
+# source_revision — never from the git-pull deploy checkout. Running from the
+# deploy checkout made the source fence fail closed on every unrelated engine
+# merge, so scoring died nightly from 2026-09-16 with nobody paged.
+#   1. ensure-firm-score-producer-tree.sh creates/repins that worktree, refuses a
+#      dirty or foreign tree, and links engine/{.venv,data,.env} back to the
+#      primary checkout (refusing if the venv-defining files have drifted).
+#   2. verify-firm-score-epoch-source.sh fences THAT tree to the revision
+#      (tracked diffs and untracked producer files) before the worker can trust
+#      the label or open a write transaction.
+#   3. ExecStart runs the wrapper FROM the producer tree, so the imported code is
+#      the epoch's code. The /usr/bin/env assignment deliberately overrides any
+#      inherited or EnvironmentFile value.
+# The fence scripts themselves run from the primary checkout — they are
+# deploy-plane tooling, not producer code.
+#
+# REPINNING to a new epoch happens only after a deliberate epoch cutover
+# (docs/INVENTORY_CUTOVER.md): change the 40-hex revision in ALL THREE places
+# below (both ExecStartPre lines and RALPH_CODE_REVISION) together with the
+# --target-epoch key. scripts/__tests__/ensure_firm_score_producer_tree.test.sh
+# asserts they agree. The next run repins the clean worktree in place.
+ExecStartPre=%h/live/ralph-trades-v3/scripts/ensure-firm-score-producer-tree.sh 339a257b9f75e45d3705052baccf84e3d1fcd5bd %h/live/ralph-trades-v3 %h/ralph-worktrees/firm-score-producer
+ExecStartPre=%h/live/ralph-trades-v3/scripts/verify-firm-score-epoch-source.sh 339a257b9f75e45d3705052baccf84e3d1fcd5bd %h/ralph-worktrees/firm-score-producer
 # Wrapper applies nice + ionice for CPU politeness
-ExecStart=/usr/bin/env RALPH_CODE_REVISION=339a257b9f75e45d3705052baccf84e3d1fcd5bd %h/live/ralph-trades-v3/scripts/run-firm-score.sh --max-hours 4 --run-mode nightly --target-epoch firm-score-corrected-economics-v2-339a257b-clean
+ExecStart=/usr/bin/env RALPH_CODE_REVISION=339a257b9f75e45d3705052baccf84e3d1fcd5bd %h/ralph-worktrees/firm-score-producer/scripts/run-firm-score.sh --max-hours 4 --run-mode nightly --target-epoch firm-score-corrected-economics-v2-339a257b-clean
+# Page on ANY failure, including an ExecStartPre refusal: the worker's own
+# alerting never runs when the fence stops it, which is exactly how #2107 stayed
+# silent for three weeks. ExecStopPost= (not OnFailure=) per #1341; the observer
+# always exits 0 and sends CRITICAL through notify.sh.
+ExecStopPost=/bin/bash %h/live/ralph-trades-v3/scripts/notify-unit-failure.sh ralph-firm-score.service
 # Hard ceiling: never run longer than 5 hours even if --max-hours slips
 TimeoutStartSec=18000
 StandardOutput=journal

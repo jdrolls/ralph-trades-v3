@@ -39,5 +39,28 @@ if "${CHECK}" "${BASE}" "${FIXTURE}" 2>/dev/null; then
     echo "producer source fence accepted a changed worker" >&2
     exit 1
 fi
+printf 'worker-v1\n' > "${FIXTURE}/scripts/firm_score_worker.py"
+"${CHECK}" "${BASE}" "${FIXTURE}"
+
+# #2107: an untracked module under engine/src is importable code that
+# `git diff` cannot see — the fence must reject it.
+printf 'stray\n' > "${FIXTURE}/engine/src/stray.py"
+if "${CHECK}" "${BASE}" "${FIXTURE}" 2>/dev/null; then
+    echo "producer source fence accepted an untracked producer file" >&2
+    exit 1
+fi
+rm -f "${FIXTURE}/engine/src/stray.py"
+
+# Ignored files (bytecode caches) are not producer source.
+printf '__pycache__/\n' > "${FIXTURE}/.gitignore"
+git -C "${FIXTURE}" add .gitignore
+git -C "${FIXTURE}" commit -qm ignore
+mkdir -p "${FIXTURE}/engine/src/__pycache__"
+printf 'bytecode\n' > "${FIXTURE}/engine/src/__pycache__/model.pyc"
+"${CHECK}" "${BASE}" "${FIXTURE}"
+
+# Untracked files outside the producer paths do not matter.
+printf 'note\n' > "${FIXTURE}/api/scratch.ts"
+"${CHECK}" "${BASE}" "${FIXTURE}"
 
 echo "firm-score source fence tests passed"

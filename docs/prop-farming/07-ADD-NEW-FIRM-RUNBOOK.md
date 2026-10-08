@@ -167,17 +167,27 @@ curl -s https://ralph.rhds.dev/api/firms | jq '.'
 
 ### C.2 Kick backfill manually (don't wait for nightly)
 
+Manual producers run from the same **pinned producer tree** as the nightly unit
+(`~/ralph-worktrees/firm-score-producer`, a detached worktree at the active epoch's
+`source_revision` — issue #2107, gotcha #124), never from the git-pull checkout.
+`ensure-firm-score-producer-tree.sh` creates or repins it and links its
+`engine/{.venv,data,.env}` back to the primary checkout; the source fence then checks
+that tree. Running from `~/live/ralph-trades-v3` fails the fence after any engine merge.
+
 ```bash
-ssh ralph-discovery 'set -a; . ~/live/ralph-trades-v3/engine/.env; set +a
+ssh ralph-discovery 'set -eo pipefail; set -a; . ~/live/ralph-trades-v3/engine/.env; set +a
   ROW=$(PGPASSWORD="$POSTGRES_PASSWORD" psql -h "$POSTGRES_HOST" \
     -U "$POSTGRES_USER" -d "$POSTGRES_DB" -AtF "|" -c \
     "SELECT epoch_key, source_revision FROM economic_model_epoch_current_state WHERE state = '\''activated'\''")
   IFS="|" read -r ACTIVE_EPOCH ACTIVE_REVISION <<< "$ROW"
   test -n "$ACTIVE_EPOCH" && test -n "$ACTIVE_REVISION"
+  P=~/ralph-worktrees/firm-score-producer
+  ~/live/ralph-trades-v3/scripts/ensure-firm-score-producer-tree.sh \
+    "$ACTIVE_REVISION" ~/live/ralph-trades-v3 "$P"
   ~/live/ralph-trades-v3/scripts/verify-firm-score-epoch-source.sh \
-    "$ACTIVE_REVISION" ~/live/ralph-trades-v3
+    "$ACTIVE_REVISION" "$P"
   tmux new-session -d -s firm-backfill \
-  "cd ~/live/ralph-trades-v3/engine && \
+  "cd $P/engine && \
    RALPH_CODE_REVISION=${ACTIVE_REVISION} .venv/bin/python ../scripts/firm_score_worker.py --run-mode manual \
      --target-epoch ${ACTIVE_EPOCH} \
      --firm topstep \
@@ -192,16 +202,19 @@ Repeat for every account size the firm offers.
 
 For a full-universe backfill (all firms, all sizes, all winners):
 ```bash
-ssh ralph-discovery 'set -a; . ~/live/ralph-trades-v3/engine/.env; set +a
+ssh ralph-discovery 'set -eo pipefail; set -a; . ~/live/ralph-trades-v3/engine/.env; set +a
   ROW=$(PGPASSWORD="$POSTGRES_PASSWORD" psql -h "$POSTGRES_HOST" \
     -U "$POSTGRES_USER" -d "$POSTGRES_DB" -AtF "|" -c \
     "SELECT epoch_key, source_revision FROM economic_model_epoch_current_state WHERE state = '\''activated'\''")
   IFS="|" read -r ACTIVE_EPOCH ACTIVE_REVISION <<< "$ROW"
   test -n "$ACTIVE_EPOCH" && test -n "$ACTIVE_REVISION"
+  P=~/ralph-worktrees/firm-score-producer
+  ~/live/ralph-trades-v3/scripts/ensure-firm-score-producer-tree.sh \
+    "$ACTIVE_REVISION" ~/live/ralph-trades-v3 "$P"
   ~/live/ralph-trades-v3/scripts/verify-firm-score-epoch-source.sh \
-    "$ACTIVE_REVISION" ~/live/ralph-trades-v3
+    "$ACTIVE_REVISION" "$P"
   tmux new-session -d -s firm-backfill-all \
-  "cd ~/live/ralph-trades-v3/engine && \
+  "cd $P/engine && \
    RALPH_CODE_REVISION=${ACTIVE_REVISION} .venv/bin/python ../scripts/backfill_firm_scores.py \
      --target-epoch ${ACTIVE_EPOCH} 2>&1 | \
    tee ~/logs/firm-backfill-full.log"'
