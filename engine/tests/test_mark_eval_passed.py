@@ -581,10 +581,10 @@ def test_send_telegram_drops_parse_mode():
          patch.object(notification, "_load_telegram_environment", lambda: None), \
          patch.dict(notification.os.environ, {
              "TELEGRAM_BOT_TOKEN": "xxx", "TELEGRAM_CHAT_ID": "111",
+             "RALPH_TELEGRAM_MODE": "all",
          }), \
          patch.object(notification.urlrequest, "urlopen", _fake_urlopen), \
-         patch.object(notification, "_append_alert_fire", lambda **_row: True), \
-         patch.object(notification, "_send_buzz_alert", lambda *_args, **_kwargs: None):
+         patch.object(notification, "_append_alert_fire", lambda **_row: True):
         ok, audit = mep.send_telegram(
             "instrument <NQ.v.0> failed: <oops>",
             no_telegram=False,
@@ -623,10 +623,10 @@ def test_send_telegram_non_200_returns_failed():
          patch.object(notification, "_load_telegram_environment", lambda: None), \
          patch.dict(notification.os.environ, {
              "TELEGRAM_BOT_TOKEN": "xxx", "TELEGRAM_CHAT_ID": "111",
+             "RALPH_TELEGRAM_MODE": "all",
          }), \
          patch.object(notification.urlrequest, "urlopen", lambda *_args, **_kwargs: _FakeResp()), \
-         patch.object(notification, "_append_alert_fire", lambda **_row: True), \
-         patch.object(notification, "_send_buzz_alert", lambda *_args, **_kwargs: None):
+         patch.object(notification, "_append_alert_fire", lambda **_row: True):
         ok, audit = mep.send_telegram("msg", no_telegram=False)
 
     assert ok is False

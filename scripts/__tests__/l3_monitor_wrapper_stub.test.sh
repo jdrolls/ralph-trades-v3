@@ -13,10 +13,9 @@
 
 set -uo pipefail
 
-# Hermetic: keep the Buzz alert sink inert so running tests never publishes
-# to the live #ralph-alerts channel. /dev/null is not a regular file, so the
-# sink's config check fails and it exits 0 without touching the relay.
-export RALPH_BUZZ_ALERT_ENV=/dev/null
+# Issue #2104: notify.sh defaults to RALPH_TELEGRAM_MODE=off (no Telegram send);
+# this harness asserts on Telegram sends, so it runs in `all` mode.
+export RALPH_TELEGRAM_MODE=all
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 WRAP="$REPO_ROOT/scripts/l3-monitor-wrapper.sh"
 PASS=0

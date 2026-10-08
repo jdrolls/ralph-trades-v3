@@ -2,10 +2,9 @@
 # Hermetic regression coverage for weekend winner refresh issues #1199, #1276, #1277.
 set -uo pipefail
 
-# Hermetic: keep the Buzz alert sink inert so running tests never publishes
-# to the live #ralph-alerts channel. /dev/null is not a regular file, so the
-# sink's config check fails and it exits 0 without touching the relay.
-export RALPH_BUZZ_ALERT_ENV=/dev/null
+# Issue #2104: notify.sh defaults to RALPH_TELEGRAM_MODE=off (no Telegram send);
+# this harness asserts on Telegram sends, so it runs in `all` mode.
+export RALPH_TELEGRAM_MODE=all
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SCRIPT="$ROOT/scripts/weekend_winner_refresh.sh"
 BASH_RUNNER=(bash)
@@ -108,7 +107,7 @@ EOF
     # Issue #1781: notify.sh resolves its audit-writer interpreter via
     # RALPH_NOTIFY_PYTHON, so this stub transcripts the exact argv/stdin each
     # notify.py --log-only invocation receives (and keeps the envelope-builder
-    # call silent). Hermetic: no real writer, no real DB, no real Buzz.
+    # call silent). Hermetic: no real writer, no real DB, no real network.
     cat > "$FIXTURE/bin/notify-py" <<'EOF'
 #!/usr/bin/env bash
 if [[ "$*" == *alert_envelope.py* || "$1" == "-c" ]]; then exit 0; fi

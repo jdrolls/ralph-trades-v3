@@ -3,9 +3,6 @@
 This module deliberately imports no ``src`` code: several application modules create
 SQLAlchemy engines at import time, so the guard and optional test database must exist
 before pytest imports a test module.
-
-It also keeps the Buzz alert sink inert, mirroring ``scripts/__tests__/conftest.py``
-(issue #1549).
 """
 
 from __future__ import annotations
@@ -339,25 +336,6 @@ if os.environ.get("RALPH_TEST_PG") == "docker":
     _provision_docker_postgres()
 
 
-@pytest.fixture(autouse=True)
-def _keep_buzz_alert_sink_inert(monkeypatch):
-    """Keep the Buzz alert sink from publishing to #ralph-alerts (issue #1549).
-
-    ``notify()`` invokes ``scripts/buzz_alert.sh`` as a real subprocess, so a test
-    that reaches the chokepoint publishes a real message to the live channel on
-    any box with a provisioned config — which is how this suite put 38 fixture-date
-    alerts (dated 2026-05-19 / 2026-07-08) into the human-read channel from
-    ralph-discovery in one 96h window. ``scripts/__tests__/conftest.py`` carries the
-    same fixture; the sink itself also refuses to publish under
-    ``PYTEST_CURRENT_TEST``, which is the guard that closes the class for any test
-    directory that forgets this one.
-
-    /dev/null is a character device, so the sink's ``[ -f "$ENV_FILE" ]`` guard
-    fails and it returns before reading stdin.
-    """
-    monkeypatch.setenv("RALPH_BUZZ_ALERT_ENV", "/dev/null")
-
-
 def pytest_report_header() -> str:
     """Show the protected target without exposing credentials."""
     host = os.environ.get("POSTGRES_HOST", _DEFAULT_HOST)
@@ -377,3 +355,14 @@ def pytest_report_header() -> str:
         "ralph #1335 DB guard: ACTIVE (allowlist: *_test) — target UNPROVISIONED "
         f"(defaults {host}:{port}/{dbname} — connections will be REFUSED)"
     )
+
+
+@pytest.fixture(autouse=True)
+def _telegram_mode_all_for_legacy_send_assertions(monkeypatch):
+    """Issue #2104: production defaults RALPH_TELEGRAM_MODE to ``off``.
+
+    The suite predates the switch and asserts on the pre-#2104 sends, so every test
+    runs in ``all`` mode (today's behaviour) unless it overrides the variable itself
+    — ``tests/test_telegram_gate.py`` does, to pin the off/critical semantics.
+    """
+    monkeypatch.setenv("RALPH_TELEGRAM_MODE", "all")

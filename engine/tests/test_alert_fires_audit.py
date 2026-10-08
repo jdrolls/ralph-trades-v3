@@ -642,3 +642,97 @@ def test_the_coverage_guard_would_catch_an_unaudited_shared_transport_caller(tmp
         )
     ]
     assert unaudited == ["_notify_unaudited"]
+
+
+# ---------------------------------------------------------------------------
+# Issue #2104: every Telegram send passes the RALPH_TELEGRAM_MODE gate
+# ---------------------------------------------------------------------------
+
+
+def _first_send_line(node: ast.AST) -> int | None:
+    """Line of the first Telegram send inside `node` (URL literal or shared transport)."""
+    lines: list[int] = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and (
+            sub.func.attr == _SHARED_TRANSPORT
+        ):
+            lines.append(sub.lineno)
+        elif isinstance(sub, ast.Constant) and isinstance(sub.value, str) and (
+            "api.telegram.org" in sub.value
+        ):
+            lines.append(sub.lineno)
+    return min(lines) if lines else None
+
+
+def _gate_lines(node: ast.AST) -> list[int]:
+    return [
+        sub.lineno
+        for sub in ast.walk(node)
+        if isinstance(sub, ast.Call)
+        and (getattr(sub.func, "id", None) or getattr(sub.func, "attr", None))
+        == "suppress_if_gated"
+    ]
+
+
+@pytest.mark.parametrize("path", ["src/live/executor.py", "src/live/risk.py"])
+def test_every_telegram_sender_is_gated_by_telegram_mode(path):
+    """#2104: no money-path alert may reach Telegram without the mode gate.
+
+    Each sender must call `suppress_if_gated(...)` (which writes the DROP row when
+    the mode forbids the send) at a line before its first send. Same static shape
+    as the #1315 audit guard, for the same reason: a `_notify_*` added later must
+    not quietly bypass the switch.
+    """
+    senders = _telegram_senders(path)
+    assert senders, f"no Telegram senders found in {path} — did the file move?"
+    ungated = []
+    for name, node in senders.items():
+        first_send = _first_send_line(node)
+        gates = _gate_lines(node)
+        if first_send is None or not gates or min(gates) > first_send:
+            ungated.append(name)
+    assert not ungated, (
+        f"{path}: these alert paths reach Telegram without passing "
+        f"suppress_if_gated() first (#2104): {sorted(ungated)}"
+    )
+
+
+def test_shared_transport_carries_the_mode_backstop():
+    """#2104: `_send_telegram` itself refuses HTTP when the mode forbids it."""
+    tree = ast.parse(pathlib.Path("src/live/executor.py").read_text())
+    transport = next(
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.AsyncFunctionDef) and n.name == _SHARED_TRANSPORT
+    )
+    backstop = [
+        c.lineno for c in ast.walk(transport)
+        if isinstance(c, ast.Call) and getattr(c.func, "id", "") == "_transport_allows"
+    ]
+    url_line = _first_send_line(transport)
+    assert backstop and url_line and min(backstop) < url_line
+
+
+def test_the_mode_gate_guard_catches_an_ungated_sender(tmp_path):
+    """The #2104 guard's own regression test: an ungated sender must be flagged."""
+    sample = tmp_path / "sample.py"
+    sample.write_text(
+        "class E:\n"
+        "    async def _notify_ungated(self, msg):\n"
+        "        record_fire('x', 'y', severity='CRITICAL',\n"
+        "                    delivery_action='immediate', delivered=True)\n"
+        "        await self._send_telegram(msg)\n"
+        "    async def _notify_gated_too_late(self, msg):\n"
+        "        url = 'https://api.telegram.org/botX/sendMessage'\n"
+        "        if suppress_if_gated('x', 'y', severity='CRITICAL'):\n"
+        "            return\n"
+        "    async def _notify_gated(self, msg):\n"
+        "        if suppress_if_gated('x', 'y', severity='CRITICAL'):\n"
+        "            return\n"
+        "        await self._send_telegram(msg)\n"
+    )
+    senders = _telegram_senders(str(sample))
+    flagged = sorted(
+        name for name, node in senders.items()
+        if not _gate_lines(node) or min(_gate_lines(node)) > _first_send_line(node)
+    )
+    assert flagged == ["_notify_gated_too_late", "_notify_ungated"]

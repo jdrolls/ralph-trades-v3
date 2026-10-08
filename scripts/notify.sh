@@ -23,10 +23,6 @@ MESSAGE_SOURCE=""
 # Overridable so a caller that already parameterises its curl binary (e.g. a stub
 # harness seam) keeps that seam after migrating onto the chokepoint.
 CURL_BIN="${RALPH_NOTIFY_CURL:-curl}"
-# The secondary Buzz sink has the same seam so legacy Telegram harnesses can
-# remain hermetic. It is deliberately invoked through sh: the sink is POSIX-sh
-# and a fresh checkout must not depend on its executable bit being preserved.
-BUZZ_ALERT_BIN="${RALPH_BUZZ_ALERT_BIN:-$SCRIPT_DIR/buzz_alert.sh}"
 
 usage() {
     echo "Usage: $0 --type T --subject S --severity SEV --source SRC (--message TEXT | --message-file FILE | --message-stdin) [--outcome actionable|lifecycle_start|lifecycle_progress|lifecycle_success|lifecycle_resolved|expected_suppressed|benign_close_lag] [--parse-mode HTML|Markdown|MarkdownV2|none] [--disable-preview] [--timeout N] [--payload JSON] [--silent-on-missing-creds] [--print-http-code]" >&2
@@ -107,10 +103,10 @@ resolve_notify_python() {
     printf '%s' python3
 }
 
-# Build one canonical envelope before either sink runs. Shell callers historically
+# Build one canonical envelope before delivery. Shell callers historically
 # passed arbitrary payload JSON, so it is preserved under `details`; the canonical
-# metadata stays outside caller control. The same serialized object is handed to
-# Buzz and the alert_fires writer, preventing split correlation IDs.
+# metadata stays outside caller control. The serialized object is handed to the
+# alert_fires writer so every row carries one correlation ID.
 if envelope_python="$(resolve_notify_python)"; then
     if [[ -n "$PAYLOAD" ]]; then
         ENVELOPE="$("$envelope_python" "$SCRIPT_DIR/alert_envelope.py" \
@@ -121,8 +117,8 @@ if envelope_python="$(resolve_notify_python)"; then
             --type "$TYPE" --subject "$SUBJECT" --severity "$SEVERITY" --source "$SOURCE" \
             2>/dev/null)" || ENVELOPE=""
     fi
-    # #1781: the validated outcome rides inside the envelope so the Buzz sink's
-    # copy carries the same classification the alert_fires row will. The builder
+    # #1781: the validated outcome rides inside the envelope so the persisted
+    # payload carries the same classification as the alert_fires row. The builder
     # script does not take --outcome yet, so this is a best-effort post-stamp;
     # on any failure keep the un-stamped envelope — never empty it.
     if [[ -n "$ENVELOPE" ]]; then
@@ -134,61 +130,32 @@ fi
 # Python is absent or deliberately fails. Production boxes have the engine venv;
 # an empty envelope there is surfaced by the alert_fires writer diagnostic below.
 
-# Telegram remains the primary transport. Buzz is an independently best-effort
-# durable sink, so neither an absent local config nor a sink failure may alter
-# Telegram's stdout, control flow, or exit status.
-#
-# It must ALSO be independent of Telegram's *configuration* (issue #1539). The
-# sink used to live at the bottom of this file, below three guards that exit
-# early — missing notify.endpoint, empty TG_BASE, missing bot token/chat id — so
-# removing the Telegram credentials (exactly what the #1446 cutover contemplates)
-# would have taken all shell-path alerting to zero while looking like a clean
-# cutover. scripts/notify.py never had this bug; its _send_buzz_alert() sits
-# outside the creds guard.
-#
-# The trap is the structural fix, not a stylistic one: the defect was "someone
-# added an early exit above the sink", and three explicit call sites re-open that
-# class the moment a fourth guard is added. send_buzz is idempotent, so the
-# explicit post-Telegram call below keeps the happy-path ordering (Telegram
-# first, never delayed by the secondary sink) and the trap only fires on a path
-# that returned early.
-BUZZ_SENT=0
-send_buzz() {
-    [[ "$BUZZ_SENT" == 1 ]] && return 0
-    BUZZ_SENT=1
-    if [[ -f "$BUZZ_ALERT_BIN" ]]; then
-        if [[ -n "$ENVELOPE" ]]; then
-            printf '%s' "$MESSAGE" | /bin/sh "$BUZZ_ALERT_BIN" \
-                --source "$SOURCE" --severity "$SEVERITY" --subject "$SUBJECT" \
-                --envelope "$ENVELOPE" >/dev/null 2>&1 || true
-        else
-            printf '%s' "$MESSAGE" | /bin/sh "$BUZZ_ALERT_BIN" \
-                --source "$SOURCE" --severity "$SEVERITY" --subject "$SUBJECT" \
-                >/dev/null 2>&1 || true
-        fi
-    fi
-    return 0
-}
-trap send_buzz EXIT
-
 # #1370 invariant: an audit-write failure must never suppress a delivery, and
 # must never be invisible either. Preserve delivery fail-open while surfacing
 # the audit writer's stderr and its non-zero result.
+#
+# Optional args (defaulted so `set -u` never aborts a legacy one-arg call, gotcha
+# #105): $2 = delivery action (default `immediate`), $3 = Telegram-suppression
+# reason stamped into the audit payload (default empty = not suppressed).
 log_delivery() {
     local delivered="$1"
+    local action="${2:-immediate}"
+    local suppressed="${3:-}"
     local py rc=0
     if py="$(resolve_notify_python)"; then
         if [[ -n "$ENVELOPE" ]]; then
             printf '%s' "$MESSAGE" | "$py" "$SCRIPT_DIR/notify.py" --log-only --message-stdin \
               --type "$TYPE" --subject "$SUBJECT" --severity "$SEVERITY" --source "$SOURCE" \
-              --delivered "$delivered" --delivery-action immediate \
+              --delivered "$delivered" --delivery-action "$action" \
               --outcome "$OUTCOME" \
+              ${suppressed:+--telegram-suppressed "$suppressed"} \
               --envelope "$ENVELOPE" >/dev/null || rc=$?
         else
             printf '%s' "$MESSAGE" | "$py" "$SCRIPT_DIR/notify.py" --log-only --message-stdin \
               --type "$TYPE" --subject "$SUBJECT" --severity "$SEVERITY" --source "$SOURCE" \
-              --delivered "$delivered" --delivery-action immediate \
+              --delivered "$delivered" --delivery-action "$action" \
               --outcome "$OUTCOME" \
+              ${suppressed:+--telegram-suppressed "$suppressed"} \
               ${PAYLOAD:+--payload "$PAYLOAD"} >/dev/null || rc=$?
         fi
         if [[ "$rc" -ne 0 ]]; then
@@ -197,6 +164,42 @@ log_delivery() {
     fi
     return 0
 }
+
+# Telegram delivery switch (issue #2104). RALPH_TELEGRAM_MODE = off | critical |
+# all; unset, empty, or unrecognized means `off`. Case-insensitive and trimmed.
+# Same contract as notify.py's telegram_mode() and the live executor/risk sends.
+# A switch-suppressed alert is still audited (delivered=false, action=drop, the
+# reason in the payload) and is SUCCESS for the caller: exit 0, no stdout, so
+# cron wrappers do not start failing because the owner muted the phone.
+# Pure bash on purpose (bash 3.2-safe, no tr/awk): stub harnesses run this with
+# a minimal PATH, and a missing external tool must not silently flip the mode.
+trim_ws() {
+    local v="$1"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    printf '%s' "$v"
+}
+telegram_mode() {
+    case "$(trim_ws "${RALPH_TELEGRAM_MODE:-}")" in
+        [Aa][Ll][Ll]) printf '%s' all ;;
+        [Cc][Rr][Ii][Tt][Ii][Cc][Aa][Ll]) printf '%s' critical ;;
+        *) printf '%s' off ;;
+    esac
+}
+TG_MODE="$(telegram_mode)"
+TG_ALLOWED=0
+case "$TG_MODE" in
+    all) TG_ALLOWED=1 ;;
+    critical)
+        case "$(trim_ws "$SEVERITY")" in
+            [Cc][Rr][Ii][Tt][Ii][Cc][Aa][Ll]) TG_ALLOWED=1 ;;
+        esac
+        ;;
+esac
+if [[ "$TG_ALLOWED" != 1 ]]; then
+    log_delivery false drop "mode=$TG_MODE"
+    exit 0
+fi
 
 if [[ ! -s "$SCRIPT_DIR/notify.endpoint" ]]; then
     echo "notify.sh: missing or empty notify.endpoint" >&2
@@ -235,11 +238,6 @@ else
     DELIVERED=false
 fi
 log_delivery "$DELIVERED"
-
-# Publish to Buzz in the same position as before so the happy path keeps its
-# Telegram-first ordering; the EXIT trap installed above covers every early-exit
-# path this call cannot reach.
-send_buzz
 
 # Callers with status-aware logging (e.g. distinct lines for 401/429/000) opt in
 # here so migrating onto the chokepoint does not flatten their diagnostics.

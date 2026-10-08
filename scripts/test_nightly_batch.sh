@@ -20,6 +20,9 @@
 #
 # Run:  bash scripts/test_nightly_batch.sh   (exit 0 = all pass)
 set -uo pipefail
+# Issue #2104: notify.sh defaults to RALPH_TELEGRAM_MODE=off (no Telegram send);
+# this harness asserts on Telegram sends, so it runs in `all` mode.
+export RALPH_TELEGRAM_MODE=all
 
 THIS_DIR="$(cd "$(dirname "$0")" && pwd)"
 SRC="$THIS_DIR/nightly-batch.sh"

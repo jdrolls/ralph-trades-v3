@@ -815,9 +815,8 @@ def test_m3_send_telegram_drops_parse_mode():
     with patch.object(etm, "TELEGRAM_BOT_TOKEN", "xxx"), \
          patch.object(etm, "TELEGRAM_CHAT_ID", "111"):
         # `send_telegram` routes through scripts.notify, whose durable audit
-        # and secondary sink are unrelated to this payload-shape regression.
-        # Keep this test hermetic: never reach the local or production DB or
-        # spawn the Buzz notifier.
+        # is unrelated to this payload-shape regression. Keep this test
+        # hermetic: never reach the local or production DB.
         scripts_dir = etm.os.path.abspath(
             etm.os.path.join(etm.os.path.dirname(__file__), "../../scripts")
         )
@@ -828,10 +827,10 @@ def test_m3_send_telegram_drops_parse_mode():
         with patch.object(notification, "_load_telegram_environment", lambda: None), \
              patch.dict(notification.os.environ, {
                  "TELEGRAM_BOT_TOKEN": "xxx", "TELEGRAM_CHAT_ID": "111",
+             "RALPH_TELEGRAM_MODE": "all",
              }), \
              patch.object(notification.urlrequest, "urlopen", _fake_urlopen), \
-             patch.object(notification, "_append_alert_fire", lambda **_row: True), \
-             patch.object(notification, "_send_buzz_alert", lambda *_args, **_kwargs: None):
+             patch.object(notification, "_append_alert_fire", lambda **_row: True):
             etm.send_telegram(
                 "instrument <NQ.v.0> failed: <oops>",
                 no_telegram=False,

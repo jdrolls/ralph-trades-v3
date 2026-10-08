@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Stub harness for archive-telemetry-wrapper.sh. No database, no live notify.
 set -uo pipefail
-export RALPH_BUZZ_ALERT_ENV=/dev/null
+# Issue #2104: notify.sh defaults to RALPH_TELEGRAM_MODE=off (no Telegram send);
+# this harness asserts on Telegram sends, so it runs in `all` mode.
+export RALPH_TELEGRAM_MODE=all
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 WRAPPER="$ROOT/scripts/archive-telemetry-wrapper.sh"
 PASS=0
@@ -25,7 +27,6 @@ STUB="$WORK/stubbin"
 mkdir -p "$PROJECT/scripts" "$PROJECT/engine/.venv/bin" "$STUB"
 cp "$WRAPPER" "$PROJECT/scripts/archive-telemetry-wrapper.sh"
 cp "$ROOT/scripts/notify.sh" "$ROOT/scripts/notify.endpoint" "$PROJECT/scripts/"
-[[ -f "$ROOT/scripts/buzz_alert.sh" ]] && cp "$ROOT/scripts/buzz_alert.sh" "$PROJECT/scripts/"
 chmod +x "$PROJECT/scripts/archive-telemetry-wrapper.sh" "$PROJECT/scripts/notify.sh"
 printf 'TELEGRAM_BOT_TOKEN=x\nTELEGRAM_CHAT_ID=y\n' > "$PROJECT/engine/.env"
 

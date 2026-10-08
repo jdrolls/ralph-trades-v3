@@ -195,7 +195,6 @@ else # live
         ralph-payout-eligibility # (#1224) read-only eligibility computation off the money-path DB + notify chokepoint; no orders, IBKR gateway, or engine pause
         ralph-account-snapshot-liveness # (#1055) read-only NT account-snapshot liveness pager
         ralph-sl-floor-recheck # (#1460) idempotent winner sl_floor_status reconcile off the local DB + notify chokepoint; no orders, IBKR gateway, or engine pause
-        ralph-buzz-parity-canary # (#1539) read-only alert_fires aggregate + Buzz channel read; no orders, IBKR gateway, or engine pause
         ralph-firm-score-staleness-watchdog # (#822, armed by #2107) one read-only winner_firm_scores_current query + notify chokepoint; no orders, IBKR gateway, or engine pause
         ralph-incident-observer # (#1584) monitoring-only, idempotent alert_fires-to-lifecycle DB projection; no broker, orders, services, UI, leases, or escalations
         ralph-timer-smoke-audit # (#1421) THIS audit — see the discovery block for the bounded-recursion note

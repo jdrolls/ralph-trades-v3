@@ -3,6 +3,9 @@
 # Runs entirely with fake psql/curl: no database and no network are touched.
 
 set -uo pipefail
+# Issue #2104: notify.sh defaults to RALPH_TELEGRAM_MODE=off (no Telegram send);
+# this harness asserts on Telegram sends, so it runs in `all` mode.
+export RALPH_TELEGRAM_MODE=all
 
 WD_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/winner_freshness_watchdog.sh"
 WORK="$(mktemp -d)"

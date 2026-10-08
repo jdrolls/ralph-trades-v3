@@ -9,9 +9,9 @@
 #
 # flock + timeout are Linux-only — stubbed here so the harness runs on macOS.
 #
-# Hermetic (gotcha #119): keep the Buzz alert sink inert so running this
-# harness never publishes to the live #ralph-alerts channel.
-export RALPH_BUZZ_ALERT_ENV=/dev/null
+# Issue #2104: notify.sh defaults to RALPH_TELEGRAM_MODE=off (no Telegram send);
+# this harness asserts on Telegram sends, so it runs in `all` mode.
+export RALPH_TELEGRAM_MODE=all
 # Run: bash scripts/test_overnight_follower_heartbeat_wrapper.sh   (exit 0 = PASS)
 set -uo pipefail
 
