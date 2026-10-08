@@ -55,6 +55,38 @@ _DEFAULT_COVERAGE_HISTORY_DAYS = 14
 _DEFAULT_CLOSURE_SESSIONS = 5
 _NEW_YORK = ZoneInfo("America/New_York")
 
+# Non-terminal prop-follower statuses, verbatim from the two follower queries below.
+# The prop_farm_accounts CHECK constraint's remaining values ('blown', 'closed') are
+# terminal: a blown seat that already carries its status is not news (#2100).
+_ACTIVE_FOLLOWER_STATUSES = (
+    "eval", "eval_passed", "pa_pending", "pa_active", "funded", "payout_received",
+)
+
+# ── Follower-restriction detector (#2100, gotcha #87) ──────────────────────────
+# A blown / locked prop account stays connected and keeps reporting snapshots, but
+# its broker refuses every copied order. BX103090-09 rejected every Copied order for
+# two weeks with nothing paging. This pass reads Rejected Copied order events.
+_RESTRICTION_ALERT_TYPE = "dark-follower-liveness-restriction"
+_RESTRICTION_SUBJECT_PREFIX = "restriction:"
+_DEFAULT_RESTRICTION_LOOKBACK_HOURS = 24
+# Re-page a persisting restriction roughly once per day (1440 min).
+_RESTRICTION_REMINDER_MINUTES = 1440
+# Candidate (no native text) needs repeated entry rejections: one rejected market
+# order is routinely explained by a transient price/session condition.
+_RESTRICTION_CANDIDATE_MIN_MARKET_REJECTS = 2
+# Broker text that PROVES the seat is locked: Rithmic/Bulenox blown accounts reject
+# with "Order can be placed by administrators only"; Apex liquidation-only seats
+# reject entries the same way (gotcha #87 family).
+_RESTRICTION_REASON_PATTERNS = ("administrators only", "liquidation only")
+# Broker text that explains a reject WITHOUT any account restriction. Any of these on
+# a candidate's market rejects vetoes the candidate page.
+_NON_RESTRICTION_REASON_PATTERNS = (
+    "price must be",                 # "sell order stop price must be below trade price"
+    "outside the price limits",      # "...current price is outside the price limits..."
+    "no market data available",      # "There is no market data available to drive..."
+)
+_RESTRICTION_ROW_LIMIT = 5000
+
 
 @dataclass(frozen=True)
 class FollowerObservation:
@@ -148,6 +180,32 @@ class StaleScopeExit:
     subject_id: str
     original_subject_id: str
     account_names: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RejectedCopyRow:
+    """One Rejected ``Copied`` order event on a non-terminal prop follower (#2100)."""
+
+    account_name: str
+    firm: str
+    order_type: str
+    native_reason: Optional[str]
+    nt_time: datetime
+
+
+@dataclass(frozen=True)
+class FollowerRestrictionFinding:
+    """A follower whose broker is refusing copied orders (gotcha #87 family)."""
+
+    subject_id: str
+    account_name: str
+    firm: str
+    classification: str  # "confirmed" | "candidate"
+    reject_count: int
+    market_reject_count: int
+    first_reject_at: datetime
+    last_reject_at: datetime
+    sample_native_reason: Optional[str]
 
 
 @dataclass(frozen=True)
@@ -900,6 +958,200 @@ def _subject_is_stale_scoped(subject_id: str, stale_accounts: set[str]) -> bool:
     )
 
 
+def _reason_matches(reason: Optional[str], patterns: Sequence[str]) -> bool:
+    """Case-insensitive substring match of broker native text against patterns."""
+    if not reason:
+        return False
+    folded = " ".join(reason.split()).casefold()
+    return any(pattern.casefold() in folded for pattern in patterns)
+
+
+def restriction_subject_id(classification: str, account_name: str) -> str:
+    """Dedup subject: one per account AND class, so candidate→confirmed re-pages."""
+    return f"{_RESTRICTION_SUBJECT_PREFIX}{classification}:{account_name}"
+
+
+def evaluate_follower_restrictions(
+    rows: Sequence[RejectedCopyRow],
+) -> tuple[FollowerRestrictionFinding, ...]:
+    """Classify per-account rejected copied orders without DB or clock access.
+
+    * confirmed — at least one reject's native text names an account restriction
+      (``administrators only`` / ``liquidation only``).
+    * candidate — at least ``_RESTRICTION_CANDIDATE_MIN_MARKET_REJECTS`` rejected
+      Market (entry) copies and none of those market rejects carries a known
+      non-restriction explanation. NULL native text is unknown, not exculpatory:
+      before the issue2100 addon is compiled every reason is NULL.
+    """
+    by_account: dict[str, list[RejectedCopyRow]] = {}
+    for row in rows:
+        by_account.setdefault(row.account_name, []).append(row)
+
+    findings: list[FollowerRestrictionFinding] = []
+    for account_name in sorted(by_account):
+        account_rows = sorted(by_account[account_name], key=lambda r: _to_aware_utc(r.nt_time))
+        restricted = [r for r in account_rows
+                      if _reason_matches(r.native_reason, _RESTRICTION_REASON_PATTERNS)]
+        market = [r for r in account_rows if (r.order_type or "").strip().lower() == "market"]
+        if restricted:
+            classification = "confirmed"
+            sample = restricted[-1].native_reason
+        elif (len(market) >= _RESTRICTION_CANDIDATE_MIN_MARKET_REJECTS
+              and not any(_reason_matches(r.native_reason, _NON_RESTRICTION_REASON_PATTERNS)
+                          for r in market)):
+            classification = "candidate"
+            sample = next((r.native_reason for r in reversed(market) if r.native_reason), None)
+        else:
+            continue
+        findings.append(FollowerRestrictionFinding(
+            subject_id=restriction_subject_id(classification, account_name),
+            account_name=account_name,
+            firm=account_rows[0].firm,
+            classification=classification,
+            reject_count=len(account_rows),
+            market_reject_count=len(market),
+            first_reject_at=_to_aware_utc(account_rows[0].nt_time),
+            last_reject_at=_to_aware_utc(account_rows[-1].nt_time),
+            sample_native_reason=sample,
+        ))
+    return tuple(findings)
+
+
+def load_rejected_copies(
+    account_name: Optional[str], lookback_hours: int, now_utc: datetime,
+) -> list[RejectedCopyRow]:
+    """Read Rejected ``Copied`` order events on non-terminal prop followers.
+
+    Follower scope is the same ``prop_farm_accounts`` ⨝ ``sim_accounts`` join and
+    non-terminal status set as ``load_active_followers``. Read-only.
+    """
+    if lookback_hours <= 0:
+        raise ValueError("restriction lookback_hours must be > 0")
+    from sqlalchemy import text
+    from src.database.connection import get_db
+
+    account_clause = "AND pfa.account_name = :account_name" if account_name else ""
+    statuses = ", ".join(f"'{status}'" for status in _ACTIVE_FOLLOWER_STATUSES)
+    query = text(f"""
+        SELECT noe.account AS account_name,
+               COALESCE(pfa.firm, 'unknown') AS firm,
+               COALESCE(noe.order_type, '') AS order_type,
+               noe.native_reason,
+               noe.nt_time
+          FROM nt_order_events noe
+          JOIN prop_farm_accounts pfa ON pfa.account_name = noe.account
+          JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
+         WHERE noe.order_state = 'Rejected'
+           AND BTRIM(noe.order_name) = 'Copied'
+           AND noe.nt_time >= :since
+           AND pfa.status IN ({statuses})
+           {account_clause}
+         ORDER BY noe.account, noe.nt_time
+         LIMIT {_RESTRICTION_ROW_LIMIT}
+    """)
+    params: dict[str, object] = {
+        "since": _to_aware_utc(now_utc) - timedelta(hours=lookback_hours),
+    }
+    if account_name:
+        params["account_name"] = account_name
+    with get_db() as db:
+        rows = db.execute(query, params).fetchall()
+
+    result: list[RejectedCopyRow] = []
+    for row in rows:
+        name = _row_value(row, "account_name")
+        firm = _row_value(row, "firm")
+        order_type = _row_value(row, "order_type")
+        reason = _row_value(row, "native_reason")
+        nt_time = _row_value(row, "nt_time")
+        if not isinstance(name, str) or not name or not isinstance(firm, str):
+            raise RuntimeError("restriction query returned blank account or firm")
+        if not isinstance(nt_time, datetime):
+            raise RuntimeError("restriction query returned non-datetime nt_time")
+        result.append(RejectedCopyRow(
+            account_name=name, firm=firm, order_type=str(order_type or ""),
+            native_reason=reason if isinstance(reason, str) and reason.strip() else None,
+            nt_time=_to_aware_utc(nt_time),
+        ))
+    return result
+
+
+def _restriction_pass(
+    account_name: Optional[str], lookback_hours: int, now: datetime, dry_run: bool,
+) -> dict[str, object]:
+    """Run the #2100 detector in full isolation from the dark-follower evaluation.
+
+    Any exception (missing column, DB error, dedup failure) is logged to stderr and
+    reported as ``restriction_check_errors=1``; it never alters the dark-follower
+    result or the process exit code.
+    """
+    result: dict[str, object] = {
+        "restriction_findings": [],
+        "restriction_suppressed_dedup": 0,
+        "restriction_check_errors": 0,
+        "restriction_lookback_hours": lookback_hours,
+    }
+    try:
+        findings = evaluate_follower_restrictions(
+            load_rejected_copies(account_name, lookback_hours, now))
+        if dry_run:
+            result["restriction_findings"] = list(findings)
+            return result
+        classify_fire, record_fire, list_open, acknowledge = _dedup_helpers()
+        open_subjects = {
+            subject for subject in list_open(_RESTRICTION_ALERT_TYPE)
+            if isinstance(subject, str) and subject.startswith(_RESTRICTION_SUBJECT_PREFIX)
+        }
+        surfaced: list[FollowerRestrictionFinding] = []
+        suppressed = 0
+        for finding in findings:
+            classification = classify_fire(
+                _RESTRICTION_ALERT_TYPE, finding.subject_id, _RESTRICTION_REMINDER_MINUTES)
+            if classification in ("new", "reminder"):
+                surfaced.append(finding)
+                record_fire(_RESTRICTION_ALERT_TYPE, finding.subject_id)
+            elif classification == "suppressed":
+                suppressed += 1
+            else:
+                raise RuntimeError(f"unexpected alert dedup classification: {classification!r}")
+        # Silently close subjects whose rejects aged out of the window (or whose
+        # account was marked terminal). A scoped diagnostic run may only close its
+        # own account's subjects.
+        current = {finding.subject_id for finding in findings}
+        for subject_id in sorted(open_subjects - current):
+            if account_name is not None and not subject_id.endswith(f":{account_name}"):
+                continue
+            acknowledge(_RESTRICTION_ALERT_TYPE, subject_id)
+        result["restriction_findings"] = surfaced
+        result["restriction_suppressed_dedup"] = suppressed
+    except Exception as exc:  # Isolation contract: never break the dark-follower pass.
+        print(f"dark-follower-liveness: restriction check failed (isolated): {exc!r}",
+              file=sys.stderr)
+        result["restriction_findings"] = []
+        result["restriction_suppressed_dedup"] = 0
+        result["restriction_check_errors"] = 1
+    return result
+
+
+def _restriction_line(finding: FollowerRestrictionFinding) -> str:
+    """Render one WARNING-class page line with diagnosis, action, and confirm SQL."""
+    first_date = finding.first_reject_at.astimezone(_NEW_YORK).date().isoformat()
+    reason = (finding.sample_native_reason or "NULL (addon < issue2100 or no text)")
+    reason = " ".join(reason.split())[:200]
+    return (
+        "⚠️ FOLLOWER_RESTRICTION: dark-follower-liveness "
+        f"class={finding.classification} account={finding.account_name} firm={finding.firm} "
+        f"rejected_copies={finding.reject_count} market_rejects={finding.market_reject_count} "
+        f"first_reject={finding.first_reject_at.isoformat()} "
+        f"last_reject={finding.last_reject_at.isoformat()} "
+        f"native_reason=\"{reason}\" | meaning: gotcha #87 — broker refuses every copied "
+        "order; the account is blown/locked (admin-only or liquidation-only), not a "
+        f"permission problem | action: disarm the Apex Copier tab mirroring to {finding.account_name} "
+        f"| confirm: UPDATE prop_farm_accounts SET status='blown', blown_date='{first_date}' "
+        f"WHERE account_name='{finding.account_name}';"
+    )
+
+
 def run(
     stale_minutes: int,
     min_master_fills: int,
@@ -913,6 +1165,7 @@ def run(
     settle_seconds: int = _DEFAULT_SETTLE_SECONDS,
     pair_window_seconds: int = _DEFAULT_PAIR_WINDOW_SECONDS,
     stamp_skew_seconds: int = _DEFAULT_STAMP_SKEW_SECONDS,
+    restriction_lookback_hours: int = _DEFAULT_RESTRICTION_LOOKBACK_HOURS,
 ) -> tuple[int, dict[str, object]]:
     """Load, evaluate, deduplicate, and return a JSON-ready monitor result."""
     now = _to_aware_utc(now_utc if now_utc is not None else datetime.now(timezone.utc))
@@ -1067,6 +1320,11 @@ def run(
                 acknowledge(_ALERT_TYPE, subject_id)
                 resolved.append(subject_id)
 
+    # #2100: runs only after the dark-follower pass completed, so a restriction
+    # page is never dedup-recorded by a run whose output is then discarded by a
+    # fail-closed error. _restriction_pass swallows its own failures.
+    restriction = _restriction_pass(account_name, restriction_lookback_hours, now, dry_run)
+
     payload: dict[str, object] = {
         "followers_checked": evaluation.followers_checked,
         "findings": len(surfaced),
@@ -1086,6 +1344,7 @@ def run(
         "resolved": resolved,
         "stale_scope_exits": stale_scope_exits,
     }
+    payload.update(restriction)
     return 0, payload
 
 
@@ -1169,6 +1428,13 @@ def _output_lines(payload: dict[str, object], include_json: bool) -> list[str]:
             f"subject={notice.original_subject_id} "
             f"accounts={','.join(notice.account_names)}"
         )
+    restriction_findings = payload.get("restriction_findings", [])
+    if not isinstance(restriction_findings, list):
+        raise RuntimeError("internal payload has invalid restriction_findings")
+    for restriction in restriction_findings:
+        if not isinstance(restriction, FollowerRestrictionFinding):
+            raise RuntimeError("internal payload contained an invalid restriction finding")
+        lines.append(_restriction_line(restriction))
     summary = (f"SUMMARY: followers_checked={payload['followers_checked']} "
                f"findings={payload['findings']} ok={payload['ok']} errors={payload['errors']}")
     if payload["skipped_stale"]:
@@ -1185,11 +1451,19 @@ def _output_lines(payload: dict[str, object], include_json: bool) -> list[str]:
         summary += f" stale_scope_suppressed={payload['stale_scope_suppressed']}"
     if stale_scope_exits:
         summary += f" stale_scope_exits={len(stale_scope_exits)}"
+    if restriction_findings:
+        summary += f" follower_restrictions={len(restriction_findings)}"
+    if payload.get("restriction_suppressed_dedup", 0):
+        summary += f" restriction_suppressed_dedup={payload['restriction_suppressed_dedup']}"
+    if payload.get("restriction_check_errors", 0):
+        summary += f" restriction_check_errors={payload['restriction_check_errors']}"
     lines.append(summary)
     if include_json:
         serializable = dict(payload)
         serializable["surfaced"] = [finding.__dict__ for finding in surfaced]
         serializable["stale_scope_exits"] = [notice.__dict__ for notice in stale_scope_exits]
+        serializable["restriction_findings"] = [
+            finding.__dict__ for finding in restriction_findings]
         lines.append(json.dumps(serializable, default=str))
     return lines
 
@@ -1218,6 +1492,8 @@ def main() -> int:
         "DARK_FOLLOWER_STAMP_SKEW_SECONDS", str(_DEFAULT_STAMP_SKEW_SECONDS)))
     parser.add_argument("--closure-sessions", default=os.getenv(
         "DARK_FOLLOWER_CLOSURE_SESSIONS", str(_DEFAULT_CLOSURE_SESSIONS)))
+    parser.add_argument("--restriction-lookback-hours", default=os.getenv(
+        "DARK_FOLLOWER_RESTRICTION_LOOKBACK_HOURS", str(_DEFAULT_RESTRICTION_LOOKBACK_HOURS)))
     parser.add_argument("--account-name", default=None)
     args = parser.parse_args()
 
@@ -1235,11 +1511,13 @@ def main() -> int:
     stamp_skew_seconds = _positive_int(args.stamp_skew_seconds)
     closure_sessions = _positive_int(args.closure_sessions)
     days = _positive_int(args.days)
+    restriction_lookback_hours = _positive_int(args.restriction_lookback_hours)
     if (stale_minutes is None or min_master_fills is None or reminder_minutes is None
             or coverage_floor is None or min_coverage_sample is None
             or settle_seconds is None or pair_window_seconds is None
             or stamp_skew_seconds is None
-            or closure_sessions is None or days is None):
+            or closure_sessions is None or days is None
+            or restriction_lookback_hours is None):
         return _error("invalid config (positive integers and coverage floor in (0, 1] required)")
 
     try:
@@ -1260,6 +1538,7 @@ def main() -> int:
                 coverage_floor=coverage_floor, min_coverage_sample=min_coverage_sample,
                 settle_seconds=settle_seconds, pair_window_seconds=pair_window_seconds,
                 stamp_skew_seconds=stamp_skew_seconds,
+                restriction_lookback_hours=restriction_lookback_hours,
             )
             lines = _output_lines(payload, args.json)
     except Exception as exc:  # Monitoring cannot prove safety after any read failure.

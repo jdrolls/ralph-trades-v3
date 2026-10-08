@@ -53,7 +53,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ── Configuration ──────────────────────────────────────────────────────
         // Bump ADDON_VERSION on every recompile so the deploy step can visually
         // confirm the new DLL loaded (look for the version string in NT Output).
-        private const string ADDON_VERSION   = "v2026-10-08-issue2097-critical-post-retry";
+        private const string ADDON_VERSION   = "v2026-10-08-issue2100-native-reason";
         // TODO: replace with value of RALPH_NT_WEBHOOK_TOKEN from ralph-live .env
         private const string AUTH_TOKEN      = "ba73e9204e28040cae9de0903aa8fdd55760c6e6cabb99e9f8c7a45ced8f10a1";
         // Endpoints target ralph-live (money-path box since the dora split).
@@ -537,10 +537,28 @@ namespace NinjaTrader.NinjaScript.AddOns
                 // NT's DateTimeKind (mirrors the fill handler's timestamp).
                 string timestamp  = DateTime.SpecifyKind(e.Time, DateTimeKind.Utc).ToString("o");
 
-                Log($"ORDER account={account} instrument={instrument} name={orderName} type={orderType} " +
-                    $"action={orderAction} state={orderState} oco={ocoId} order_id={orderId}");
+                // Issue #2100: the broker's native rejection text (e.g. "Order can be
+                // placed by administrators only" = gotcha #87 blown/locked account) was
+                // never exported, so nt_order_events.native_reason stayed NULL and the
+                // restriction detector had nothing to classify. Read both fields in
+                // their own guard — a failure here must never drop the order event.
+                string nativeError = null;
+                string errorCode   = null;
+                try
+                {
+                    nativeError = e.Comment;  // NT8 OrderEventArgs has no NativeError; the log's "Native error=" is Comment
+                    errorCode   = e.Error.ToString();
+                }
+                catch (Exception exErr)
+                {
+                    Log($"ORDER_NATIVE_ERROR_READ_FAILED order_id={orderId} err={exErr.Message}");
+                }
 
-                var payload = JsonConvert.SerializeObject(new Dictionary<string, object>
+                Log($"ORDER account={account} instrument={instrument} name={orderName} type={orderType} " +
+                    $"action={orderAction} state={orderState} oco={ocoId} order_id={orderId}" +
+                    (string.IsNullOrWhiteSpace(nativeError) ? "" : $" native_error='{nativeError}'"));
+
+                var fields = new Dictionary<string, object>
                 {
                     ["order_id"]     = orderId,
                     ["account"]      = account,
@@ -554,7 +572,14 @@ namespace NinjaTrader.NinjaScript.AddOns
                     ["limit_price"]  = e.LimitPrice,
                     ["stop_price"]   = e.StopPrice,
                     ["timestamp"]    = timestamp,
-                });
+                };
+                if (!string.IsNullOrEmpty(errorCode))
+                    fields["error_code"] = errorCode;
+                // Omit the key when blank: server.py's normalized_native_reason takes the
+                // first PRESENT key, so an empty string must not be sent as evidence.
+                if (!string.IsNullOrWhiteSpace(nativeError))
+                    fields["native_reason"] = nativeError;
+                var payload = JsonConvert.SerializeObject(fields);
 
                 long startMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 Task.Run(async () => await PostOrderEventAsync(payload, account, orderId, startMs).ConfigureAwait(false));

@@ -34,6 +34,7 @@ echo "python3 \$@" >> "$TRANSCRIPT"
 case "$mode" in
   alarm) echo "🚨 ALARM: dark-follower-liveness DARK_FOLLOWER account=PA-123 firm=Apex master=SIM-1 master_fills=2 session_start=2026-07-13T13:30:00+00:00"; echo "SUMMARY: followers_checked=2 findings=1 ok=1 errors=0"; exit 0 ;;
   stale) echo "⚠️ STALE_SCOPE_EXIT: dark-follower-liveness subject=__whole_copier_dark__:PA-123 accounts=PA-123"; echo "SUMMARY: followers_checked=1 findings=0 ok=0 errors=0 skipped_stale=1 stale_scope_exits=1"; exit 0 ;;
+  restricted) echo "⚠️ FOLLOWER_RESTRICTION: dark-follower-liveness class=confirmed account=BX103090-09 firm=bulenox rejected_copies=3 market_rejects=2 native_reason=\"Order can be placed by administrators only\" | action: disarm the Apex Copier tab mirroring to BX103090-09"; echo "SUMMARY: followers_checked=2 findings=0 ok=2 errors=0 follower_restrictions=1"; exit 0 ;;
   error) echo "SUMMARY: followers_checked=0 findings=0 ok=0 errors=1"; exit 1 ;;
   clean) echo "SUMMARY: followers_checked=2 findings=0 ok=2 errors=0"; exit 0 ;;
   *) echo "SUMMARY: followers_checked=0 findings=0 ok=0 errors=0"; exit 0 ;;
@@ -89,6 +90,17 @@ grep -q 'STALE_SCOPE_EXIT' "$TRANSCRIPT" && pass "page includes stale-scope noti
 grep -q 'notify --type dark_follower_liveness --subject dark_follower --severity WARNING' "$TRANSCRIPT" \
     && pass "stale-scope audit classification is actionable liveness WARNING" \
     || fail "stale-scope audit classification mismatch"
+rm -rf "$TEST_TMP"
+
+echo "── CASE follower restriction (WARNING, #2100) ──"
+run_case restricted
+[[ "$RC" -eq 0 ]] && pass "restriction finding exits 0" || fail "restriction exit was $RC"
+grep -q 'FOLLOWER RESTRICTED' "$TRANSCRIPT" && pass "FOLLOWER RESTRICTED page fired" || fail "restriction page missing"
+grep -q 'account=BX103090-09' "$TRANSCRIPT" && pass "page names the restricted account" || fail "restricted account missing"
+grep -q 'notify --type dark_follower_restriction --subject dark_follower --severity WARNING' "$TRANSCRIPT" \
+    && pass "restriction page is a delivered WARNING" \
+    || fail "restriction severity/type mismatch"
+grep -q 'severity CRITICAL' "$TRANSCRIPT" && fail "restriction escalated to CRITICAL" || pass "restriction did not page CRITICAL"
 rm -rf "$TEST_TMP"
 
 echo "── CASE timeout (TIMED OUT) ──"
