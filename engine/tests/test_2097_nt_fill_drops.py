@@ -632,9 +632,25 @@ def test_gap_sql_validates_side_and_exclusive_replay_attribution():
 
 # ── 4. addon retry contract (static; the deploy is a human NT recompile) ─────
 
+def test_addon_exports_native_rejection_text_without_risking_the_event_thread():
+    """#2100: OnAccountOrder must ship e.Comment (NT log "Native error") as `native_reason`."""
+    source = _ADDON_PATH.read_text()
+    handler = source[source.index("private void OnAccountOrder"):]
+    handler = handler[: handler.index("// ── Account-item update handler")]
+    assert "e.Comment" in handler and "e.NativeError" not in handler and "e.Error.ToString()" in handler
+    assert 'fields["native_reason"] = nativeError' in handler
+    assert 'fields["error_code"] = errorCode' in handler
+    # Key is omitted when blank so it never shadows a later normalizer key.
+    assert "if (!string.IsNullOrWhiteSpace(nativeError))" in handler
+    # The read sits in its own guard inside the handler-wide catch.
+    assert "ORDER_NATIVE_ERROR_READ_FAILED" in handler
+    assert "ORDER_HANDLER_FAILED" in handler
+
+
 def test_addon_retries_critical_posts_and_bumps_version():
     source = _ADDON_PATH.read_text()
-    assert 'ADDON_VERSION   = "v2026-10-08-issue2097-critical-post-retry"' in source
+    # Superseded by #2100 (native_reason export); the retry contract below still holds.
+    assert 'ADDON_VERSION   = "v2026-10-08-issue2100-native-reason"' in source
     retryable = source[source.index("private static bool IsRetryableStatus"):]
     retryable = retryable[: retryable.index("}") + 1]
     for token in ("408", "429", "500", "599"):

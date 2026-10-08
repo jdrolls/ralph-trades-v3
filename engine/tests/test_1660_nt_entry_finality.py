@@ -228,6 +228,28 @@ def test_order_update_code_before_migration_preserves_native_rejection_then_uses
     assert params[-2:] == (payload["reason"], "a" * 64)
 
 
+def test_issue2100_addon_native_reason_key_reaches_the_indexed_column():
+    # Exact shape the issue2100 RalphFillsExporter emits for a blown Bulenox seat:
+    # `native_reason` (NT's e.Comment — logged by NT as "Native error") plus `error_code` (e.Error enum name).
+    payload = _order_update_payload(
+        account="BX103090-09", order_name="Copied", order_type="Market",
+        native_reason="Order  can be placed by\nadministrators only",
+        error_code="OrderRejected",
+    )
+    payload.pop("reason")
+    assert server.normalized_native_reason(payload) == "Order can be placed by administrators only"
+    sql, params, _ = server.order_insert_plan(
+        server.ORDER_FINALITY_COLUMNS, payload, 1, None, None,
+    )
+    assert sql == server.ORDER_INSERT_SQL
+    assert params[-2] == "Order can be placed by administrators only"
+    # error_code is retained in raw_json only; it is not mistaken for native text.
+    assert params[-3].adapted["error_code"] == "OrderRejected"
+    no_text = _order_update_payload(error_code="OrderRejected")
+    no_text.pop("reason")
+    assert server.normalized_native_reason(no_text) is None
+
+
 def test_malformed_optional_correlation_is_retained_raw_but_not_trusted_for_finality():
     payload = _order_update_payload(decision_fingerprint="not-a-fingerprint")
     sql, params, migration_required = server.order_insert_plan(

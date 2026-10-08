@@ -18,6 +18,26 @@ monitor = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = monitor
 _SPEC.loader.exec_module(monitor)
 
+_REAL_LOAD_REJECTED_COPIES = monitor.load_rejected_copies
+_RESTRICTION_LOADER_PATCH = None
+
+
+def setUpModule() -> None:
+    """Keep every pre-#2100 run() test hermetic: the restriction pass sees no rows.
+
+    Tests that exercise the #2100 detector patch ``load_rejected_copies`` explicitly.
+    """
+    global _RESTRICTION_LOADER_PATCH
+    from unittest.mock import patch
+
+    _RESTRICTION_LOADER_PATCH = patch.object(monitor, "load_rejected_copies", lambda *a, **k: [])
+    _RESTRICTION_LOADER_PATCH.start()
+
+
+def tearDownModule() -> None:
+    if _RESTRICTION_LOADER_PATCH is not None:
+        _RESTRICTION_LOADER_PATCH.stop()
+
 
 class DarkFollowerLivenessTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -1141,6 +1161,346 @@ class StaleScopeExitReplayTests(unittest.TestCase):
         self.assertTrue(lines[0].startswith("⚠️ STALE_SCOPE_EXIT:"))
         self.assertNotIn("✅ RESOLVED", lines[0])
         self.assertIn("stale_scope_exits=1", lines[-1])
+
+
+class FollowerRestrictionTests(unittest.TestCase):
+    """#2100: page when a prop follower's broker refuses copied orders (gotcha #87)."""
+
+    ADMIN_ONLY = "Order can be placed by administrators only"
+
+    def setUp(self) -> None:
+        self.now = datetime(2026, 10, 8, 15, tzinfo=timezone.utc)
+        self.open_subjects: dict[str, dict[str, datetime]] = {}
+        self.recorded: list[tuple[str, str]] = []
+        self.acknowledged: list[tuple[str, str]] = []
+
+    def reject(self, account: str = "BX103090-09", *, order_type: str = "Market",
+               reason: str | None = None, minutes_ago: int = 30,
+               firm: str = "bulenox") -> object:
+        return monitor.RejectedCopyRow(
+            account, firm, order_type, reason, self.now - timedelta(minutes=minutes_ago))
+
+    def _dedup_helpers(self) -> tuple[object, object, object, object]:
+        def classify_fire(alert_type: str, subject_id: str, reminder_minutes: int) -> str:
+            last = self.open_subjects.get(alert_type, {}).get(subject_id)
+            if last is None:
+                return "new"
+            if self.now - last < timedelta(minutes=reminder_minutes):
+                return "suppressed"
+            return "reminder"
+
+        def record_fire(alert_type: str, subject_id: str) -> None:
+            self.open_subjects.setdefault(alert_type, {})[subject_id] = self.now
+            self.recorded.append((alert_type, subject_id))
+
+        def list_open(alert_type: str) -> list[str]:
+            return sorted(self.open_subjects.get(alert_type, {}))
+
+        def acknowledge(alert_type: str, subject_id: str) -> None:
+            self.open_subjects.get(alert_type, {}).pop(subject_id, None)
+            self.acknowledged.append((alert_type, subject_id))
+
+        return classify_fire, record_fire, list_open, acknowledge
+
+    def run_with(self, rejects: object, *, followers: list[object] | None = None,
+                 when: datetime | None = None, dry_run: bool = False,
+                 account_name: str | None = None) -> dict[str, object]:
+        from unittest.mock import patch
+
+        if when is not None:
+            self.now = when
+        loader = rejects if callable(rejects) else (lambda *a, **k: list(rejects))
+        with patch.object(monitor, "load_active_followers", lambda *a, **k: followers or []), \
+             patch.object(monitor, "load_rejected_copies", loader), \
+             patch.object(monitor, "_dedup_helpers", self._dedup_helpers):
+            _, payload = monitor.run(90, 1, 240, dry_run, account_name, now_utc=self.now)
+        return payload
+
+    # ── pure classification ────────────────────────────────────────────────
+
+    def test_single_admin_only_reject_is_confirmed(self) -> None:
+        findings = monitor.evaluate_follower_restrictions(
+            [self.reject(order_type="Limit", reason=self.ADMIN_ONLY)])
+        self.assertEqual(1, len(findings))
+        finding = findings[0]
+        self.assertEqual("confirmed", finding.classification)
+        self.assertEqual("restriction:confirmed:BX103090-09", finding.subject_id)
+        self.assertEqual(self.ADMIN_ONLY, finding.sample_native_reason)
+
+    def test_liquidation_only_is_confirmed_case_insensitively(self) -> None:
+        findings = monitor.evaluate_follower_restrictions(
+            [self.reject(reason="Account is LIQUIDATION ONLY", firm="apex")])
+        self.assertEqual(["confirmed"], [f.classification for f in findings])
+
+    def test_two_null_reason_market_rejects_are_a_candidate(self) -> None:
+        findings = monitor.evaluate_follower_restrictions(
+            [self.reject(minutes_ago=90), self.reject(minutes_ago=30)])
+        self.assertEqual(1, len(findings))
+        finding = findings[0]
+        self.assertEqual("candidate", finding.classification)
+        self.assertEqual(2, finding.market_reject_count)
+        self.assertEqual(self.now - timedelta(minutes=90), finding.first_reject_at)
+        self.assertEqual(self.now - timedelta(minutes=30), finding.last_reject_at)
+        self.assertIsNone(finding.sample_native_reason)
+
+    def test_one_null_reason_reject_does_not_page(self) -> None:
+        self.assertEqual((), monitor.evaluate_follower_restrictions([self.reject()]))
+
+    def test_known_non_restriction_reasons_do_not_page(self) -> None:
+        for reason in (
+            "sell order stop price must be below trade price",
+            "Please check the order price. The current price is outside the price "
+            "limits set for this product.",
+            "There is no market data available to drive the simulation engine.",
+        ):
+            with self.subTest(reason=reason):
+                self.assertEqual((), monitor.evaluate_follower_restrictions(
+                    [self.reject(reason=reason, minutes_ago=90),
+                     self.reject(reason=reason, minutes_ago=30)]))
+
+    def test_benign_market_reject_does_not_veto_unknown_rejects(self) -> None:
+        # Sol review: one earlier price-limit reject must not hide a later run of
+        # unexplained entry rejections.
+        findings = monitor.evaluate_follower_restrictions(
+            [self.reject(reason="The current price is outside the price limits set for this product.",
+                         minutes_ago=1200),
+             self.reject(minutes_ago=90), self.reject(minutes_ago=30)])
+        self.assertEqual(1, len(findings))
+        self.assertEqual("candidate", findings[0].classification)
+        self.assertEqual(2, findings[0].market_reject_count)
+
+    def test_one_unknown_plus_one_benign_is_not_a_candidate(self) -> None:
+        self.assertEqual((), monitor.evaluate_follower_restrictions(
+            [self.reject(reason="sell order stop price must be below trade price", minutes_ago=90),
+             self.reject(minutes_ago=30)]))
+
+    def test_non_market_rejects_alone_are_not_a_candidate(self) -> None:
+        self.assertEqual((), monitor.evaluate_follower_restrictions(
+            [self.reject(order_type="StopMarket"), self.reject(order_type="Limit")]))
+
+    def test_restriction_threshold_constants(self) -> None:
+        self.assertEqual(2, monitor._RESTRICTION_CANDIDATE_MIN_MARKET_REJECTS)
+        self.assertEqual(168, monitor._DEFAULT_RESTRICTION_LOOKBACK_HOURS)
+        self.assertIn("administrators only", monitor._RESTRICTION_REASON_PATTERNS)
+        self.assertIn("liquidation only", monitor._RESTRICTION_REASON_PATTERNS)
+
+    # ── SQL scope: Copied + Rejected + non-terminal followers ──────────────
+
+    def test_loader_fails_closed_when_row_cap_exceeded(self) -> None:
+        # Sol review: a truncated result must raise, never evaluate a partial set
+        # (which would acknowledge dropped accounts' open alerts as resolved).
+        from unittest.mock import patch
+
+        row = types.SimpleNamespace(_mapping={
+            "account_name": "AAA", "firm": "bulenox", "order_type": "Limit",
+            "native_reason": None, "nt_time": self.now,
+        })
+        rows = [row] * (monitor._RESTRICTION_ROW_LIMIT + 1)
+
+        class FakeDb:
+            def __enter__(self) -> object:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def execute(self, query: object, params: dict[str, object]) -> object:
+                assert f"LIMIT {monitor._RESTRICTION_ROW_LIMIT + 1}" in str(query)
+                return types.SimpleNamespace(fetchall=lambda: rows)
+
+        sqlalchemy = types.ModuleType("sqlalchemy")
+        sqlalchemy.text = lambda query: query
+        connection = types.ModuleType("src.database.connection")
+        connection.get_db = lambda: FakeDb()
+        with patch.dict(sys.modules, {
+            "sqlalchemy": sqlalchemy, "src.database.connection": connection,
+        }):
+            with self.assertRaises(RuntimeError):
+                _REAL_LOAD_REJECTED_COPIES(None, 168, self.now)
+
+    def test_loader_sql_scopes_to_copied_rejects_on_non_terminal_followers(self) -> None:
+        from unittest.mock import patch
+
+        row = types.SimpleNamespace(_mapping={
+            "account_name": "BX103090-09", "firm": "bulenox", "order_type": "Market",
+            "native_reason": "  ", "nt_time": self.now,
+        })
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        class FakeDb:
+            def __enter__(self) -> object:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def execute(self, query: object, params: dict[str, object]) -> object:
+                calls.append((str(query), params))
+                return types.SimpleNamespace(fetchall=lambda: [row])
+
+        sqlalchemy = types.ModuleType("sqlalchemy")
+        sqlalchemy.text = lambda query: query
+        connection = types.ModuleType("src.database.connection")
+        connection.get_db = lambda: FakeDb()
+        with patch.dict(sys.modules, {
+            "sqlalchemy": sqlalchemy, "src.database.connection": connection,
+        }):
+            rows = _REAL_LOAD_REJECTED_COPIES(None, 24, self.now)
+
+        sql, params = calls[0]
+        self.assertIn("noe.order_state = 'Rejected'", sql)
+        self.assertIn("BTRIM(noe.order_name) = 'Copied'", sql)
+        self.assertIn("JOIN sim_accounts sa ON sa.id = pfa.sim_account_id", sql)
+        self.assertIn(
+            "pfa.status IN ('eval', 'eval_passed', 'pa_pending', 'pa_active', "
+            "'funded', 'payout_received')", sql)
+        self.assertNotIn("'blown'", sql)
+        self.assertNotIn("'closed'", sql)
+        self.assertNotRegex(sql.upper(), r"\b(UPDATE|INSERT|DELETE)\b")
+        self.assertEqual(self.now - timedelta(hours=24), params["since"])
+        # Whitespace-only native text is unknown, not evidence.
+        self.assertIsNone(rows[0].native_reason)
+
+    def test_active_status_constant_matches_the_follower_query(self) -> None:
+        statuses = ", ".join(f"'{s}'" for s in monitor._ACTIVE_FOLLOWER_STATUSES)
+        source = _MONITOR.read_text()
+        # Both pre-existing follower queries carry the same literal scope.
+        self.assertGreaterEqual(source.count(f"pfa.status IN ({statuses})"), 2)
+
+    # ── run(): paging, dedup, isolation ────────────────────────────────────
+
+    def test_confirmed_restriction_is_surfaced_with_action_and_confirm_sql(self) -> None:
+        payload = self.run_with([self.reject(reason=self.ADMIN_ONLY, minutes_ago=600)])
+        self.assertEqual(0, payload["restriction_check_errors"])
+        findings = payload["restriction_findings"]
+        self.assertEqual(1, len(findings))
+        self.assertIn((monitor._RESTRICTION_ALERT_TYPE, "restriction:confirmed:BX103090-09"),
+                      self.recorded)
+        lines = monitor._output_lines(payload, include_json=True)
+        page = next(line for line in lines if line.startswith("⚠️ FOLLOWER_RESTRICTION:"))
+        self.assertIn("account=BX103090-09", page)
+        self.assertIn("firm=bulenox", page)
+        self.assertIn("gotcha #87", page)
+        self.assertIn(self.ADMIN_ONLY, page)
+        self.assertIn("disarm the Apex Copier tab mirroring to BX103090-09", page)
+        self.assertIn("UPDATE prop_farm_accounts SET status='blown', blown_date='2026-10-08' "
+                      "WHERE account_name='BX103090-09';", page)
+        self.assertFalse(page.startswith("🚨 ALARM"), "restriction must page WARNING, not CRITICAL")
+        summary = next(line for line in lines if line.startswith("SUMMARY:"))
+        self.assertIn("follower_restrictions=1", summary)
+        self.assertEqual(1, sum(1 for line in lines if line.startswith("SUMMARY:")))
+        import json as _json
+        data = _json.loads(lines[-1])
+        self.assertEqual("BX103090-09", data["restriction_findings"][0]["account_name"])
+        self.assertEqual("confirmed", data["restriction_findings"][0]["classification"])
+
+    def test_no_page_cases_surface_nothing(self) -> None:
+        cases = {
+            "single null reject": [self.reject()],
+            "stop-price rejects": [
+                self.reject(reason="sell order stop price must be below trade price",
+                            minutes_ago=90),
+                self.reject(reason="sell order stop price must be below trade price"),
+            ],
+            # The SQL filters terminal statuses and non-Copied rows (asserted in the
+            # loader test), so the loader returns nothing for those accounts.
+            "terminal or non-Copied": [],
+        }
+        for name, rows in cases.items():
+            with self.subTest(name):
+                payload = self.run_with(rows)
+                self.assertEqual([], payload["restriction_findings"])
+                self.assertEqual([], self.recorded)
+
+    def test_dedup_suppresses_within_a_day_then_reminds_and_closes_when_gone(self) -> None:
+        start = self.now
+        rejects = [self.reject(minutes_ago=90), self.reject(minutes_ago=30)]
+        first = self.run_with(rejects)
+        self.assertEqual(1, len(first["restriction_findings"]))
+
+        repeat = self.run_with(rejects, when=start + timedelta(minutes=15))
+        self.assertEqual([], repeat["restriction_findings"])
+        self.assertEqual(1, repeat["restriction_suppressed_dedup"])
+        lines = monitor._output_lines(repeat, include_json=False)
+        self.assertFalse(any(line.startswith("⚠️ FOLLOWER_RESTRICTION:") for line in lines))
+        self.assertIn("restriction_suppressed_dedup=1", lines[-1])
+
+        reminder = self.run_with(rejects, when=start + timedelta(minutes=1440))
+        self.assertEqual(1, len(reminder["restriction_findings"]))
+
+        # Upgrade to confirmed is a distinct subject and pages immediately.
+        upgraded = self.run_with(
+            rejects + [self.reject(reason=self.ADMIN_ONLY, minutes_ago=5)],
+            when=start + timedelta(minutes=1455))
+        self.assertEqual(["confirmed"],
+                         [f.classification for f in upgraded["restriction_findings"]])
+        self.assertIn((monitor._RESTRICTION_ALERT_TYPE, "restriction:candidate:BX103090-09"),
+                      self.acknowledged)
+
+        cleared = self.run_with([], when=start + timedelta(minutes=1470))
+        self.assertEqual([], cleared["restriction_findings"])
+        self.assertEqual({}, self.open_subjects[monitor._RESTRICTION_ALERT_TYPE])
+
+    def test_restriction_ack_never_touches_foreign_subjects(self) -> None:
+        self.open_subjects[monitor._ALERT_TYPE] = {"PA-1": self.now}
+        self.open_subjects[monitor._RESTRICTION_ALERT_TYPE] = {"not-a-restriction": self.now}
+        self.run_with([])
+        # (The main pass legitimately resolves PA-1: no follower observed it.)
+        self.assertEqual([], [ack for ack in self.acknowledged
+                              if ack[0] == monitor._RESTRICTION_ALERT_TYPE])
+        self.assertIn("not-a-restriction", self.open_subjects[monitor._RESTRICTION_ALERT_TYPE])
+
+    def test_scoped_run_only_closes_its_own_account(self) -> None:
+        self.open_subjects[monitor._RESTRICTION_ALERT_TYPE] = {
+            "restriction:candidate:OTHER-1": self.now,
+            "restriction:candidate:BX103090-09": self.now,
+        }
+        self.run_with([], account_name="BX103090-09")
+        self.assertEqual(
+            [(monitor._RESTRICTION_ALERT_TYPE, "restriction:candidate:BX103090-09")],
+            self.acknowledged)
+
+    def test_dry_run_never_touches_dedup(self) -> None:
+        from unittest.mock import patch
+
+        def boom() -> object:
+            raise AssertionError("dry-run touched alert_dedup")
+
+        with patch.object(monitor, "load_active_followers", lambda *a, **k: []), \
+             patch.object(monitor, "load_rejected_copies",
+                          lambda *a, **k: [self.reject(reason=self.ADMIN_ONLY)]), \
+             patch.object(monitor, "_dedup_helpers", boom):
+            _, payload = monitor.run(90, 1, 240, True, None, now_utc=self.now)
+        self.assertEqual(1, len(payload["restriction_findings"]))
+        self.assertEqual(0, payload["restriction_check_errors"])
+
+    def test_detector_failure_is_isolated_from_the_dark_follower_result(self) -> None:
+        def broken(*args: object, **kwargs: object) -> list[object]:
+            raise RuntimeError('column "native_reason" does not exist')
+
+        dark = monitor.FollowerObservation("PA-dark", "Apex", "SIM-1", True, 2, 0, 0, 0)
+        payload = self.run_with(broken, followers=[dark])
+        self.assertEqual(1, payload["findings"])
+        self.assertTrue(payload["whole_host"])
+        self.assertEqual(0, payload["errors"])
+        self.assertEqual(1, payload["restriction_check_errors"])
+        self.assertEqual([], payload["restriction_findings"])
+        lines = monitor._output_lines(payload, include_json=False)
+        self.assertTrue(any("WHOLE_COPIER_DARK" in line for line in lines))
+        summary = next(line for line in lines if line.startswith("SUMMARY:"))
+        self.assertIn("errors=0", summary)
+        self.assertIn("restriction_check_errors=1", summary)
+
+    def test_pre_2100_payload_without_restriction_keys_still_renders(self) -> None:
+        payload = {
+            "followers_checked": 0, "findings": 0, "ok": 0, "errors": 0,
+            "skipped_stale": 0, "whole_host": False, "partial_coverage": 0,
+            "unmatched_mirror": 0, "coverage_floor": 0.95, "pair_window_seconds": 120,
+            "stamp_skew_seconds": 60, "suppressed_dedup": 0,
+            "session_start": self.now.isoformat(), "surfaced": [], "resolved": [],
+        }
+        lines = monitor._output_lines(payload, include_json=False)
+        self.assertEqual(["SUMMARY: followers_checked=0 findings=0 ok=0 errors=0"], lines)
 
 
 if __name__ == "__main__":

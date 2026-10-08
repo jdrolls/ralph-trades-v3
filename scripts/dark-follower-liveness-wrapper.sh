@@ -74,6 +74,7 @@ SUMMARY="$(grep -E '^SUMMARY:' "$RUN_OUT" || true)"
 ALARMS="$(grep -E '^🚨 ALARM: dark-follower-liveness' "$RUN_OUT" || true)"
 RESOLVED="$(grep -E '^✅ RESOLVED: dark-follower-liveness' "$RUN_OUT" || true)"
 STALE_SCOPE_EXITS="$(grep -E '^⚠️ STALE_SCOPE_EXIT: dark-follower-liveness' "$RUN_OUT" || true)"
+RESTRICTIONS="$(grep -E '^⚠️ FOLLOWER_RESTRICTION: dark-follower-liveness' "$RUN_OUT" || true)"
 if [[ -n "$ALARMS" ]]; then
     send_telegram "🚨 <b>Dark-Follower-Liveness (#1057): CRITICAL</b>
 Connected follower copier health failed.
@@ -92,6 +93,26 @@ if [[ -n "$STALE_SCOPE_EXITS" ]]; then
 An open copier finding fell out of fresh evaluation because the follower snapshot is stale. It is NOT resolved; the original incident remains open until fresh data proves recovery.
 <pre>$(html_escape "$STALE_SCOPE_EXITS")</pre>
 Time: ${END_TS} · Host: $(hostname)" dark_follower_liveness WARNING
+fi
+# #2100: WARNING, never INFO/DIGEST — those map to BATCH and are never delivered.
+if [[ -n "$RESTRICTIONS" ]]; then
+    send_telegram "⚠️ <b>Dark-Follower-Liveness (#2100): FOLLOWER RESTRICTED</b>
+A prop follower's broker is rejecting copied orders (gotcha #87: blown / admin-only / liquidation-only). Disarm the Apex Copier tab mirroring to it, confirm in the firm portal, then run the confirm SQL.
+<pre>$(html_escape "$RESTRICTIONS")</pre>
+Time: ${END_TS} · Host: $(hostname)" dark_follower_restriction WARNING
+fi
+# #2100: a broken restriction pass must not fail silently (that is the bug class
+# #2100 fixes). Rate-limited by a stamp file so a persistent error pages ~4x/day,
+# not every 15 minutes.
+RESTRICTION_ERR_STAMP="${DARK_FOLLOWER_RESTRICTION_ERR_STAMP:-$(dirname "$LOG_FILE")/.dark-follower-restriction-error.stamp}"
+if [[ "$SUMMARY" == *"restriction_check_errors="* ]]; then
+    if [[ ! -f "$RESTRICTION_ERR_STAMP" ]] || [[ -n "$(find "$RESTRICTION_ERR_STAMP" -mmin +360 2>/dev/null)" ]]; then
+        touch "$RESTRICTION_ERR_STAMP" 2>/dev/null || true
+        send_telegram "⚠️ <b>Dark-Follower-Liveness (#2100): restriction detector FAILED</b>
+The broker-restricted follower check errored; blown/locked followers will not page until fixed. See ${LOG_FILE}.
+<pre>$(html_escape "$SUMMARY")</pre>
+Time: ${END_TS} · Host: $(hostname)" dark_follower_restriction WARNING
+    fi
 fi
 if [ "$EXIT_CODE" -eq 0 ]; then
     echo "$END_TS Dark-follower-liveness completed (exit 0). ${SUMMARY}" >> "$LOG_FILE"
