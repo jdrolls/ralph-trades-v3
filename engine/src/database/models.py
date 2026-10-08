@@ -699,3 +699,6 @@ class LiveFill(Base):
     fee: Mapped[Optional[float]] = mapped_column(Numeric, default=0)
 
     filled_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    # #2064: receipt identity behind the partial unique index
+    # uq_live_fills_receipt_key. NULL on pre-#2064 rows.
+    receipt_key: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

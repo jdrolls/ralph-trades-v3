@@ -932,6 +932,7 @@ separate in `eval_manual_overrides` and are never automatically reversed.
 | `price` | decimal | Fill price |
 | `fee` | decimal | Transaction fee |
 | `filled_at` | timestamp | When fill occurred |
+| `receipt_key` | text | #2064 receipt identity; partial unique index `uq_live_fills_receipt_key`. `live_order:<id>:complete` = one aggregate receipt per source order, `nt_execution:<id>` / `tradovate_fill:<id>` = one per native execution, NULL = pre-#2064 row or identity-less partial. `_record_fill` also refuses receipts that would sum past `live_orders.quantity`. Historical duplicates are reviewed read-only with `scripts/live_fills_duplicate_receipts_evidence.sql`. |
 
 ### Modified Existing Tables (V4.0)
 

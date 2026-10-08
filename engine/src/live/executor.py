@@ -17077,7 +17077,12 @@ class StrategyExecutor:
                     quantity=fill_qty,
                     fill_timestamp=fill_ts,
                 )
-                self._record_fill(order["order_db_id"], fill_price, fill_qty)
+                # #2064: a Tradovate fill id is execution-level identity.
+                _tv_fill_id = entry_fill.get("id")
+                self._record_fill(
+                    order["order_db_id"], fill_price, fill_qty,
+                    receipt_key=f"tradovate_fill:{_tv_fill_id}" if _tv_fill_id else None,
+                )
 
                 # Create position if strategy is known and this is a fresh detection
                 if order["strategy"] and order["source"] == "pending":
@@ -17762,9 +17767,36 @@ class StrategyExecutor:
     def _record_fill(
         self, order_db_id: int, price: float, quantity: int,
         fill_timestamp: Optional[str] = None,
-    ) -> None:
-        """Record a fill, using native execution time when identity is proven."""
+        *, receipt_key: Optional[str] = None,
+    ) -> bool:
+        """Record a fill receipt idempotently; return True only when written.
+
+        #2064: fast-poll and regular CT-poll bookers raced on one pending
+        order and each appended a full-quantity receipt. Recording is now
+        atomic under a row lock on the source ``live_orders`` row:
+
+        * ``receipt_key`` names one native execution (``nt_execution:<id>``,
+          ``tradovate_fill:<id>``) so legitimate split fills keep one row each.
+          Without it, a full-quantity receipt is keyed to its source order
+          (``live_order:<id>:complete``); an identity-less partial is unkeyed.
+        * The partial unique index makes a replay of the same key a no-op.
+        * Receipts may never sum past the submitted order quantity, which also
+          stops a keyed receipt from doubling a pre-#2064 (NULL-key) row.
+
+        A no-op is logged, never raised: callers treat it as already recorded.
+        """
         from sqlalchemy import text
+
+        try:
+            quantity = int(quantity)
+        except (TypeError, ValueError):
+            quantity = 0
+        if quantity <= 0:
+            log.error(
+                "live_fill_receipt_invalid_quantity: live_order_id=%s — no receipt written",
+                order_db_id,
+            )
+            return False
 
         filled_at = None
         if fill_timestamp:
@@ -17779,17 +17811,59 @@ class StrategyExecutor:
                 )
                 raise ValueError("invalid native fill timestamp") from exc
 
-        with get_db() as db:
-            db.execute(
+        # Bounded so a contended source-order lock cannot stall the event loop;
+        # a racing recorder holds it only for this short transaction.
+        with get_db_bounded(statement_timeout="5s", lock_timeout="2s") as db:
+            order = db.execute(
+                text("SELECT quantity FROM live_orders WHERE id = :oid FOR UPDATE"),
+                {"oid": order_db_id},
+            ).fetchone()
+            if order is None:
+                raise RuntimeError(f"live_fill source order missing: {order_db_id}")
+            order_quantity = int(order.quantity)
+            if receipt_key is None and quantity == order_quantity:
+                receipt_key = f"live_order:{int(order_db_id)}:complete"
+            recorded = int(db.execute(
                 text("""
-                    INSERT INTO live_fills (live_order_id, quantity, price, filled_at)
-                    VALUES (:oid, :qty, :price, COALESCE(:filled_at, NOW()))
+                    SELECT COALESCE(SUM(quantity), 0) FROM live_fills
+                     WHERE live_order_id = :oid
+                """),
+                {"oid": order_db_id},
+            ).scalar() or 0)
+            if recorded + quantity > order_quantity:
+                # An overfill against an empty ledger is not a replay — surface it.
+                (log.warning if recorded == 0 else log.info)(
+                    "live_fill_receipt_quantity_covered: live_order_id=%s receipt_key=%s "
+                    "recorded_qty=%d new_qty=%d order_qty=%d — no receipt appended",
+                    order_db_id, receipt_key, recorded, quantity, order_quantity,
+                )
+                return False
+            inserted = db.execute(
+                text("""
+                    INSERT INTO live_fills
+                        (live_order_id, quantity, price, filled_at, receipt_key)
+                    VALUES (:oid, :qty, :price, COALESCE(:filled_at, NOW()), :receipt_key)
+                    ON CONFLICT (receipt_key) WHERE receipt_key IS NOT NULL DO NOTHING
+                    RETURNING id
                 """),
                 {
                     "oid": order_db_id, "qty": quantity, "price": price,
-                    "filled_at": filled_at,
+                    "filled_at": filled_at, "receipt_key": receipt_key,
                 },
+            ).fetchone()
+        if inserted is None:
+            log.info(
+                "live_fill_receipt_already_recorded: live_order_id=%s receipt_key=%s — key exists",
+                order_db_id, receipt_key,
             )
+            return False
+        if receipt_key is None:
+            log.warning(
+                "live_fill_receipt_unkeyed_partial: live_order_id=%s qty=%d order_qty=%d — "
+                "no execution identity; bounded only by order quantity",
+                order_db_id, quantity, order_quantity,
+            )
+        return True
 
     def _record_fill_detection_metrics(
         self,

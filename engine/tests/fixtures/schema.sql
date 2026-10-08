@@ -5373,7 +5373,8 @@ CREATE TABLE public.live_fills (
     quantity integer NOT NULL,
     price numeric NOT NULL,
     fee numeric DEFAULT 0,
-    filled_at timestamp without time zone DEFAULT now()
+    filled_at timestamp without time zone DEFAULT now(),
+    receipt_key text
 );
 
 
@@ -8557,6 +8558,13 @@ CREATE INDEX idx_live_bars_captured_at ON public.live_bars USING btree (captured
 --
 
 CREATE INDEX idx_live_fills_order ON public.live_fills USING btree (live_order_id);
+
+
+--
+-- Name: uq_live_fills_receipt_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_live_fills_receipt_key ON public.live_fills USING btree (receipt_key) WHERE (receipt_key IS NOT NULL);
 
 
 --

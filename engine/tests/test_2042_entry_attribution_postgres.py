@@ -97,8 +97,12 @@ def pg(monkeypatch):
                 CREATE TABLE live_fills (
                     id bigserial PRIMARY KEY, live_order_id integer NOT NULL,
                     quantity integer NOT NULL, price numeric NOT NULL,
-                    filled_at timestamp without time zone NOT NULL
+                    filled_at timestamp without time zone NOT NULL,
+                    receipt_key text
                 );
+                -- #2064 migrated shape (migrate_2026-10-08_2064_live_fill_receipt_key.sql).
+                CREATE UNIQUE INDEX uq_live_fills_receipt_key
+                    ON live_fills (receipt_key) WHERE receipt_key IS NOT NULL;
                 CREATE TABLE nt_executions (
                     id bigserial PRIMARY KEY, execution_id text NOT NULL,
                     order_id text, account text NOT NULL, instrument text NOT NULL,

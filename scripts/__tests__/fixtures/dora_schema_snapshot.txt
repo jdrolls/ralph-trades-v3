@@ -1062,6 +1062,7 @@ live_fills|id|integer
 live_fills|live_order_id|integer
 live_fills|price|numeric
 live_fills|quantity|integer
+live_fills|receipt_key|text
 live_fills|tradovate_fill_id|integer
 live_orders|action|character varying
 live_orders|avg_fill_price|numeric
