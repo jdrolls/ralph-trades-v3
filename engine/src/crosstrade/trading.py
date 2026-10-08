@@ -639,7 +639,8 @@ class CrossTradeTrader:
     # -- REST API methods for state queries --
 
     async def get_positions(self, account_name: Optional[str] = None,
-                            raise_on_degraded: bool = False) -> list[PositionInfo]:
+                            raise_on_degraded: bool = False,
+                            strict_rows: bool = False) -> list[PositionInfo]:
         """Get current positions via REST API.
 
         Strict account-scoped reads use NT8's documented per-account route and
@@ -650,6 +651,13 @@ class CrossTradeTrader:
         malformed/204/error body RAISES instead of normalizing to [] (so a degraded
         read fail-CLOSES rather than reporting 'no open positions'). Default False
         preserves every existing caller.
+
+        strict_rows (#2106): with raise_on_degraded and no account, apply the
+        SAME per-row validation the strict account-scoped read applies (dict
+        row, nonblank account and instrument, int quantity > 0, Long/Short
+        side) to EVERY row of the global snapshot, raising on the first
+        malformed row. A strict global snapshot may only confirm an open
+        position; it still cannot prove an account flat (see below).
 
         CrossTrade REST response format:
         {
@@ -681,13 +689,16 @@ class CrossTradeTrader:
 
         positions = []
         for p in raw:
-            if raise_on_degraded and account_name is not None:
+            if raise_on_degraded and (account_name is not None or strict_rows):
                 if not isinstance(p, dict):
                     raise CrossTradeAPIError("malformed account-scoped position row")
                 reported_account = _normalize_account_identity(p.get("account"))
                 if not reported_account:
                     raise CrossTradeAPIError("account-scoped position row omitted account identity")
-                if reported_account != _normalize_account_identity(account_name):
+                if (
+                    account_name is not None
+                    and reported_account != _normalize_account_identity(account_name)
+                ):
                     raise CrossTradeAPIError("account-scoped position row names another account")
                 if not isinstance(p.get("instrument"), str) or not p["instrument"].strip():
                     raise CrossTradeAPIError("account-scoped position row has blank instrument")

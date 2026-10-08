@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import os
+import random
 import signal
 import time as _time_mod
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ from datetime import datetime, date, time, timedelta, timezone
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
+import httpx
 import pandas as pd
 
 from src.database.connection import (
@@ -94,7 +96,7 @@ from src.tradovate.trading import TradovateTrader
 
 # CrossTrade imports
 from src.crosstrade.auth import CrossTradeAuth
-from src.crosstrade.client import CrossTradeClient
+from src.crosstrade.client import CrossTradeAPIError, CrossTradeClient
 from src.crosstrade.trading import CrossTradeTrader
 
 # V4.1.37 (issue #221): Post-quarantine auto-recovery + structured retry log.
@@ -520,8 +522,81 @@ _POST_SESSION_FLATTEN_ALERT_AFTER = 3
 _SESSION_FLATTEN_RECONCILE_GUARD_MINUTES = 1
 # Emergency close webhooks are bounded so a large fleet is not serially delayed
 # past the session deadline while still avoiding an unbounded broker burst.
+# #2106: the cap gates only the PRE-SEND phase (gates, preflight, the
+# closeposition webhook). Verification runs outside it and the preflight read
+# is batched once per pass, so the REST burst that caused the 429s no longer
+# scales with this cap. It must stay wide enough that webhook ACK latency
+# (~3s each) cannot push the last of ~50 seats past the exit-send cutoff:
+# 10 slots send 50 seats in ~15-18s. Copy-master seats dispatch first.
 _SESSION_FLATTEN_CONCURRENCY = 10
 _SESSION_FLATTEN_POSITION_PREFLIGHT_TIMEOUT_SECONDS = 5.0
+# #2106: jittered minimum gap between successive seat starts in one pass, so
+# the semaphore slots do not all issue their first REST read at the same instant.
+_SESSION_FLATTEN_START_STAGGER_MIN_SECONDS = 0.05
+_SESSION_FLATTEN_START_STAGGER_MAX_SECONDS = 0.15
+# #2106: one strict global GET /positions per pass. It may only CONFIRM an open
+# seat (absence/ambiguity falls back to the per-account strict read) and is
+# trusted only for a bounded age. The timeout matches one per-account read so
+# a degraded API delays the pass by at most one read's budget.
+_SESSION_FLATTEN_BATCH_SNAPSHOT_TIMEOUT_SECONDS = 5.0
+_SESSION_FLATTEN_BATCH_SNAPSHOT_MAX_AGE_SECONDS = 15.0
+# #2106: an unverified broker preflight re-arms with per-strategy exponential
+# backoff + full jitter (floored at the base so it is never hotter than the old
+# flat 5s) instead of every seat retrying in lockstep and re-bursting the API.
+_SESSION_FLATTEN_PREFLIGHT_RETRY_BASE_SECONDS = 5.0
+_SESSION_FLATTEN_PREFLIGHT_RETRY_CAP_SECONDS = 30.0
+# #2106: after an ACKed session close, a verify READ that raises a transient
+# transport error (429 exhaustion, timeout, httpx) is re-read — never resent —
+# at these delays (each ±25% jitter, worst case 17.5s total) before the close
+# is declared ORPHANED.
+_FLATTEN_VERIFY_READ_RETRY_DELAYS_SECONDS = (2.0, 4.0, 8.0)
+_FLATTEN_VERIFY_READ_RETRY_JITTER_FRACTION = 0.25
+# #2106: wall-clock budget for the whole session-close verify phase after the
+# post-send settle sleep (reads, re-reads and their backoff). A read stuck
+# behind the client rate limiter cannot hold the seat open past it; expiry
+# falls through to the existing failure path (ORPHANED + quarantine + page),
+# still without resending the close.
+_FLATTEN_VERIFY_SESSION_DEADLINE_SECONDS = 25.0
+# Filter to real exception classes: some test modules replace
+# src.crosstrade.client with a MagicMock, and a non-class in an ``except``
+# tuple raises TypeError at match time instead of catching anything.
+_FLATTEN_VERIFY_TRANSIENT_READ_ERRORS: tuple[type[BaseException], ...] = tuple(
+    exc_type
+    for exc_type in (CrossTradeAPIError, asyncio.TimeoutError, TimeoutError, httpx.HTTPError)
+    if isinstance(exc_type, type) and issubclass(exc_type, BaseException)
+)
+
+
+def _session_flatten_jitter(low: float, high: float) -> float:
+    """#2106: single random source for session-close pacing (patched in tests)."""
+    return random.uniform(low, high)
+
+
+class _SessionFlattenSendSlot:
+    """#2106: one seat's claim on the session-close PRE-SEND concurrency cap.
+
+    ``acquire`` takes a dispatcher semaphore slot then waits for the start
+    stagger. The slot covers only the gates, the strict preflight and the
+    closeposition send; ``_flatten_with_verify`` releases it as soon as the
+    send returns (ACK or not) so a slow verification never holds a slot that
+    a later seat needs to send before the cutoff. ``release`` is idempotent;
+    the caller's ``finally`` releases it on every pre-send exit.
+    """
+
+    def __init__(self, semaphore: asyncio.Semaphore, pace_start) -> None:
+        self._semaphore = semaphore
+        self._pace_start = pace_start
+        self._held = False
+
+    async def acquire(self) -> None:
+        await self._semaphore.acquire()
+        self._held = True
+        await self._pace_start()
+
+    def release(self) -> None:
+        if self._held:
+            self._held = False
+            self._semaphore.release()
 _SL_OVERLAP_POSITION_LAG_WAIT_S = 120.0
 _SL_OVERLAP_POSITION_LAG_POLL_S = 5.0
 
@@ -664,6 +739,44 @@ def _derive_has_real_account(
     so the union never over-broadly soft-blocks a paper seat.
     """
     return bool(has_real_prop_account) or bool(follower_accounts)
+
+
+def _copy_master_followers(strategy: "LiveStrategy") -> Optional[list[str]]:
+    """#2106: follower accounts when ``strategy`` is a copy master, else None.
+
+    Uses the production ``_derive_has_real_account`` discriminant over
+    type-checked inputs, so a mock/partial strategy object never reads as a
+    copy master. A real-prop seat without a named follower returns ``[]``.
+    """
+    has_real = getattr(strategy, "has_real_prop_account", False) is True
+    raw_followers = getattr(strategy, "follower_accounts", None)
+    followers = (
+        [str(f) for f in raw_followers if str(f or "").strip()]
+        if isinstance(raw_followers, (list, tuple, set, frozenset)) else []
+    )
+    if not _derive_has_real_account(has_real, followers):
+        return None
+    return followers
+
+
+def _copy_master_page_context(strategy: "LiveStrategy") -> str:
+    """#2106: HTML page line flagging a copy master and its real followers.
+
+    Empty for sim-only seats. On a copy master a missed or unverified close
+    can leave a real prop follower exposed overnight, so the operator page
+    must name the followers to check, not just the sim master account.
+    """
+    followers = _copy_master_followers(strategy)
+    if followers is None:
+        return ""
+    follower_text = (
+        ", ".join(followers) if followers
+        else "real prop account (no follower name on record)"
+    )
+    return (
+        "⚠️ <b>COPY MASTER</b> — real prop follower(s) may be exposed: "
+        f"{html.escape(follower_text)}. Verify each follower account too.\n"
+    )
 
 
 def _is_apex_intraday_eval(strategy: "LiveStrategy") -> bool:
@@ -12026,6 +12139,7 @@ class StrategyExecutor:
             f"Strategy {html.escape(str(getattr(strategy, 'id', 'unknown')))} / "
             f"{html.escape(str(getattr(strategy, 'broker_account_name', 'unknown')))} / "
             f"{html.escape(str(instrument))}: {html.escape(str(reason))}.\n"
+            f"{_copy_master_page_context(strategy)}"
             f"{footer}"
         )
         # This is a safety-page exception to forward-test/bench alert suppression:
@@ -12298,6 +12412,7 @@ class StrategyExecutor:
             f"(id={html.escape(str(strategy.id))})\n"
             f"Account: {html.escape(str(strategy.broker_account_name or 'unknown'))}\n"
             f"Instrument: {html.escape(str(instrument))}\n\n"
+            f"{_copy_master_page_context(strategy)}"
             "The close attempt or its ledger update could not be confirmed. "
             f"{recovery_guidance}Verify the live broker "
             "position, working orders, and Ralph ledger before taking manual action.\n"
@@ -12927,8 +13042,13 @@ class StrategyExecutor:
         """Take a time-independent pre-close ownership snapshot."""
         return {strategy.id for strategy in self.strategies if self._session_flatten_due(strategy)}
 
-    def _claim_session_flatten_attempt(self, strategy: LiveStrategy) -> bool:
-        """Atomically claim one strategy's close attempt for its local session day."""
+    def _session_flatten_attempt_claimable(self, strategy: LiveStrategy) -> bool:
+        """Read-only form of ``_claim_session_flatten_attempt``'s gate.
+
+        #2106: the dispatcher uses this to decide whether a pass will run any
+        seat at all (and so whether a batched positions read and start stagger
+        are needed) without mutating claim state. The claim re-checks it.
+        """
         session = getattr(strategy, "session", None)
         if session is None or strategy.id in self._flatten_pending:
             return False
@@ -12936,15 +13056,10 @@ class StrategyExecutor:
         retries = getattr(self, "_session_flatten_calendar_retry_at", None)
         if retries is not None:
             retry_at = retries.get(strategy.id)
-            if retry_at is not None:
-                if now < retry_at:
-                    return False
-                retries.pop(strategy.id, None)
+            if retry_at is not None and now < retry_at:
+                return False
         session_date = now.date()
-        attempts = getattr(self, "_session_flatten_attempted_dates", None)
-        if attempts is None:
-            attempts = {}
-            self._session_flatten_attempted_dates = attempts
+        attempts = getattr(self, "_session_flatten_attempted_dates", None) or {}
         if attempts.get(strategy.id) == session_date:
             blocked_dates = getattr(self, "_session_flatten_cross_close_blocked_dates", {})
             retry_at = getattr(self, "_session_flatten_cross_close_retry_at", {}).get(strategy.id)
@@ -12954,7 +13069,22 @@ class StrategyExecutor:
                 or self._session_flatten_now(session) < retry_at
             ):
                 return False
-        attempts[strategy.id] = session_date
+        return True
+
+    def _claim_session_flatten_attempt(self, strategy: LiveStrategy) -> bool:
+        """Atomically claim one strategy's close attempt for its local session day."""
+        if not self._session_flatten_attempt_claimable(strategy):
+            return False
+        now = self._session_flatten_now(strategy.session)
+        retries = getattr(self, "_session_flatten_calendar_retry_at", None)
+        if retries is not None:
+            # The gate above proved any recorded retry time has elapsed.
+            retries.pop(strategy.id, None)
+        attempts = getattr(self, "_session_flatten_attempted_dates", None)
+        if attempts is None:
+            attempts = {}
+            self._session_flatten_attempted_dates = attempts
+        attempts[strategy.id] = now.date()
         self._flatten_pending.add(strategy.id)
         return True
 
@@ -12969,6 +13099,49 @@ class StrategyExecutor:
         retries[strategy.id] = now + timedelta(
             seconds=_SESSION_FLATTEN_CALENDAR_RETRY_SECONDS,
         )
+
+    def _defer_session_flatten_for_preflight_retry(
+        self, strategy: LiveStrategy, now: datetime,
+    ) -> float:
+        """#2106: re-arm an unverified broker preflight with jittered backoff.
+
+        The old flat 5s re-arm put every seat that timed out behind a 429
+        burst back on the same tick, so they re-burst and timed out again.
+        Retry ``n`` (0-based, per strategy per session date) waits a full-jitter
+        delay in ``[base, min(cap, base * 2**(n+1))]``. The floor keeps it no
+        hotter than the old flat retry. The counter is keyed by session date so
+        it resets on a new day; a send or a terminal preflight also clears it
+        (``_reset_session_flatten_preflight_backoff``). Returns the delay.
+        """
+        session_date = now.date()
+        counts = getattr(self, "_session_flatten_preflight_retry_counts", None)
+        if counts is None:
+            counts = {}
+            self._session_flatten_preflight_retry_counts = counts
+        # Bound the dict: drop every other strategy's prior-session counter.
+        for stale_id in [sid for sid, (day, _n) in counts.items() if day != session_date]:
+            counts.pop(stale_id, None)
+        prior = counts.get(strategy.id)
+        attempt = prior[1] if prior is not None else 0
+        upper = min(
+            _SESSION_FLATTEN_PREFLIGHT_RETRY_CAP_SECONDS,
+            _SESSION_FLATTEN_PREFLIGHT_RETRY_BASE_SECONDS * (2 ** (attempt + 1)),
+        )
+        delay = _session_flatten_jitter(_SESSION_FLATTEN_PREFLIGHT_RETRY_BASE_SECONDS, upper)
+        delay = min(max(delay, _SESSION_FLATTEN_PREFLIGHT_RETRY_BASE_SECONDS), upper)
+        counts[strategy.id] = (session_date, attempt + 1)
+        retries = getattr(self, "_session_flatten_calendar_retry_at", None)
+        if retries is None:
+            retries = {}
+            self._session_flatten_calendar_retry_at = retries
+        retries[strategy.id] = now + timedelta(seconds=delay)
+        return delay
+
+    def _reset_session_flatten_preflight_backoff(self, strategy: LiveStrategy) -> None:
+        """#2106: clear the preflight retry counter once a seat sends or resolves."""
+        counts = getattr(self, "_session_flatten_preflight_retry_counts", None)
+        if counts is not None:
+            counts.pop(strategy.id, None)
 
     def _schedule_session_cross_close_alert(
         self, strategy: LiveStrategy, ct_instrument: str, session_date: date,
@@ -13064,36 +13237,51 @@ class StrategyExecutor:
         tasks.add(task)
         task.add_done_callback(tasks.discard)
 
-    async def _strict_session_position_preflight(
-        self, strategy: LiveStrategy, instrument: str,
-    ) -> tuple[Optional[bool], str]:
-        """Prove this exact ledger position is still broker-open before sending.
+    async def _take_session_flatten_batch_snapshot(
+        self,
+    ) -> Optional[tuple[float, list]]:
+        """#2106: one strict all-account positions read for a session-close pass.
 
-        A strict flat snapshot suppresses the account-wide closeposition send, but
-        never closes the ledger: native execution evidence remains mandatory for
-        any ledger transition. Unknown, duplicate, or mismatched snapshots also
-        fail closed so a stale seat cannot flatten unrelated broker exposure.
+        Returns ``(monotonic_taken_at, rows)`` or None on ANY failure (timeout,
+        degraded body, count mismatch, any malformed row, adapter without a
+        strict global read). None
+        makes every seat use its own strict per-account read, as before #2106.
+        The rows may only CONFIRM an open seat; see
+        ``_strict_session_position_preflight``.
         """
-        account = str(getattr(strategy, "broker_account_name", "") or "").strip()
-        if not account:
-            return None, "strategy has no broker account identity"
-        contract_resolver = getattr(self.ct_trader, "_instrument_for_nt", None)
-        if not callable(contract_resolver):
-            return None, "broker adapter cannot resolve the exact NT send contract"
         try:
-            from src.live.stale_tick_detector import canonical_nt_contract
+            # strict_rows: every global row gets the SAME raw-row validation
+            # as the strict per-account read; ANY malformed row raises, which
+            # makes the whole batch unusable (per-account fallback for all).
+            rows = await asyncio.wait_for(
+                self.ct_trader.get_positions(raise_on_degraded=True, strict_rows=True),
+                timeout=_SESSION_FLATTEN_BATCH_SNAPSHOT_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:  # noqa: BLE001 — fall back to per-account strict reads
+            log.warning(
+                "session_flatten_batch_snapshot_unavailable: error_type=%s; using per-account preflight",
+                type(exc).__name__,
+            )
+            return None
+        if not isinstance(rows, list):
+            log.warning(
+                "session_flatten_batch_snapshot_unavailable: error_type=NotAList; using per-account preflight",
+            )
+            return None
+        return _time_mod.monotonic(), rows
 
-            send_contract = canonical_nt_contract(contract_resolver(instrument))
-        except Exception as exc:  # noqa: BLE001 — unknown contract must fail closed
-            return None, f"exact NT send contract resolution failed ({type(exc).__name__})"
-        if not send_contract:
-            return None, "exact NT send contract is malformed or unavailable"
-        positions = await asyncio.wait_for(
-            self.ct_trader.get_positions(account, raise_on_degraded=True),
-            timeout=_SESSION_FLATTEN_POSITION_PREFLIGHT_TIMEOUT_SECONDS,
-        )
-        if not isinstance(positions, list):
-            return None, "strict broker position read did not return a list"
+    def _match_session_preflight_positions(
+        self, strategy: LiveStrategy, instrument: str, account: str,
+        send_contract: str, positions: list,
+    ) -> tuple[Optional[bool], str]:
+        """Classify strict broker rows for one seat (shared by both preflight reads).
+
+        True only for exactly one row on this account with the exact NT send
+        contract and the ledger's signed quantity. False means no target row.
+        None means ambiguity or contradiction.
+        """
+        from src.live.stale_tick_detector import canonical_nt_contract
+
         matching = []
         for position in positions:
             if not instrument_matches(
@@ -13129,8 +13317,132 @@ class StrategyExecutor:
             )
         return True, "strict broker snapshot matches the ledger position"
 
-    async def _flatten_session_strategy(self, strategy: LiveStrategy) -> None:
-        """Attempt one snapshotted session flatten without fabricating a close."""
+    async def _strict_session_position_preflight(
+        self, strategy: LiveStrategy, instrument: str,
+        batch_snapshot: Optional[tuple[float, list]] = None,
+    ) -> tuple[Optional[bool], str]:
+        """Prove this exact ledger position is still broker-open before sending.
+
+        A strict flat snapshot suppresses the account-wide closeposition send, but
+        never closes the ledger: native execution evidence remains mandatory for
+        any ledger transition. Unknown, duplicate, or mismatched snapshots also
+        fail closed so a stale seat cannot flatten unrelated broker exposure.
+
+        #2106: ``batch_snapshot`` is the pass's one strict global GET /positions
+        ``(monotonic_taken_at, rows)``. While younger than
+        ``_SESSION_FLATTEN_BATCH_SNAPSHOT_MAX_AGE_SECONDS`` it may CONFIRM an
+        open seat through the same matcher as the per-account read, saving that
+        read. It can never prove flat — an incomplete global snapshot cannot
+        (crosstrade/trading.py get_positions) — so absence, ambiguity, an
+        unattributable row, or staleness all fall through to the strict
+        per-account read below.
+        """
+        account = str(getattr(strategy, "broker_account_name", "") or "").strip()
+        if not account:
+            return None, "strategy has no broker account identity"
+        contract_resolver = getattr(self.ct_trader, "_instrument_for_nt", None)
+        if not callable(contract_resolver):
+            return None, "broker adapter cannot resolve the exact NT send contract"
+        try:
+            from src.live.stale_tick_detector import canonical_nt_contract
+
+            send_contract = canonical_nt_contract(contract_resolver(instrument))
+        except Exception as exc:  # noqa: BLE001 — unknown contract must fail closed
+            return None, f"exact NT send contract resolution failed ({type(exc).__name__})"
+        if not send_contract:
+            return None, "exact NT send contract is malformed or unavailable"
+        if batch_snapshot is not None:
+            taken_at, batch_rows = batch_snapshot
+            age = _time_mod.monotonic() - taken_at
+            if 0 <= age <= _SESSION_FLATTEN_BATCH_SNAPSHOT_MAX_AGE_SECONDS:
+                account_key = account.casefold()
+                account_rows = []
+                unattributable = False
+                for row in batch_rows:
+                    reported = str(getattr(row, "account_name", "") or "").strip().casefold()
+                    if reported == account_key:
+                        account_rows.append(row)
+                    elif not reported and instrument_matches(
+                        str(getattr(row, "instrument", "") or ""), instrument,
+                    ):
+                        # A target-instrument row with no account could be ours.
+                        unattributable = True
+                if not unattributable:
+                    batch_open, _batch_reason = self._match_session_preflight_positions(
+                        strategy, instrument, account, send_contract, account_rows,
+                    )
+                    if batch_open is True:
+                        log.info(
+                            "session_flatten_preflight_batch_confirmed: strategy_id=%d account=%s instrument=%s",
+                            strategy.id, account, instrument,
+                        )
+                        return True, "strict batched broker snapshot matches the ledger position"
+            else:
+                log.info(
+                    "session_flatten_preflight_batch_stale: strategy_id=%d age_s=%.1f; using per-account read",
+                    strategy.id, age,
+                )
+        positions = await asyncio.wait_for(
+            self.ct_trader.get_positions(account, raise_on_degraded=True),
+            timeout=_SESSION_FLATTEN_POSITION_PREFLIGHT_TIMEOUT_SECONDS,
+        )
+        if not isinstance(positions, list):
+            return None, "strict broker position read did not return a list"
+        return self._match_session_preflight_positions(
+            strategy, instrument, account, send_contract, positions,
+        )
+
+    @staticmethod
+    def _log_copy_master_session_orphan(
+        strategy: LiveStrategy, *, preflight_exhausted: bool = False,
+    ) -> None:
+        """#2106: CRITICAL log naming the followers of an unresolved copy master.
+
+        No-op for sim-only seats. A copy master's missed close can leave a real
+        prop follower exposed overnight, so the followers are logged explicitly.
+        """
+        followers = _copy_master_followers(strategy)
+        if followers is None:
+            return
+        follower_text = ",".join(followers) or "real_prop_unnamed"
+        if preflight_exhausted:
+            log.critical(
+                "session_flatten_copy_master_preflight_exhausted: strategy_id=%d account=%s followers=%s",
+                strategy.id, strategy.broker_account_name, follower_text,
+            )
+        else:
+            log.critical(
+                "session_flatten_copy_master_orphaned: strategy_id=%d account=%s followers=%s",
+                strategy.id, strategy.broker_account_name, follower_text,
+            )
+
+    async def _flatten_session_strategy(
+        self, strategy: LiveStrategy,
+        batch_snapshot: Optional[tuple[float, list]] = None,
+        send_slot: Optional["_SessionFlattenSendSlot"] = None,
+    ) -> None:
+        """Attempt one snapshotted session flatten without fabricating a close.
+
+        #2106: ``send_slot`` (dispatcher only) bounds the pre-send phase; it is
+        released when the close send returns and, at the latest, on exit.
+        """
+        try:
+            # Acquire inside the try: a cancellation while waiting for the
+            # stagger (permit already held) must still return the permit.
+            # A cancellation before the permit is taken leaves nothing held,
+            # and release() is then a no-op.
+            if send_slot is not None:
+                await send_slot.acquire()
+            await self._flatten_session_strategy_claimed(strategy, batch_snapshot, send_slot)
+        finally:
+            if send_slot is not None:
+                send_slot.release()
+
+    async def _flatten_session_strategy_claimed(
+        self, strategy: LiveStrategy,
+        batch_snapshot: Optional[tuple[float, list]],
+        send_slot: Optional["_SessionFlattenSendSlot"],
+    ) -> None:
         if not self._claim_session_flatten_attempt(strategy):
             return
         ct_instrument = strategy.live_instrument_id or strategy.instrument_id
@@ -13194,6 +13506,16 @@ class StrategyExecutor:
                     "session_flatten_exit_send_cutoff: strategy_id=%d account=%s instrument=%s now=%s",
                     strategy.id, strategy.broker_account_name, ct_instrument, now.isoformat(),
                 )
+                prior_retries = getattr(
+                    self, "_session_flatten_preflight_retry_counts", {},
+                ).get(strategy.id)
+                if prior_retries is not None and prior_retries[0] == now.date():
+                    # #2106: the seat ran out of preflight retries before the
+                    # cutoff. The deadline page below carries the copy-master
+                    # follower context; this log makes the miss greppable.
+                    self._log_copy_master_session_orphan(
+                        strategy, preflight_exhausted=True,
+                    )
                 scheduled_close = self._session_flatten_scheduled_close(strategy, now)
                 delivered = await self._notify_flatten_deadline_missed(
                     strategy, ct_instrument,
@@ -13245,7 +13567,7 @@ class StrategyExecutor:
                 # exact instrument and signed quantity are still open.
                 try:
                     broker_open, preflight_reason = await self._strict_session_position_preflight(
-                        strategy, ct_instrument,
+                        strategy, ct_instrument, batch_snapshot=batch_snapshot,
                     )
                 except Exception as exc:  # noqa: BLE001 — never send on a degraded read
                     broker_open = None
@@ -13254,16 +13576,21 @@ class StrategyExecutor:
                     now = self._session_flatten_now(strategy.session)
                     if broker_open is False:
                         terminal_pre_send = True
+                        self._reset_session_flatten_preflight_backoff(strategy)
                         log.critical(
                             "session_flatten_broker_already_flat_no_send: strategy_id=%d account=%s instrument=%s; ledger unchanged",
                             strategy.id, strategy.broker_account_name, ct_instrument,
                         )
                     else:
-                        self._defer_session_flatten_for_calendar_retry(strategy, now)
+                        # #2106: jittered exponential backoff, not the flat
+                        # calendar retry, so seats that timed out together
+                        # behind a 429 burst do not retry in lockstep. The
+                        # refusal page below stays deduped (page once).
+                        retry_delay = self._defer_session_flatten_for_preflight_retry(strategy, now)
                         log.critical(
-                            "session_flatten_broker_preflight_unverified_no_send: strategy_id=%d account=%s instrument=%s reason=%s",
+                            "session_flatten_broker_preflight_unverified_no_send: strategy_id=%d account=%s instrument=%s reason=%s retry_in_s=%.2f",
                             strategy.id, strategy.broker_account_name, ct_instrument,
-                            preflight_reason,
+                            preflight_reason, retry_delay,
                         )
                     self._schedule_session_preflight_refusal_page(
                         strategy, ct_instrument,
@@ -13273,21 +13600,29 @@ class StrategyExecutor:
                     return
                 getattr(self, "_session_flatten_cross_close_blocked_dates", {}).pop(strategy.id, None)
                 getattr(self, "_session_flatten_cross_close_retry_at", {}).pop(strategy.id, None)
+                self._reset_session_flatten_preflight_backoff(strategy)
                 # A closeposition ACK only proves webhook receipt. Do not send a
                 # second account-wide close when the broker-side outcome is still
                 # unknown; strict verification records the unresolved risk. The
                 # session-close ledger transition additionally needs native fill
                 # evidence and a clean working-order snapshot.
                 strategy._session_close_verified_exit_price = None
+                # #2106: a 429-exhausted verify READ after an ACKed close is
+                # re-read with bounded backoff (never resent) before ORPHANED.
                 flatten_success = await self._flatten_with_verify(
                     strategy, ct_instrument, retries=1, require_exit_evidence=True,
+                    retry_verify_reads=True, send_slot=send_slot,
                 )
                 send_started = not getattr(strategy, "_last_flatten_refused_before_send", False)
             else:
                 send_started = True
-                flatten_success = bool(await self.trader.flatten_position(
-                    strategy.tradovate_account_id, strategy.contract_id,
-                ))
+                try:
+                    flatten_success = bool(await self.trader.flatten_position(
+                        strategy.tradovate_account_id, strategy.contract_id,
+                    ))
+                finally:
+                    if send_slot is not None:
+                        send_slot.release()
 
             if flatten_success:
                 if self.broker == "crosstrade":
@@ -13338,6 +13673,7 @@ class StrategyExecutor:
                     "session_flatten_failed_after_retries: strategy_id=%d instrument=%s — ORPHANED POSITION",
                     strategy.id, ct_instrument,
                 )
+                self._log_copy_master_session_orphan(strategy)
                 self._quarantine_failed_flatten(
                     strategy, ct_instrument,
                     suppress_recovery=self.broker == "crosstrade",
@@ -13352,6 +13688,7 @@ class StrategyExecutor:
                 type(exc).__name__,
             )
             if send_started:
+                self._log_copy_master_session_orphan(strategy)
                 try:
                     self._quarantine_failed_flatten(
                         strategy, ct_instrument,
@@ -13392,19 +13729,62 @@ class StrategyExecutor:
             self._flatten_pending.discard(strategy.id)
 
     async def _flatten_session_snapshot(self, strategy_ids: set[int]) -> None:
-        """Dispatch snapshotted close attempts with a bounded concurrency limit."""
+        """Dispatch snapshotted close attempts with a bounded concurrency limit.
+
+        #2106: the close minute must not burst CrossTrade's REST rate limit.
+        - Only seats whose claim gate is open run (the 250ms monitor otherwise
+          re-dispatches every already-claimed seat each tick).
+        - Copy-master / real-follower seats run first (fleet order otherwise);
+          the semaphore wakes waiters FIFO so they never queue behind sim seats.
+        - The cap gates only the PRE-SEND phase (gates, preflight, send); the
+          slot is freed when the send returns, so slow verifies cannot starve
+          later seats past the exit-send cutoff.
+        - Successive starts are spaced by a jittered stagger.
+        - One strict global positions read per pass may confirm open seats and
+          save their per-account preflight reads.
+        """
         if not strategy_ids:
             return
-        by_id = {strategy.id: strategy for strategy in self.strategies}
+        ordered = [
+            strategy for strategy in self.strategies
+            if strategy.id in strategy_ids and self._session_flatten_attempt_claimable(strategy)
+        ]
+        if not ordered:
+            return
+        # Stable sort: copy masters first, fleet order preserved within each group.
+        ordered.sort(key=lambda strategy: _copy_master_followers(strategy) is None)
+        batch_snapshot = (
+            await self._take_session_flatten_batch_snapshot()
+            if self.broker == "crosstrade" else None
+        )
         semaphore = asyncio.Semaphore(_SESSION_FLATTEN_CONCURRENCY)
+        start_lock = asyncio.Lock()
+        last_start: list[Optional[float]] = [None]
+
+        async def pace_start() -> None:
+            # Serialize starts so each is at least one jittered gap after the
+            # previous one. Slow seats never accumulate extra delay: the gap
+            # is measured from the previous start, not from its completion.
+            async with start_lock:
+                if last_start[0] is not None:
+                    gap = _session_flatten_jitter(
+                        _SESSION_FLATTEN_START_STAGGER_MIN_SECONDS,
+                        _SESSION_FLATTEN_START_STAGGER_MAX_SECONDS,
+                    )
+                    wait = last_start[0] + gap - _time_mod.monotonic()
+                    if wait > 0:
+                        await asyncio.sleep(wait)
+                last_start[0] = _time_mod.monotonic()
 
         async def flatten_one(strategy: LiveStrategy) -> None:
-            async with semaphore:
-                await self._flatten_session_strategy(strategy)
+            # The slot is acquired inside _flatten_session_strategy and freed
+            # once the close send returns; verification runs outside the cap.
+            await self._flatten_session_strategy(
+                strategy, batch_snapshot=batch_snapshot,
+                send_slot=_SessionFlattenSendSlot(semaphore, pace_start),
+            )
 
-        await asyncio.gather(
-            *(flatten_one(by_id[strategy_id]) for strategy_id in strategy_ids if strategy_id in by_id),
-        )
+        await asyncio.gather(*(flatten_one(strategy) for strategy in ordered))
 
     async def _session_flatten_deadline_monitor(self) -> None:
         """Independently own pre-close exits while the main loop awaits I/O.
@@ -14025,8 +14405,18 @@ class StrategyExecutor:
         self, strategy: LiveStrategy, ct_instrument: str, retries: int = 3, sleep_s: float = 3.0,
         *, require_exit_evidence: bool = False,
         allow_unconfirmed_entry_quarantine: bool = False,
+        retry_verify_reads: bool = False,
+        send_slot: Optional["_SessionFlattenSendSlot"] = None,
     ) -> bool:
         """V4.1.16: Flatten + verify the broker actually closed the position.
+
+        #2106: ``retry_verify_reads`` (session-close caller only) re-runs the
+        post-send verification READS after a transient transport error, up to
+        ``_FLATTEN_VERIFY_READ_RETRY_DELAYS_SECONDS`` with jitter. It never
+        resends the close and never retries a completed still-open verdict.
+        The whole verify phase is then bounded by
+        ``_FLATTEN_VERIFY_SESSION_DEADLINE_SECONDS``. ``send_slot`` is the
+        session dispatcher's pre-send slot, released once the send returns.
 
         Every CrossTrade caller requires an exact native Filled execution,
         no working order on the account/instrument, and two strict flat broker
@@ -14149,6 +14539,10 @@ class StrategyExecutor:
                     "flatten_send_outcome_unknown: strategy_id=%d attempt=%d error=%s — no retry",
                     strategy.id, attempt + 1, send_error,
                 )
+            if send_slot is not None:
+                # #2106: the send has returned (ACK or not). Free the session
+                # dispatcher slot before any settle sleep or verify read.
+                send_slot.release()
             if send_error is not None:
                 log.critical(
                     "flatten_send_unacknowledged_preserving_position: strategy_id=%d account=%s "
@@ -14168,119 +14562,182 @@ class StrategyExecutor:
                 )
                 return False
             await asyncio.sleep(sleep_s)
-            try:
-                # #832 (H1): a silently-degraded /positions body (204/empty/
-                # {success:false}) must NOT read as "verified flat". With
-                # raise_on_degraded it raises instead of normalizing to [],
-                # so the except-below treats it as a verify FAILURE (retry /
-                # return False) rather than reporting a flatten that never
-                # happened as success. Fail-closed.
-                ct_positions = await self.ct_trader.get_positions(
-                    strategy.broker_account_name,
-                    raise_on_degraded=True,
-                )
-                still_open = any(
-                    instrument_matches(p.instrument, base_symbol)
-                    for p in ct_positions
-                )
-                if not still_open:
-                    verified_exit_price = await self._session_close_has_native_exit_evidence(
-                        strategy, base_symbol, attempt_started,
-                    )
-                    if verified_exit_price is None:
-                        verify_error = "no exact native exit execution and Filled order event for this close attempt"
-                        log.warning(
-                            "flatten_native_exit_unverified: strategy_id=%d account=%s instrument=%s",
-                            strategy.id, strategy.broker_account_name, ct_instrument,
+            # #2106: count of transient verify READ failures already re-read.
+            # Only the session-close caller opts in (``retry_verify_reads``);
+            # the close itself is never resent from this loop.
+            verify_read_retries_used = 0
+
+            async def run_verify_reads() -> bool:
+                # Read/evidence phase only: True = verified flat with native
+                # exit evidence; False = verify failed (verify_error/still_open
+                # describe why). No mutating broker call happens in here.
+                nonlocal verify_read_retries_used, verify_error, still_open
+                while True:
+                    still_open = None  # never carry a prior read's verdict into a re-read
+                    try:
+                        # #832 (H1): a silently-degraded /positions body (204/empty/
+                        # {success:false}) must NOT read as "verified flat". With
+                        # raise_on_degraded it raises instead of normalizing to [],
+                        # so the except-below treats it as a verify FAILURE (retry /
+                        # return False) rather than reporting a flatten that never
+                        # happened as success. Fail-closed.
+                        ct_positions = await self.ct_trader.get_positions(
+                            strategy.broker_account_name,
+                            raise_on_degraded=True,
                         )
-                        raise RuntimeError(verify_error)
-                    orders = await self.ct_trader.get_orders(raise_on_degraded=True)
-                    account = strategy.broker_account_name.strip().casefold()
-                    scoped_orders = []
-                    for order in orders:
-                        order_account = order.get("account")
-                        normalized_order_account = (
-                            str(order_account).strip().casefold()
-                            if order_account is not None else ""
+                        still_open = any(
+                            instrument_matches(p.instrument, base_symbol)
+                            for p in ct_positions
                         )
-                        if not normalized_order_account:
-                            raise RuntimeError(
-                                "working-order snapshot contains blank or missing account identity"
+                        if not still_open:
+                            verified_exit_price = await self._session_close_has_native_exit_evidence(
+                                strategy, base_symbol, attempt_started,
                             )
-                        if normalized_order_account == account:
-                            scoped_orders.append(order)
-                    # The all-account count check establishes a complete global
-                    # envelope, but still cannot prove a particular account's rows
-                    # were not omitted. Require the documented exact-account route
-                    # as an independent check. Treat either snapshot's working
-                    # order as present so disagreement always defers closure.
-                    account_orders = await self.ct_trader.get_orders(
-                        strategy.broker_account_name,
-                        raise_on_degraded=True,
-                    )
-                    # /orders defaults to activeOnly=true. Unknown remaining
-                    # quantity remains potentially working. This proof is needed
-                    # for every caller before reporting a completed flatten.
-                    matching_orders = working_orders_with_remaining_qty(
-                        scoped_orders + account_orders, base_symbol,
-                    )
-                    if matching_orders:
-                        verify_error = "working same-account instrument orders remain"
+                            if verified_exit_price is None:
+                                verify_error = "no exact native exit execution and Filled order event for this close attempt"
+                                log.warning(
+                                    "flatten_native_exit_unverified: strategy_id=%d account=%s instrument=%s",
+                                    strategy.id, strategy.broker_account_name, ct_instrument,
+                                )
+                                raise RuntimeError(verify_error)
+                            orders = await self.ct_trader.get_orders(raise_on_degraded=True)
+                            account = strategy.broker_account_name.strip().casefold()
+                            scoped_orders = []
+                            for order in orders:
+                                order_account = order.get("account")
+                                normalized_order_account = (
+                                    str(order_account).strip().casefold()
+                                    if order_account is not None else ""
+                                )
+                                if not normalized_order_account:
+                                    raise RuntimeError(
+                                        "working-order snapshot contains blank or missing account identity"
+                                    )
+                                if normalized_order_account == account:
+                                    scoped_orders.append(order)
+                            # The all-account count check establishes a complete global
+                            # envelope, but still cannot prove a particular account's rows
+                            # were not omitted. Require the documented exact-account route
+                            # as an independent check. Treat either snapshot's working
+                            # order as present so disagreement always defers closure.
+                            account_orders = await self.ct_trader.get_orders(
+                                strategy.broker_account_name,
+                                raise_on_degraded=True,
+                            )
+                            # /orders defaults to activeOnly=true. Unknown remaining
+                            # quantity remains potentially working. This proof is needed
+                            # for every caller before reporting a completed flatten.
+                            matching_orders = working_orders_with_remaining_qty(
+                                scoped_orders + account_orders, base_symbol,
+                            )
+                            if matching_orders:
+                                verify_error = "working same-account instrument orders remain"
+                                log.warning(
+                                    "flatten_working_orders_remain: strategy_id=%d account=%s instrument=%s order_ids=%s",
+                                    strategy.id, strategy.broker_account_name, ct_instrument,
+                                    matching_orders,
+                                )
+                                raise RuntimeError(verify_error)
+                            # One empty strict read can be a transient account snapshot.
+                            # Re-read after native fill/order evidence before accepting
+                            # the close on every path, not only the scheduled session path.
+                            final_positions = await self.ct_trader.get_positions(
+                                strategy.broker_account_name,
+                                raise_on_degraded=True,
+                            )
+                            if any(
+                                instrument_matches(p.instrument, base_symbol)
+                                for p in final_positions
+                            ):
+                                verify_error = "position reappeared on final strict broker snapshot"
+                                log.warning(
+                                    "flatten_final_position_reappeared: strategy_id=%d account=%s instrument=%s",
+                                    strategy.id, strategy.broker_account_name, ct_instrument,
+                                )
+                                raise RuntimeError(verify_error)
+                            strategy._session_close_verified_exit_price = verified_exit_price
+                            strategy._close_intent_verified_claimed_at = getattr(
+                                strategy, "_close_intent_claimed_at", None,
+                            )
+                            if not strategy.current_position:
+                                self._clear_verified_close_intent_if_no_open_ledger(strategy)
+                            log_flatten_attempt(
+                                strategy_id=strategy.id,
+                                instrument=ct_instrument,
+                                method="closeposition",
+                                attempt=attempt + 1,
+                                success=True,
+                                elapsed_ms=int((_time_mod.monotonic() - t0) * 1000),
+                                send_error=send_error,
+                                still_open_after=False,
+                            )
+                            return True
                         log.warning(
-                            "flatten_working_orders_remain: strategy_id=%d account=%s instrument=%s order_ids=%s",
-                            strategy.id, strategy.broker_account_name, ct_instrument,
-                            matching_orders,
+                            "flatten_verify_failed: strategy_id=%d attempt=%d — position still open",
+                            strategy.id, attempt + 1,
                         )
-                        raise RuntimeError(verify_error)
-                    # One empty strict read can be a transient account snapshot.
-                    # Re-read after native fill/order evidence before accepting
-                    # the close on every path, not only the scheduled session path.
-                    final_positions = await self.ct_trader.get_positions(
-                        strategy.broker_account_name,
-                        raise_on_degraded=True,
-                    )
-                    if any(
-                        instrument_matches(p.instrument, base_symbol)
-                        for p in final_positions
-                    ):
-                        verify_error = "position reappeared on final strict broker snapshot"
+                    except _FLATTEN_VERIFY_TRANSIENT_READ_ERRORS as e:
+                        # A transport failure (429 retries exhausted, timeout,
+                        # httpx) on a READ says nothing about the broker position.
+                        # Re-read with bounded jittered backoff; only after these
+                        # are exhausted does it count as a failed verify. A read
+                        # that completes and shows the position open is NOT
+                        # retried (it never reaches this handler).
+                        verify_error = type(e).__name__
+                        if (
+                            retry_verify_reads
+                            and verify_read_retries_used < len(_FLATTEN_VERIFY_READ_RETRY_DELAYS_SECONDS)
+                        ):
+                            base_delay = _FLATTEN_VERIFY_READ_RETRY_DELAYS_SECONDS[verify_read_retries_used]
+                            delay = _session_flatten_jitter(
+                                base_delay * (1 - _FLATTEN_VERIFY_READ_RETRY_JITTER_FRACTION),
+                                base_delay * (1 + _FLATTEN_VERIFY_READ_RETRY_JITTER_FRACTION),
+                            )
+                            verify_read_retries_used += 1
+                            log.warning(
+                                "flatten_verify_read_retry: strategy_id=%d attempt=%d read_retry=%d/%d error=%s delay_s=%.2f — close not resent",
+                                strategy.id, attempt + 1, verify_read_retries_used,
+                                len(_FLATTEN_VERIFY_READ_RETRY_DELAYS_SECONDS), verify_error, delay,
+                            )
+                            await asyncio.sleep(delay)
+                            continue
                         log.warning(
-                            "flatten_final_position_reappeared: strategy_id=%d account=%s instrument=%s",
-                            strategy.id, strategy.broker_account_name, ct_instrument,
+                            "flatten_verify_error: strategy_id=%d attempt=%d error=%s — treating as failed",
+                            strategy.id, attempt + 1, verify_error,
                         )
-                        raise RuntimeError(verify_error)
-                    strategy._session_close_verified_exit_price = verified_exit_price
-                    strategy._close_intent_verified_claimed_at = getattr(
-                        strategy, "_close_intent_claimed_at", None,
+                    except Exception as e:
+                        # If we can't verify, treat as failure rather than silently
+                        # assuming success (the V4.1.16 lesson — never trust the
+                        # webhook ack alone). REST exception text can contain server
+                        # response bodies; log only the type so credentials or other
+                        # response data cannot leak into application or retry logs.
+                        verify_error = type(e).__name__
+                        log.warning(
+                            "flatten_verify_error: strategy_id=%d attempt=%d error=%s — treating as failed",
+                            strategy.id, attempt + 1, verify_error,
+                        )
+                    break
+                return False
+
+            if retry_verify_reads:
+                try:
+                    verified = await asyncio.wait_for(
+                        run_verify_reads(),
+                        timeout=_FLATTEN_VERIFY_SESSION_DEADLINE_SECONDS,
                     )
-                    if not strategy.current_position:
-                        self._clear_verified_close_intent_if_no_open_ledger(strategy)
-                    log_flatten_attempt(
-                        strategy_id=strategy.id,
-                        instrument=ct_instrument,
-                        method="closeposition",
-                        attempt=attempt + 1,
-                        success=True,
-                        elapsed_ms=int((_time_mod.monotonic() - t0) * 1000),
-                        send_error=send_error,
-                        still_open_after=False,
+                except asyncio.TimeoutError:
+                    # A read cancelled here is read-only; the close is not resent.
+                    verified = False
+                    still_open = None
+                    verify_error = "verify phase deadline exceeded"
+                    log.warning(
+                        "flatten_verify_deadline_exceeded: strategy_id=%d attempt=%d budget_s=%.1f — treating as failed",
+                        strategy.id, attempt + 1, _FLATTEN_VERIFY_SESSION_DEADLINE_SECONDS,
                     )
-                    return True
-                log.warning(
-                    "flatten_verify_failed: strategy_id=%d attempt=%d — position still open",
-                    strategy.id, attempt + 1,
-                )
-            except Exception as e:
-                # If we can't verify, treat as failure rather than silently
-                # assuming success (the V4.1.16 lesson — never trust the
-                # webhook ack alone). REST exception text can contain server
-                # response bodies; log only the type so credentials or other
-                # response data cannot leak into application or retry logs.
-                verify_error = type(e).__name__
-                log.warning(
-                    "flatten_verify_error: strategy_id=%d attempt=%d error=%s — treating as failed",
-                    strategy.id, attempt + 1, verify_error,
-                )
+            else:
+                verified = await run_verify_reads()
+            if verified:
+                return True
             log_flatten_attempt(
                 strategy_id=strategy.id,
                 instrument=ct_instrument,
