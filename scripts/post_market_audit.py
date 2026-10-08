@@ -4325,6 +4325,19 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
                     patterns["suppression_gates_by_strategy"][int(m.group(1))]["news_lockout"] += 1
+            elif (
+                "stale_tick_entry_gate_block:" in line
+                or "stale_tick_entry_gate_block_fleet:" in line
+            ):
+                # #2088 — the ARMED #1437 entry gate (or its #2115 fleet arm)
+                # refused a signal because the seat's NT contract has a frozen
+                # tick clock. The observe-only `stale_tick_entry_gate_would_block`
+                # sibling does NOT match. The ID must be a whole `strategy_id=`
+                # field of bounded length, so a malformed line cannot misattribute
+                # an explainable gate or abort the parse on int() overflow.
+                m = re.search(r"(?<![A-Za-z0-9_])strategy_id=(\d{1,9})(?!\d)", line)
+                if m:
+                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["stale_tick_suspect"] += 1
             elif "zero_quantity:" in line:
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
@@ -8137,11 +8150,11 @@ def print_bench_copy_trade_observations(records: list[dict]) -> None:
 # Known suppression-gate codes, ordered most→least specific. The first key
 # in this dict wins the "top gate" label for the Telegram summary so noisy
 # session-wide markers (startup_no_daily_loss_limit) don't outrank specific
-# strategy-day events (news_lockout, sl_bar_overlap).
+# strategy-day events (news_lockout, stale_tick_suspect).
 SUPPRESSION_GATE_ORDER = [
-    "sl_bar_overlap",
     "news_lockout",
     "daily_loss_limit",
+    "stale_tick_suspect",
     "firm_floor_snapshot_breaker",
     "firm_floor_stale_snapshot",
     "firm_floor_no_snapshot",
@@ -8152,7 +8165,17 @@ SUPPRESSION_GATE_ORDER = [
     "entry_price_estimate_failed",
     "startup_no_daily_loss_limit",
     "startup_no_max_drawdown",
+    "sl_bar_overlap",
 ]
+
+# #2088 — markers counted for forensics that never refused anything:
+# `sl_bar_overlap_observed` is logged and the entry is submitted anyway
+# (executor V4.1.43 / #313). It must never become top_gate (it once outranked a
+# real blocking gate for sid 913), and it is deliberately absent from
+# EXPLAINABLE_GATES so it can never explain or demote a gap either.
+OBSERVATION_ONLY_GATES = frozenset({
+    "sl_bar_overlap",
+})
 
 # Suppression gates whose presence makes a non-zero
 # expected_but_not_emitted EXPLAINABLE (Category A-E behaviour) and
@@ -8168,9 +8191,15 @@ SUPPRESSION_GATE_ORDER = [
 # audit's only visibility into that misconfiguration (the seat would just
 # look like a routine gate-covered gap forever). Leave it as the louder
 # Category I finding so a broken deployment doesn't hide behind this gate.
+#
+# #2088: stale_tick_suspect is the ARMED #1437 money-path protection. It blocks
+# an entry only after the seat's exact NT contract was confirmed frozen while
+# IBKR was proven live — a fill there would have been at a stale price. That is
+# a protective gate doing its job, not a missed submission.
 EXPLAINABLE_GATES = frozenset({
     "news_lockout",
     "daily_loss_limit",
+    "stale_tick_suspect",
 })
 
 # These legacy markers remain parsable so historical reports stay forensic,
@@ -9030,6 +9059,8 @@ def compute_signal_parity(
 
         top_gate = None
         for name in SUPPRESSION_GATE_ORDER:
+            if name in OBSERVATION_ONLY_GATES:
+                continue  # #2088: observed, never refused — cannot attribute a gap
             if gates.get(name, 0) > 0:
                 top_gate = name
                 break
