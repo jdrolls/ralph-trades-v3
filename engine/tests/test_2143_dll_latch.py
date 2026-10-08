@@ -5,13 +5,15 @@
 (unrealized -620/-1240) but the close booked -10/-20 at a frozen NT price, so
 realized P&L sat under the limit and the stateless gates let both re-enter at
 16:19 (-1400/-2800). These tests bind the real StrategyExecutor methods to a
-minimal harness (no IBKR/Postgres).
+minimal harness (no IBKR/Postgres). The durable store is the append-only
+``live_daily_loss_latches`` table, faked here by an in-memory "DB".
 """
 from __future__ import annotations
 
 import asyncio
 import inspect
 import logging
+import threading
 from contextlib import contextmanager
 from datetime import date, datetime
 from types import SimpleNamespace
@@ -22,6 +24,10 @@ from src.live import executor as ex_mod
 
 TODAY = date(2026, 10, 8)
 TOMORROW = date(2026, 10, 9)
+
+
+def _today_et():
+    return datetime.now(ex_mod.ET).date()
 
 
 def _strategy(sid=1315, **overrides):
@@ -45,13 +51,45 @@ def _strategy(sid=1315, **overrides):
     return s
 
 
-def _executor(strategies):
+class _LatchDB:
+    """In-memory stand-in for live_daily_loss_latches + today's closed positions."""
+
+    def __init__(self):
+        self.latches: set[tuple[int, date]] = set()
+        self.ledger: list = []
+        self.fail_inserts = False
+        self.fail_reads = False
+        self.insert_gate: threading.Event | None = None  # set => inserts hang until released
+
+
+def _install_db(ex, db: _LatchDB):
+    def _insert(sid, day, source, detail):
+        if db.insert_gate is not None:
+            db.insert_gate.wait(5)
+        if db.fail_inserts:
+            raise RuntimeError("insert failed")
+        db.latches.add((sid, day))
+
+    def _query(today):
+        if db.fail_reads:
+            raise RuntimeError("db down")
+        table = {sid for sid, d in db.latches if d == today}
+        ledger = ex_mod._daily_loss_latched_strategy_ids(db.ledger, {})
+        return table, ledger
+
+    ex._insert_daily_loss_latch_row = _insert
+    ex._query_daily_loss_latches = _query
+
+
+def _executor(strategies, db: _LatchDB | None = None):
     ex = ex_mod.StrategyExecutor.__new__(ex_mod.StrategyExecutor)
     ex.broker = "crosstrade"
     ex.strategies = strategies
     ex._flatten_pending = set()
     ex.flatten_calls = []
     ex.stamps = []
+    ex.db = db or _LatchDB()
+    _install_db(ex, ex.db)
 
     async def _fake_flatten(strategy, instrument, *a, **kw):
         ex.flatten_calls.append(strategy.id)
@@ -67,27 +105,44 @@ def _executor(strategies):
     ex._flatten_with_verify = _fake_flatten
     ex._close_position = _fake_close
     ex._flatten_booking_price = lambda s, px: (px, None)
-    def _fake_stamp(s, reason, pos_id=None):
-        ex.stamps.append((s.id, reason))
-        return ex.stamp_ok
-
-    ex.stamp_ok = True
-    ex._stamp_position_close_reason = _fake_stamp
+    ex._stamp_position_close_reason = lambda s, reason, pos_id=None: ex.stamps.append((s.id, reason))
     ex.md_feed = SimpleNamespace(get_bars=lambda *a, **k: pd.DataFrame({"Close": [3.26]}))
     return ex
+
+
+async def _drain(ex):
+    tasks = list(getattr(ex, "_daily_loss_latch_tasks", set()))
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _flatten_and_drain(ex):
+    async def _go():
+        await ex._run_protective_dll_flatten()
+        await _drain(ex)
+    asyncio.run(_go())
 
 
 def _msgs(caplog, prefix):
     return [r.getMessage() for r in caplog.records if r.getMessage().startswith(prefix)]
 
 
+def _row(sid, pnl, reason=None, limit=None):
+    return SimpleNamespace(
+        live_strategy_id=sid, realized_pnl=pnl, close_reason=reason, daily_loss_limit=limit,
+    )
+
+
+# ---- the 10-08 replay ----
+
 def test_replay_2026_10_08_flatten_then_reentry_is_blocked(caplog):
     s = _strategy()
     ex = _executor([s])
     with caplog.at_level(logging.WARNING, logger=ex_mod.log.name):
-        asyncio.run(ex._run_protective_dll_flatten())
+        _flatten_and_drain(ex)
     assert ex.flatten_calls == [1315]
     assert (1315, ex_mod._CLOSE_REASON_DLL_FLATTEN) in ex.stamps
+    assert (1315, _today_et()) in ex.db.latches  # durable row written
     assert s.current_position == 0 and s.daily_pnl == -10.0
     assert _msgs(caplog, "daily_loss_latch_set: strategy_id=1315")
     # The stateless threshold now passes ...
@@ -97,7 +152,7 @@ def test_replay_2026_10_08_flatten_then_reentry_is_blocked(caplog):
 
     dispatched = []
 
-    async def _boom(*a, **k):  # any progress past the gate would reach here
+    def _boom(*a, **k):  # any progress past the gate would reach here
         dispatched.append(a)
         raise AssertionError("dispatch must not proceed")
 
@@ -112,7 +167,7 @@ def test_replay_2026_10_08_flatten_then_reentry_is_blocked(caplog):
 def test_other_strategy_is_not_latched():
     a, b = _strategy(1315), _strategy(1400, unrealized_pnl=-10.0, current_position=0)
     ex = _executor([a, b])
-    asyncio.run(ex._run_protective_dll_flatten())
+    _flatten_and_drain(ex)
     assert ex._daily_loss_latched(a)
     assert not ex._daily_loss_latched(b)
 
@@ -123,7 +178,15 @@ def test_exits_still_run_for_a_latched_seat():
     ex._set_daily_loss_latch(s, "can_trade")
     # Latched but still holding a breaching position: the protective flatten
     # (an exit) must still fire.
-    asyncio.run(ex._run_protective_dll_flatten())
+    _flatten_and_drain(ex)
+    assert ex.flatten_calls == [1315]
+
+
+def test_unknown_gate_never_blocks_exits():
+    s = _strategy()
+    ex = _executor([s])
+    ex._daily_loss_latch_unknown = True
+    _flatten_and_drain(ex)
     assert ex.flatten_calls == [1315]
 
 
@@ -146,6 +209,7 @@ def test_can_trade_dll_branch_sets_latch_in_run_loop():
     assert 'if reason == "daily_loss_limit":' in tail
     assert 'self._set_daily_loss_latch(strategy, "can_trade")' in tail
     assert "self._hydrate_daily_loss_latches(last_daily_reset)" in src
+    assert "self._daily_loss_latch_maintenance_loop()" in src
 
 
 def test_dispatch_recheck_breach_sets_latch():
@@ -167,66 +231,168 @@ def test_next_day_clears_and_stale_latch_never_blocks():
     assert "self._clear_stale_daily_loss_latches(today)" in inspect.getsource(
         ex_mod.StrategyExecutor._reset_daily_state
     )
-
-
-def _row(sid, pnl, reason=None):
-    return SimpleNamespace(live_strategy_id=sid, realized_pnl=pnl, close_reason=reason)
+    # Yesterday's durable row never hydrates today.
+    ex.db.latches.add((1315, TODAY))
+    ex2 = _executor([s], db=ex.db)
+    assert ex2._hydrate_daily_loss_latches(TOMORROW) is True
+    assert not ex2._daily_loss_latched(s, today=TOMORROW)
 
 
 def test_ledger_derivation():
-    limits = {1315: 500.0, 1326: 1000.0, 7: 300.0, 8: None}
+    limits = {1326: 1000.0, 7: 300.0}
     rows = [
         _row(1315, -10.0, "daily_loss_limit_flatten"),   # protective flatten
         _row(1326, -20.0, "flatten"),                    # generic flatten
         _row(7, -350.0, "bracket"), _row(7, 400.0, "bracket"),  # crossed, then won
         _row(8, -9999.0, "bracket"),                     # no limit configured
+        _row(9, -600.0, "bracket", limit=500.0),         # unloaded seat: row limit
     ]
-    assert ex_mod._daily_loss_latched_strategy_ids(rows, limits) == {1315, 7}
+    assert ex_mod._daily_loss_latched_strategy_ids(rows, limits) == {1315, 7, 9}
 
 
-def _fake_db(rows=None, exc=None):
-    @contextmanager
-    def _get_db():
-        if exc is not None:
-            raise exc
-        yield SimpleNamespace(
-            execute=lambda *a, **k: SimpleNamespace(fetchall=lambda: list(rows or []))
-        )
-    return _get_db
+# ---- restart persistence ----
+
+def test_restart_rehydrates_latch_from_table():
+    db = _LatchDB()
+    s = _strategy()
+    ex = _executor([s], db)
+    _flatten_and_drain(ex)
+    # Fresh process: ledger shows only a generic -10 "flatten" (stamp lost).
+    db.ledger = [_row(1315, -10.0, "flatten", limit=500.0)]
+    s2 = _strategy(current_position=0, daily_pnl=-10.0, unrealized_pnl=0.0)
+    ex2 = _executor([s2], db)
+    assert not ex2._daily_loss_latched(s2)
+    assert ex2._hydrate_daily_loss_latches(_today_et()) is True
+    assert ex2._daily_loss_latch_blocks_entry(s2, "signal")
 
 
-def test_restart_rehydrates_latch_from_ledger(monkeypatch):
-    s, other = _strategy(1315, current_position=0), _strategy(99, current_position=0)
-    ex = _executor([s, other])  # fresh process: no in-memory latch
-    assert not ex._daily_loss_latched(s, today=TODAY)
-    monkeypatch.setattr(
-        ex_mod, "get_db", _fake_db([_row(1315, -10.0, "daily_loss_limit_flatten")])
-    )
-    assert ex._hydrate_daily_loss_latches(TODAY) is True
-    assert ex._daily_loss_latched(s, today=TODAY)
-    assert not ex._daily_loss_latched(other, today=TODAY)
-
-
-def test_hydration_failure_fails_closed_then_recovers(monkeypatch):
+def test_restart_rehydrates_from_ledger_and_backfills_table():
+    db = _LatchDB()
+    db.ledger = [_row(1315, -10.0, "daily_loss_limit_flatten", limit=500.0)]
     s = _strategy(current_position=0)
+    ex = _executor([s], db)
+
+    async def _go():
+        assert ex._hydrate_daily_loss_latches(_today_et()) is True
+        await _drain(ex)
+    asyncio.run(_go())
+    assert ex._daily_loss_latched(s)
+    assert (1315, _today_et()) in db.latches
+
+
+# ---- Sol round-2 regressions ----
+
+def test_sol1_unloaded_seat_latch_survives_hydration_and_reload():
+    db = _LatchDB()
+    db.latches.add((777, _today_et()))  # seat latched earlier today, now disabled
+    loaded = _strategy(1315, current_position=0)
+    ex = _executor([loaded], db)
+    assert ex._hydrate_daily_loss_latches(_today_et()) is True
+    # Re-enabled later today: _reload_strategies rebuilds LiveStrategy objects.
+    reloaded = _strategy(777, current_position=0)
+    ex.strategies = [loaded, reloaded]
+    assert ex._daily_loss_latched(reloaded)
+    assert not ex._daily_loss_latched(loaded)
+    # Writes are per-row inserts: nothing was deleted or overwritten.
+    assert (777, _today_et()) in db.latches
+
+
+def test_sol2_protective_insert_during_unknown_gate_does_not_clear_it():
+    db = _LatchDB()
+    db.fail_reads = True
+    a, b = _strategy(1315), _strategy(1400, current_position=0, unrealized_pnl=0.0)
+    ex = _executor([a, b], db)
+    assert ex._hydrate_daily_loss_latches(_today_et()) is False
+    assert ex._daily_loss_latched(b)  # fleet gate
+    _flatten_and_drain(ex)            # protective latch + successful insert for a
+    assert (1315, _today_et()) in db.latches
+    assert ex._daily_loss_latch_unknown is True
+    assert ex._daily_loss_latched(b)  # still blocked: only hydration clears
+    # Maintenance retry while reads still fail: gate stays up.
+    asyncio.run(ex._daily_loss_latch_maintenance_once())
+    assert ex._daily_loss_latched(b)
+    # Reads recover: the next maintenance pass hydrates and lifts the gate.
+    db.fail_reads = False
+    asyncio.run(ex._daily_loss_latch_maintenance_once())
+    assert ex._daily_loss_latch_unknown is False
+    assert not ex._daily_loss_latched(b)
+    assert ex._daily_loss_latched(a)
+
+
+def test_sol3_crash_after_latch_before_booking_restart_still_latched():
+    db = _LatchDB()
+    s = _strategy()
+    ex = _executor([s], db)
+
+    async def _crash_in_flatten(strategy, instrument, *a, **kw):
+        # The latch insert was scheduled before dispatch; let it commit, then
+        # the process dies mid-flatten — nothing is booked, no stamp.
+        await asyncio.sleep(0.05)
+        raise SystemExit("process died")
+
+    ex._flatten_with_verify = _crash_in_flatten
+    try:
+        asyncio.run(ex._run_protective_dll_flatten())
+    except SystemExit:
+        pass
+    assert ex.stamps == []
+    assert (1315, _today_et()) in db.latches
+    ex2 = _executor([_strategy(current_position=0)], db)
+    assert ex2._hydrate_daily_loss_latches(_today_et()) is True
+    assert ex2._daily_loss_latched(ex2.strategies[0])
+
+
+def test_sol4_hung_insert_does_not_delay_next_seats_flatten():
+    db = _LatchDB()
+    db.insert_gate = threading.Event()  # every insert hangs until released
+    a, b = _strategy(1315), _strategy(1326, unrealized_pnl=-1240.0, daily_loss_limit=1000.0)
+    ex = _executor([a, b], db)
+
+    async def _go():
+        await asyncio.wait_for(ex._run_protective_dll_flatten(), timeout=2.0)
+        flattened = list(ex.flatten_calls)
+        db.insert_gate.set()
+        await _drain(ex)
+        return flattened
+
+    assert asyncio.run(_go()) == [1315, 1326]
+    assert {(1315, _today_et()), (1326, _today_et())} <= db.latches
+
+
+def test_flatten_path_never_awaits_persistence():
+    src = inspect.getsource(ex_mod.StrategyExecutor._run_protective_dll_flatten)
+    assert "await self._persist_daily_loss_latch" not in src
+    assert "fsync" not in src
+
+
+# ---- failure handling ----
+
+def test_failed_insert_is_retried_by_maintenance():
+    db = _LatchDB()
+    db.fail_inserts = True
+    s = _strategy()
+    ex = _executor([s], db)
+    _flatten_and_drain(ex)
+    assert ex._daily_loss_latched(s)  # in-memory latch still blocks
+    assert (1315, _today_et()) in ex._daily_loss_latch_pending
+    db.fail_inserts = False
+    asyncio.run(ex._daily_loss_latch_maintenance_once())
+    assert (1315, _today_et()) in db.latches
+    assert ex._daily_loss_latch_pending == {}
+
+
+def test_latch_set_without_running_loop_is_queued():
+    s = _strategy()
     ex = _executor([s])
-    monkeypatch.setattr(ex_mod, "get_db", _fake_db(exc=RuntimeError("db down")))
-    assert ex._hydrate_daily_loss_latches(TODAY) is False
-    assert ex._daily_loss_latched(s, today=TODAY) is True  # entries blocked
-    # Retry is throttled; once due and the ledger is readable, entries reopen.
-    monkeypatch.setattr(ex_mod, "get_db", _fake_db([]))
-    ex._daily_loss_latch_retry_at = 0.0
-    assert ex._daily_loss_latched(s, today=TODAY) is False
-    # A failure on a prior day never blocks the next day.
-    ex._daily_loss_latch_unknown_day = TODAY
-    assert ex._daily_loss_latched(s, today=TOMORROW) is False
+    ex._set_daily_loss_latch(s, "can_trade")
+    assert (1315, _today_et()) in ex._daily_loss_latch_pending
+    asyncio.run(ex._daily_loss_latch_maintenance_once())
+    assert (1315, _today_et()) in ex.db.latches
 
 
 def test_latch_read_error_fails_closed():
     s = _strategy()
     ex = _executor([s])
-    ex._daily_loss_latches = None  # corrupt state -> `or {}` path is fine
-    assert ex._daily_loss_latched(s, today=TODAY) is False
 
     class _Broken(dict):
         def get(self, *a, **k):
@@ -236,118 +402,25 @@ def test_latch_read_error_fails_closed():
     assert ex._daily_loss_latched(s, today=TODAY) is True
     # Setting never raises into the trading loop and fails toward blocking.
     ex._set_daily_loss_latch(s, "can_trade", today=TODAY)
-    assert ex._daily_loss_latch_unknown_day == TODAY
+    assert ex._daily_loss_latch_unknown is True
 
 
-# ---- primary durable store: engine/state/dll_latches.json (Sol review) ----
+def test_maintenance_loop_yields_even_with_stubbed_sleep(monkeypatch):
+    ex = _executor([_strategy(current_position=0)])
+    ex.running = True
 
-def _today_et():
-    return datetime.now(ex_mod.ET).date()
+    async def _no_sleep(_s):
+        pass
 
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
 
-def test_sol_stamp_failure_then_restart_still_latched(monkeypatch, tmp_path):
-    """Sol HIGH: stamp write fails, flatten books -10 vs 500 DLL, restart."""
-    path = tmp_path / "dll_latches.json"
-    s = _strategy()
-    ex = _executor([s])
-    ex._dll_latch_state_path = str(path)
-    ex.stamp_ok = False  # transient close_reason write failure
-    asyncio.run(ex._run_protective_dll_flatten())
-    assert ex._daily_loss_latched(s)
-    assert 1315 in ex._dll_stamp_pending  # queued for loop retry
-    assert path.exists()
+    async def _go():
+        t = asyncio.get_running_loop().create_task(ex._daily_loss_latch_maintenance_loop())
+        for _ in range(3):
+            await asyncio.wait_for(asyncio.shield(asyncio.ensure_future(_noop())), 1)
+        t.cancel()
 
-    # Restart: fresh process, ledger shows only a generic -10 "flatten".
-    s2 = _strategy(current_position=0, daily_pnl=-10.0, unrealized_pnl=0.0)
-    ex2 = _executor([s2])
-    ex2._dll_latch_state_path = str(path)
-    monkeypatch.setattr(ex_mod, "get_db", _fake_db([_row(1315, -10.0, "flatten")]))
-    assert ex2._hydrate_daily_loss_latches(_today_et()) is True
-    assert ex2._daily_loss_latched(s2)
-    assert ex2._daily_loss_latch_blocks_entry(s2, "signal")
+    async def _noop():
+        return None
 
-
-def test_failed_stamp_is_retried_from_the_loop(monkeypatch):
-    s = _strategy()
-    ex = _executor([s])
-    ex.stamp_ok = False
-    asyncio.run(ex._run_protective_dll_flatten())
-    executed = []
-
-    @contextmanager
-    def _db():
-        yield SimpleNamespace(execute=lambda q, params: executed.append(params))
-
-    monkeypatch.setattr(ex_mod, "get_db", _db)
-    ex._retry_daily_loss_latch_persistence()
-    assert executed and executed[0]["reason"] == ex_mod._CLOSE_REASON_DLL_FLATTEN
-    assert ex._dll_stamp_pending == {}
-
-
-def test_state_file_write_failure_is_retried(tmp_path):
-    s = _strategy()
-    ex = _executor([s])
-    blocker = tmp_path / "not_a_dir"
-    blocker.write_text("x")
-    ex._dll_latch_state_path = str(blocker / "dll_latches.json")
-    ex._set_daily_loss_latch(s, "can_trade")
-    assert ex._daily_loss_latch_dirty is True
-    assert ex._daily_loss_latched(s)  # in-memory latch still blocks
-    ex._dll_latch_state_path = str(tmp_path / "dll_latches.json")
-    ex._retry_daily_loss_latch_persistence()
-    assert ex._daily_loss_latch_dirty is False
-    assert ex._read_daily_loss_latch_file(_today_et()) == {1315}
-
-
-def test_corrupt_state_file_fails_closed_then_recovers(monkeypatch, tmp_path):
-    path = tmp_path / "dll_latches.json"
-    path.write_text("{not json")
-    s = _strategy(current_position=0)
-    ex = _executor([s])
-    ex._dll_latch_state_path = str(path)
-    monkeypatch.setattr(ex_mod, "get_db", _fake_db([]))
-    assert ex._hydrate_daily_loss_latches(TODAY) is False
-    assert ex._daily_loss_latched(s, today=TODAY) is True
-    path.write_text('{"version": 1, "latches": {}}')
-    ex._daily_loss_latch_retry_at = 0.0
-    assert ex._daily_loss_latched(s, today=TODAY) is False
-
-
-def test_next_day_clear_rewrites_state_file(monkeypatch, tmp_path):
-    path = tmp_path / "dll_latches.json"
-    s = _strategy(current_position=0)
-    ex = _executor([s])
-    ex._dll_latch_state_path = str(path)
-    ex._set_daily_loss_latch(s, "can_trade", today=TODAY, persist=False)
-    ex._persist_daily_loss_latches(TODAY)
-    assert ex._read_daily_loss_latch_file(TODAY) == {1315}
-    ex._clear_stale_daily_loss_latches(TOMORROW)
-    assert ex._read_daily_loss_latch_file(TODAY) == set()
-    # Even an un-rewritten file never latches the next day.
-    path.write_text('{"version": 1, "latches": {"1315": "2026-10-08"}}')
-    ex2 = _executor([s])
-    ex2._dll_latch_state_path = str(path)
-    monkeypatch.setattr(ex_mod, "get_db", _fake_db([]))
-    assert ex2._hydrate_daily_loss_latches(TOMORROW) is True
-    assert not ex2._daily_loss_latched(s, today=TOMORROW)
-
-
-def test_protective_flatten_defers_file_write_until_after_flatten(tmp_path):
-    order = []
-    s = _strategy()
-    ex = _executor([s])
-    ex._dll_latch_state_path = str(tmp_path / "dll_latches.json")
-    real_persist = ex._persist_daily_loss_latches
-
-    async def _flatten(strategy, instrument, *a, **k):
-        order.append("flatten")
-        return True
-
-    def _persist(*a, **k):
-        order.append("persist")
-        return real_persist(*a, **k)
-
-    ex._flatten_with_verify = _flatten
-    ex._persist_daily_loss_latches = _persist
-    asyncio.run(ex._run_protective_dll_flatten())
-    assert order == ["flatten", "persist"]
+    asyncio.run(_go())

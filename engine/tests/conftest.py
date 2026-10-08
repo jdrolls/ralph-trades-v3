@@ -366,17 +366,3 @@ def _telegram_mode_all_for_legacy_send_assertions(monkeypatch):
     — ``tests/test_telegram_gate.py`` does, to pin the off/critical semantics.
     """
     monkeypatch.setenv("RALPH_TELEGRAM_MODE", "all")
-
-
-@pytest.fixture(autouse=True)
-def _isolated_dll_latch_state_file(monkeypatch, tmp_path):
-    """Issue #2143: no test may read/write the host's engine/state/dll_latches.json.
-
-    Only patches when the executor is already imported (test modules import it at
-    collection time), so suites that never touch it pay nothing.
-    """
-    import sys
-
-    ex = sys.modules.get("src.live.executor")
-    if ex is not None and hasattr(ex, "_DLL_LATCH_STATE_PATH"):
-        monkeypatch.setattr(ex, "_DLL_LATCH_STATE_PATH", str(tmp_path / "dll_latches.json"))

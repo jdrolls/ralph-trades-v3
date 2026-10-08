@@ -234,7 +234,8 @@ def _daily_loss_latched_strategy_ids(
 
     ``closed_rows`` are today's closed ``live_positions`` rows (attributes
     ``live_strategy_id``, ``realized_pnl``, ``close_reason``) ordered by
-    ``closed_at``. A strategy is latched when (a) any close today carries the
+    ``closed_at``; a row may also carry ``daily_loss_limit`` (preferred over the
+    ``daily_loss_limits`` map). A strategy is latched when (a) any close today carries the
     protective-DLL-flatten attribution, or (b) its running realized P&L
     crossed ``-daily_loss_limit`` at any point today (a later win cannot
     un-latch it — entries were already blocked when it crossed).
@@ -246,7 +247,9 @@ def _daily_loss_latched_strategy_ids(
         if (getattr(row, "close_reason", None) or "") == _CLOSE_REASON_DLL_FLATTEN:
             latched.add(sid)
         running[sid] = running.get(sid, 0.0) + float(row.realized_pnl or 0.0)
-        limit = daily_loss_limits.get(sid)
+        limit = getattr(row, "daily_loss_limit", None)
+        if limit is None:
+            limit = daily_loss_limits.get(sid)
         if limit is not None and limit > 0 and running[sid] <= -limit:
             latched.add(sid)
     return latched
@@ -1132,18 +1135,10 @@ _CLOSE_REASON_NAKED_BRACKET = "naked_bracket_remediation"
 _CLOSE_REASON_SL_OVERLAP = "sl_overlap_flatten"
 _CLOSE_REASON_SL_REJECT = "sl_reject_flatten"
 
-# #2143: protective unrealized-DLL flatten attribution. Also the durable half of
-# the per-trading-day DLL latch: startup hydration re-derives the latch from any
-# position closed today with this reason (see _hydrate_daily_loss_latches).
+# #2143: protective unrealized-DLL flatten attribution. Secondary durable signal for
+# the per-trading-day DLL latch (primary: live_daily_loss_latches): startup
+# hydration also re-derives a latch from any close today with this reason.
 _CLOSE_REASON_DLL_FLATTEN = "daily_loss_limit_flatten"
-
-# #2143: primary durable store for the DLL latch, independent of the position
-# ledger (the close_reason stamp is best-effort). Host-local, gitignored via
-# engine/state/*.json. strategy_id -> ET trade date, atomic tmp+fsync+rename.
-_DLL_LATCH_STATE_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-    "state", "dll_latches.json",
-)
 
 # #1854: bounded windows for the post-dispatch safety tasks. The overlap
 # flatten-after-fill waits this long for the entry fill to appear in
@@ -8740,7 +8735,7 @@ class StrategyExecutor:
 
     def _stamp_position_close_reason(
         self, strategy: "LiveStrategy", reason: str, pos_id: Optional[int] = None,
-    ) -> bool:
+    ) -> None:
         """#1337: best-effort, first-writer-wins position-close attribution. Its own
         txn + try/except means a missing ``close_reason`` column (code deployed
         before the additive migration) degrades to "attribution skipped" and can
@@ -8794,7 +8789,6 @@ class StrategyExecutor:
                     "position_close_reason_stamped: strategy_id=%d pos_id=%d reason=%s",
                     strategy.id, pos_id, reason,
                 )
-            return True
         except Exception as e:  # noqa: BLE001 — observability must never block a close
             if pos_id is None:
                 log.warning(
@@ -8806,7 +8800,6 @@ class StrategyExecutor:
                     "position_close_reason_stamp_failed: strategy_id=%s pos_id=%s reason=%s error=%s",
                     getattr(strategy, "id", None), pos_id, reason, str(e),
                 )
-            return False
 
     def _handle_naked_bracket(
         self,
@@ -14213,188 +14206,178 @@ class StrategyExecutor:
     # ── #2143: per-strategy, per-trading-day daily-loss-limit latch ──────────
     # The DLL threshold checks are stateless: a protective flatten booked at a
     # frozen NT price can leave realized P&L under the limit, so the very next
-    # signal passed. The latch lives on the executor (not LiveStrategy) so a
-    # hot reload — which rebuilds every LiveStrategy — cannot drop it. It is
-    # keyed by the ET trade date used by the existing daily reset, so a stale
-    # latch from a prior day never blocks today. Durability across restart is
-    # the position ledger: hydration re-derives it at startup from today's
-    # closes (no new column). Entry-only: no exit/flatten/bracket/orphan path
-    # consults it.
+    # signal passed. The latch set lives on the executor (not LiveStrategy) and
+    # holds EVERY latched strategy id for the trade date — loaded or not — so a
+    # hot reload, or a seat disabled and re-enabled the same day, finds its
+    # latch already present. It is keyed by the ET trade date that
+    # _reset_daily_state / daily_pnl use, so a stale latch never blocks today.
+    #
+    # Durability: the append-only live_daily_loss_latches table
+    # (scripts/migrate_2026-10-08_2143_daily_loss_latches.sql), written with
+    # INSERT ... ON CONFLICT DO NOTHING — no snapshot, no clobbering. The write
+    # is a background task scheduled at latch-set (before the flatten is sent)
+    # and never awaited by any exit path; failures go to a pending set that a
+    # separate background task retries. Secondary signal: the DLL close_reason
+    # stamp on the flattened position, re-derived from the ledger at startup.
+    #
+    # RESIDUAL CRASH WINDOW (accepted, documented): if the process dies in the
+    # milliseconds between latch-set and the insert commit AND the DLL
+    # close_reason stamp / realized-P&L ledger check also cannot re-derive it
+    # (e.g. the DB is failing at that moment), a same-day restart comes back
+    # unlatched. Closing it fully would need a synchronous durable write in the
+    # urgent-exit path, which this design rejects to keep exits undelayed.
+    #
+    # Entry-only: no exit/flatten/bracket/orphan path consults the latch.
+
+    _DLL_LATCH_INSERT_TIMEOUT_S = 10.0
+    _DLL_LATCH_RETRY_INTERVAL_S = 60.0
+
+    @staticmethod
+    def _dll_trade_date() -> date:
+        """Same trading-day definition as _reset_daily_state / daily_pnl."""
+        return datetime.now(ET).date()
+
+    def _dll_latch_state(self) -> dict:
+        latches = self.__dict__.get("_daily_loss_latches")
+        if latches is None:
+            latches = {}
+            self._daily_loss_latches = latches
+        return latches
+
+    def _dll_latch_pending(self) -> dict:
+        pending = self.__dict__.get("_daily_loss_latch_pending")
+        if pending is None:
+            pending = {}
+            self._daily_loss_latch_pending = pending
+        return pending
 
     def _set_daily_loss_latch(
         self, strategy, source: str, today: Optional[date] = None,
-        *, persist: bool = True,
     ) -> None:
         """Latch new entries off for ``strategy`` for the trade date. Never raises.
 
-        ``persist=False`` defers the state-file write (marked dirty) so the
-        protective flatten is never delayed by disk I/O; the caller flushes
-        right after the flatten, and the loop retries a failed write.
+        The in-memory latch is set synchronously; the durable insert is only
+        scheduled (fire-and-forget) so no caller — in particular the protective
+        flatten — ever waits on the database.
         """
         try:
-            day = today or datetime.now(ET).date()
-            latches = self.__dict__.get("_daily_loss_latches")
-            if latches is None:
-                latches = {}
-                self._daily_loss_latches = latches
+            day = today or self._dll_trade_date()
+            latches = self._dll_latch_state()
             if latches.get(strategy.id) == day:
                 return
             latches[strategy.id] = day
-            self._daily_loss_latch_dirty = True
         except Exception as e:  # noqa: BLE001 — latch code must never break the loop
-            # Cannot record the latch: fail toward blocking entries for the day.
-            try:
-                self._daily_loss_latch_unknown_day = today or datetime.now(ET).date()
-            except Exception:  # noqa: BLE001
-                pass
+            # Cannot record the latch: fail toward blocking entries (fleet gate,
+            # cleared only by a successful hydration query).
+            self._daily_loss_latch_unknown = True
             log.error(
                 "daily_loss_latch_set_failed: strategy_id=%s source=%s error=%s "
                 "— entries blocked fail-closed",
                 getattr(strategy, "id", None), source, e,
             )
             return
+        detail = {}
         try:
+            detail = {
+                "daily_pnl": float(getattr(strategy, "daily_pnl", 0.0) or 0.0),
+                "unrealized_pnl": float(getattr(strategy, "unrealized_pnl", 0.0) or 0.0),
+                "daily_loss_limit": (
+                    float(strategy.daily_loss_limit)
+                    if getattr(strategy, "daily_loss_limit", None) is not None else None
+                ),
+            }
             log.warning(
                 "daily_loss_latch_set: strategy_id=%d trade_date=%s source=%s "
                 "daily_pnl=%s unrealized=%s limit=%s — new entries blocked until "
                 "the daily reset",
-                strategy.id, day, source,
-                getattr(strategy, "daily_pnl", None),
-                getattr(strategy, "unrealized_pnl", None),
-                getattr(strategy, "daily_loss_limit", None),
+                strategy.id, day, source, detail["daily_pnl"],
+                detail["unrealized_pnl"], detail["daily_loss_limit"],
             )
         except Exception:  # noqa: BLE001
             pass
-        if persist:
-            self._persist_daily_loss_latches()
+        self._schedule_daily_loss_latch_insert(strategy.id, day, source, detail)
 
-    def _daily_loss_latch_state_path(self) -> str:
-        return getattr(self, "_dll_latch_state_path", None) or _DLL_LATCH_STATE_PATH
-
-    def _persist_daily_loss_latches(self, today: Optional[date] = None) -> bool:
-        """Atomically write today's latches to the state file. Never raises.
-
-        A failure leaves the dirty flag set; the main loop retries it every
-        tick via ``_retry_daily_loss_latch_persistence``.
-        """
+    def _schedule_daily_loss_latch_insert(
+        self, strategy_id: int, day: date, source: str, detail: dict,
+    ) -> None:
+        """Start the durable insert in the background, or queue it. Never raises."""
         try:
-            day = today or datetime.now(ET).date()
-            latches = self.__dict__.get("_daily_loss_latches") or {}
-            payload = {
-                "version": 1,
-                "latches": {
-                    str(sid): d.isoformat() for sid, d in latches.items() if d == day
-                },
-            }
-            path = self._daily_loss_latch_state_path()
-            directory = os.path.dirname(path)
-            os.makedirs(directory, exist_ok=True)
-            tmp = f"{path}.tmp.{os.getpid()}"
-            with open(tmp, "w") as fh:
-                json.dump(payload, fh, sort_keys=True)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, path)
-            try:
-                dir_fd = os.open(directory, os.O_RDONLY)
-                try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
-            except OSError:
-                pass
-            self._daily_loss_latch_dirty = False
-            return True
+            self._dll_latch_pending()[(strategy_id, day)] = (source, detail)
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # no running loop: the pending entry is retried later
         except Exception as e:  # noqa: BLE001
-            self._daily_loss_latch_dirty = True
+            log.error("daily_loss_latch_schedule_failed: strategy_id=%s error=%s", strategy_id, e)
+            return
+        try:
+            task = loop.create_task(
+                self._persist_daily_loss_latch(strategy_id, day, source, detail),
+                name=f"dll-latch-insert-{strategy_id}",
+            )
+            tasks = self.__dict__.get("_daily_loss_latch_tasks")
+            if tasks is None:
+                tasks = set()
+                self._daily_loss_latch_tasks = tasks
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+        except Exception as e:  # noqa: BLE001
+            log.error("daily_loss_latch_schedule_failed: strategy_id=%s error=%s", strategy_id, e)
+
+    def _insert_daily_loss_latch_row(
+        self, strategy_id: int, day: date, source: str, detail: dict,
+    ) -> None:
+        """Blocking DB insert — only ever called via asyncio.to_thread."""
+        from sqlalchemy import text
+
+        with get_db() as db:
+            db.execute(
+                text("""
+                    INSERT INTO live_daily_loss_latches
+                        (strategy_id, trade_date, source, detail)
+                    VALUES (:sid, :trade_date, :source, CAST(:detail AS jsonb))
+                    ON CONFLICT (strategy_id, trade_date) DO NOTHING
+                """),
+                {
+                    "sid": strategy_id,
+                    "trade_date": day,
+                    "source": source,
+                    "detail": json.dumps(detail or {}),
+                },
+            )
+
+    async def _persist_daily_loss_latch(
+        self, strategy_id: int, day: date, source: str, detail: dict,
+    ) -> bool:
+        """Off-loop, time-bounded insert. On failure the entry stays pending."""
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(
+                    self._insert_daily_loss_latch_row, strategy_id, day, source, detail,
+                ),
+                timeout=self._DLL_LATCH_INSERT_TIMEOUT_S,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
             log.error(
-                "daily_loss_latch_persist_failed: path=%s error=%s — in-memory latch "
-                "still blocks entries; retrying each tick",
-                getattr(self, "_dll_latch_state_path", None) or _DLL_LATCH_STATE_PATH, e,
+                "daily_loss_latch_persist_failed: strategy_id=%d trade_date=%s "
+                "error_type=%s error=%s — in-memory latch still blocks entries; queued for retry",
+                strategy_id, day, type(e).__name__, e,
             )
             return False
-
-    def _read_daily_loss_latch_file(self, today: date) -> set[int]:
-        """Strategy ids latched for ``today`` in the state file. Missing file =
-        empty; an unreadable/corrupt file RAISES (caller fails closed)."""
-        path = self._daily_loss_latch_state_path()
-        try:
-            with open(path) as fh:
-                raw = fh.read()
-        except FileNotFoundError:
-            return set()
-        data = json.loads(raw)
-        if not isinstance(data, dict) or not isinstance(data.get("latches"), dict):
-            raise ValueError("dll latch state file has no latches mapping")
-        out: set[int] = set()
-        for sid, day in data["latches"].items():
-            if date.fromisoformat(str(day)) == today:
-                out.add(int(sid))
-        return out
-
-    def _queue_dll_close_reason_retry(self, strategy) -> None:
-        pending = self.__dict__.get("_dll_stamp_pending")
-        if pending is None:
-            pending = {}
-            self._dll_stamp_pending = pending
-        pending[strategy.id] = (datetime.utcnow(), datetime.now(ET).date())
-
-    def _retry_dll_close_reason_stamps(self) -> None:
-        """Retry failed DLL close_reason stamps (secondary attribution). Never raises."""
-        pending = self.__dict__.get("_dll_stamp_pending") or {}
-        if not pending:
-            return
-        if _time_mod.monotonic() < getattr(self, "_dll_stamp_retry_at", 0.0):
-            return
-        self._dll_stamp_retry_at = _time_mod.monotonic() + 60.0
-        today = datetime.now(ET).date()
-        for sid, (fired_at, day) in list(pending.items()):
-            if day != today:
-                pending.pop(sid, None)
-                continue
-            try:
-                from sqlalchemy import text
-
-                with get_db() as db:
-                    # The position open when the flatten fired. Overwrites only
-                    # the generic "flatten" stamp _close_position wrote for
-                    # that same close, never a more specific attribution.
-                    db.execute(
-                        text("""
-                            UPDATE live_positions
-                            SET close_reason = :reason
-                            WHERE id = (
-                                SELECT id FROM live_positions
-                                WHERE live_strategy_id = :sid AND opened_at <= :fired_at
-                                ORDER BY opened_at DESC
-                                LIMIT 1
-                            )
-                            AND (close_reason IS NULL OR close_reason = 'flatten')
-                        """),
-                        {"reason": _CLOSE_REASON_DLL_FLATTEN, "sid": sid, "fired_at": fired_at},
-                    )
-                pending.pop(sid, None)
-                log.info("dll_close_reason_stamp_retried: strategy_id=%d", sid)
-            except Exception as e:  # noqa: BLE001
-                log.warning("dll_close_reason_stamp_retry_failed: strategy_id=%d error=%s", sid, e)
-
-    def _retry_daily_loss_latch_persistence(self) -> None:
-        """Per-tick: re-flush a failed state-file write and retry DB stamps."""
-        try:
-            if getattr(self, "_daily_loss_latch_dirty", False):
-                self._persist_daily_loss_latches()
-            self._retry_dll_close_reason_stamps()
-        except Exception as e:  # noqa: BLE001
-            log.error("daily_loss_latch_retry_failed: error=%s", e)
+        self._dll_latch_pending().pop((strategy_id, day), None)
+        log.info(
+            "daily_loss_latch_persisted: strategy_id=%d trade_date=%s source=%s",
+            strategy_id, day, source,
+        )
+        return True
 
     def _daily_loss_latched(self, strategy, today: Optional[date] = None) -> bool:
-        """True when new entries are latched off. Fails closed (True) on error."""
+        """True when new entries are latched off. Pure in-memory; fails closed."""
         try:
-            day = today or datetime.now(ET).date()
-            if getattr(self, "_daily_loss_latch_unknown_day", None) == day:
-                self._retry_daily_loss_latch_hydration(day)
-                if getattr(self, "_daily_loss_latch_unknown_day", None) == day:
-                    return True
+            if getattr(self, "_daily_loss_latch_unknown", False):
+                return True
+            day = today or self._dll_trade_date()
             latches = self.__dict__.get("_daily_loss_latches") or {}
             return latches.get(strategy.id) == day
         except Exception as e:  # noqa: BLE001
@@ -14421,15 +14404,20 @@ class StrategyExecutor:
             if now - ledger.get(key, float("-inf")) >= 300.0:
                 ledger[key] = now
                 log.warning(
-                    "entry_blocked: strategy_id=%d reason=daily_loss_latched source=%s",
+                    "entry_blocked: strategy_id=%d reason=daily_loss_latched source=%s%s",
                     strategy.id, source,
+                    " latch_state=unknown" if getattr(self, "_daily_loss_latch_unknown", False) else "",
                 )
         except Exception:  # noqa: BLE001 — logging must not unblock or raise
             pass
         return True
 
     def _clear_stale_daily_loss_latches(self, today: date) -> None:
-        """Daily-reset boundary: drop latches from prior trade dates. Never raises."""
+        """Daily-reset boundary: drop prior-date latches. Never raises.
+
+        Does NOT clear the fleet unknown gate — only a successful hydration
+        query does that.
+        """
         try:
             latches = self.__dict__.get("_daily_loss_latches") or {}
             for sid, day in list(latches.items()):
@@ -14439,72 +14427,126 @@ class StrategyExecutor:
                         "daily_loss_latch_cleared: strategy_id=%d trade_date=%s new_trade_date=%s",
                         sid, day, today,
                     )
-            unknown = getattr(self, "_daily_loss_latch_unknown_day", None)
-            if unknown is not None and unknown != today:
-                self._daily_loss_latch_unknown_day = None
-            pending = self.__dict__.get("_dll_stamp_pending") or {}
-            for sid, (_fired, day) in list(pending.items()):
-                if day != today:
-                    pending.pop(sid, None)
+            pending = self.__dict__.get("_daily_loss_latch_pending") or {}
+            for key in list(pending):
+                if key[1] != today:
+                    pending.pop(key, None)
         except Exception as e:  # noqa: BLE001
             log.error("daily_loss_latch_clear_failed: error=%s", e)
-        # Rewrite the state file with only today's latches (stale ones are
-        # also ignored by date at hydration, so a failed rewrite is harmless).
-        self._persist_daily_loss_latches(today)
+
+    def _query_daily_loss_latches(self, today: date) -> tuple[set[int], set[int]]:
+        """Blocking read: (ids latched in the table, ids derived from the ledger)
+        for ``today`` across ALL strategies. Raises on any failure."""
+        from sqlalchemy import text
+
+        day_start_utc, next_day_start_utc = _et_day_utc_bounds(today)
+        with get_db() as db:
+            table_rows = db.execute(
+                text("""
+                    SELECT strategy_id FROM live_daily_loss_latches
+                    WHERE trade_date = :trade_date
+                """),
+                {"trade_date": today},
+            ).fetchall()
+            ledger_rows = db.execute(
+                text("""
+                    SELECT p.live_strategy_id, p.realized_pnl, p.close_reason,
+                           ls.daily_loss_limit
+                    FROM live_positions p
+                    LEFT JOIN live_strategies ls ON ls.id = p.live_strategy_id
+                    WHERE p.closed_at IS NOT NULL
+                      AND p.closed_at >= :day_start_utc
+                      AND p.closed_at < :next_day_start_utc
+                    ORDER BY p.live_strategy_id, p.closed_at, p.id
+                """),
+                {"day_start_utc": day_start_utc, "next_day_start_utc": next_day_start_utc},
+            ).fetchall()
+        table_ids = {int(r.strategy_id) for r in table_rows}
+        limits = {
+            int(r.live_strategy_id): (
+                float(r.daily_loss_limit) if getattr(r, "daily_loss_limit", None) is not None else None
+            )
+            for r in ledger_rows
+        }
+        ledger_ids = _daily_loss_latched_strategy_ids(ledger_rows, limits)
+        return table_ids, ledger_ids
+
+    def _apply_daily_loss_latch_hydration(
+        self, today: date, table_ids: set[int], ledger_ids: set[int],
+    ) -> None:
+        latches = self._dll_latch_state()
+        for sid in table_ids | ledger_ids:
+            latches[sid] = today
+        # Ledger-only latches get backfilled into the durable table.
+        for sid in ledger_ids - table_ids:
+            self._schedule_daily_loss_latch_insert(sid, today, "startup_ledger", {})
+        self._daily_loss_latch_unknown = False
+        log.info(
+            "daily_loss_latch_hydrated: trade_date=%s latched=%s",
+            today, sorted(table_ids | ledger_ids),
+        )
 
     def _hydrate_daily_loss_latches(self, today: date) -> bool:
-        """Startup: re-arm today's latches from the state file + position ledger.
+        """Startup (blocking, before the main loop): load today's latches.
 
-        On a read failure, every seat is entry-blocked (fail closed) until a
-        later throttled retry succeeds; exits are unaffected.
+        A failed query sets the fleet unknown gate — every new entry blocked,
+        exits never — which only a later successful hydration clears.
         """
         try:
-            from sqlalchemy import text
-
-            day_start_utc, next_day_start_utc = _et_day_utc_bounds(today)
-            with get_db() as db:
-                rows = db.execute(
-                    text("""
-                        SELECT live_strategy_id, realized_pnl, close_reason
-                        FROM live_positions
-                        WHERE closed_at IS NOT NULL
-                          AND closed_at >= :day_start_utc
-                          AND closed_at < :next_day_start_utc
-                        ORDER BY live_strategy_id, closed_at, id
-                    """),
-                    {"day_start_utc": day_start_utc, "next_day_start_utc": next_day_start_utc},
-                ).fetchall()
-            limits = {s.id: s.daily_loss_limit for s in self.strategies}
-            latched = _daily_loss_latched_strategy_ids(rows, limits)
-            # Union with the primary store; corrupt/unreadable raises -> fail closed.
-            latched |= self._read_daily_loss_latch_file(today)
+            table_ids, ledger_ids = self._query_daily_loss_latches(today)
         except Exception as e:  # noqa: BLE001
-            self._daily_loss_latch_unknown_day = today
-            self._daily_loss_latch_retry_at = _time_mod.monotonic() + 60.0
+            self._daily_loss_latch_unknown = True
             log.error(
                 "daily_loss_latch_hydration_failed: trade_date=%s error=%s — all "
-                "new entries blocked fail-closed until the latch state is readable",
+                "new entries blocked fail-closed until the latch table is readable",
                 today, e,
             )
             return False
-        self._daily_loss_latch_unknown_day = None
-        for strategy in self.strategies:
-            if strategy.id in latched:
-                self._set_daily_loss_latch(
-                    strategy, "startup_hydration", today=today, persist=False,
-                )
-        if getattr(self, "_daily_loss_latch_dirty", False):
-            self._persist_daily_loss_latches(today)
-        log.info(
-            "daily_loss_latch_hydrated: trade_date=%s latched=%s",
-            today, sorted(latched),
-        )
+        self._apply_daily_loss_latch_hydration(today, table_ids, ledger_ids)
         return True
 
-    def _retry_daily_loss_latch_hydration(self, today: date) -> None:
-        if _time_mod.monotonic() < getattr(self, "_daily_loss_latch_retry_at", 0.0):
-            return
-        self._hydrate_daily_loss_latches(today)
+    async def _daily_loss_latch_maintenance_once(self) -> None:
+        """One retry pass: re-hydrate if the gate is up, re-insert pending latches."""
+        today = self._dll_trade_date()
+        if getattr(self, "_daily_loss_latch_unknown", False):
+            try:
+                table_ids, ledger_ids = await asyncio.wait_for(
+                    asyncio.to_thread(self._query_daily_loss_latches, today),
+                    timeout=self._DLL_LATCH_INSERT_TIMEOUT_S,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log.error("daily_loss_latch_hydration_retry_failed: trade_date=%s error=%s", today, e)
+            else:
+                self._apply_daily_loss_latch_hydration(today, table_ids, ledger_ids)
+        for (sid, day), (source, detail) in list(self._dll_latch_pending().items()):
+            if day != today:
+                self._dll_latch_pending().pop((sid, day), None)
+                continue
+            await self._persist_daily_loss_latch(sid, day, source, detail)
+
+    async def _daily_loss_latch_maintenance_loop(self) -> None:
+        """Background retry task — never on the per-tick exit path."""
+        while getattr(self, "running", True):
+            try:
+                await self._daily_loss_latch_maintenance_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log.error("daily_loss_latch_maintenance_error: error=%s", e)
+            # A call_later future (not asyncio.sleep) so the wait always yields
+            # to the event loop, even where tests stub sleep out.
+            loop = asyncio.get_running_loop()
+            waiter = loop.create_future()
+            handle = loop.call_later(
+                self._DLL_LATCH_RETRY_INTERVAL_S,
+                lambda: waiter.done() or waiter.set_result(None),
+            )
+            try:
+                await waiter
+            finally:
+                handle.cancel()
 
     async def _run_protective_dll_flatten(self) -> None:
         """Per-tick V4.1.14 DLL protective flatten (extracted from run() for #1639)."""
@@ -14524,9 +14566,8 @@ class StrategyExecutor:
                 and _s.id not in self._flatten_pending
             ):
                 # #2143: the breach latches new entries off for the trade date
-                # whether or not the flatten below can be sent. The state-file
-                # write is deferred until after the flatten (no exit delay).
-                self._set_daily_loss_latch(_s, "protective_flatten", persist=False)
+                # whether or not the flatten below can be sent.
+                self._set_daily_loss_latch(_s, "protective_flatten")
                 # #1639: a latched seat's flatten is deterministically refused
                 # (no send). Skip instead of re-firing + re-paging every tick.
                 _latch_skip = self._skip_latched_per_tick_flatten(
@@ -14580,8 +14621,7 @@ class StrategyExecutor:
                         # (first-writer-wins beats the generic "flatten" stamp
                         # in _close_position). Startup hydration reads it to
                         # re-arm the latch after a restart. Best-effort.
-                        if not self._stamp_position_close_reason(_s, _CLOSE_REASON_DLL_FLATTEN):
-                            self._queue_dll_close_reason_retry(_s)
+                        self._stamp_position_close_reason(_s, _CLOSE_REASON_DLL_FLATTEN)
                         _bars = self.md_feed.get_bars(_s.instrument_id, limit=1)
                         _exit = float(_bars.iloc[-1]["Close"]) if not _bars.empty else 0.0
                         _exit, _verified_exit = self._flatten_booking_price(_s, _exit)
@@ -14611,8 +14651,6 @@ class StrategyExecutor:
                     )
                 finally:
                     self._flatten_pending.discard(_s.id)
-                    if getattr(self, "_daily_loss_latch_dirty", False):
-                        self._persist_daily_loss_latches()
 
     async def _run_heartbeat_time_exit(self) -> None:
         """Per-tick heartbeat time-exit (extracted from run() for #1639)."""
@@ -24609,10 +24647,14 @@ class StrategyExecutor:
         # same session_date does NOT create duplicates.
         self._write_session_events(last_daily_reset)
 
-        # #2143: re-arm today's daily-loss latches from the position ledger so
-        # a mid-day restart cannot re-open entries after a DLL hit. A read
-        # failure blocks entries fail-closed (exits unaffected) and retries.
+        # #2143: re-arm today's daily-loss latches (latch table + ledger, all
+        # strategies) so a mid-day restart cannot re-open entries after a DLL
+        # hit. A read failure raises the fleet entry gate (exits unaffected);
+        # the background maintenance task retries it and any failed inserts.
         self._hydrate_daily_loss_latches(last_daily_reset)
+        self._daily_loss_latch_task = asyncio.create_task(
+            self._daily_loss_latch_maintenance_loop()
+        )
 
         # V4.1.7: Log startup aggregate P&L as observation, not an entry gate.
         _startup_pnl = sum(s.daily_pnl for s in self.strategies)
@@ -24754,8 +24796,6 @@ class StrategyExecutor:
 
                 self._timing_start("protective_flatten")
                 await self._run_protective_dll_flatten()
-                # #2143: recover a failed latch-file write / DLL stamp.
-                self._retry_daily_loss_latch_persistence()
 
                 await self._run_heartbeat_time_exit()
 
@@ -26004,6 +26044,9 @@ class StrategyExecutor:
             self._heartbeat_task.cancel()
         if self._feed_recovery_task:
             self._feed_recovery_task.cancel()
+        _dll_latch_task = getattr(self, "_daily_loss_latch_task", None)
+        if _dll_latch_task is not None:
+            _dll_latch_task.cancel()
         if self._session_flatten_deadline_task:
             self._session_flatten_deadline_task.cancel()
         if self._md_feed_task:
