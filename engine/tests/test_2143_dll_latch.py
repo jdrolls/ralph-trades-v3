@@ -67,7 +67,12 @@ def _executor(strategies):
     ex._flatten_with_verify = _fake_flatten
     ex._close_position = _fake_close
     ex._flatten_booking_price = lambda s, px: (px, None)
-    ex._stamp_position_close_reason = lambda s, reason, pos_id=None: ex.stamps.append((s.id, reason))
+    def _fake_stamp(s, reason, pos_id=None):
+        ex.stamps.append((s.id, reason))
+        return ex.stamp_ok
+
+    ex.stamp_ok = True
+    ex._stamp_position_close_reason = _fake_stamp
     ex.md_feed = SimpleNamespace(get_bars=lambda *a, **k: pd.DataFrame({"Close": [3.26]}))
     return ex
 
@@ -232,3 +237,117 @@ def test_latch_read_error_fails_closed():
     # Setting never raises into the trading loop and fails toward blocking.
     ex._set_daily_loss_latch(s, "can_trade", today=TODAY)
     assert ex._daily_loss_latch_unknown_day == TODAY
+
+
+# ---- primary durable store: engine/state/dll_latches.json (Sol review) ----
+
+def _today_et():
+    return datetime.now(ex_mod.ET).date()
+
+
+def test_sol_stamp_failure_then_restart_still_latched(monkeypatch, tmp_path):
+    """Sol HIGH: stamp write fails, flatten books -10 vs 500 DLL, restart."""
+    path = tmp_path / "dll_latches.json"
+    s = _strategy()
+    ex = _executor([s])
+    ex._dll_latch_state_path = str(path)
+    ex.stamp_ok = False  # transient close_reason write failure
+    asyncio.run(ex._run_protective_dll_flatten())
+    assert ex._daily_loss_latched(s)
+    assert 1315 in ex._dll_stamp_pending  # queued for loop retry
+    assert path.exists()
+
+    # Restart: fresh process, ledger shows only a generic -10 "flatten".
+    s2 = _strategy(current_position=0, daily_pnl=-10.0, unrealized_pnl=0.0)
+    ex2 = _executor([s2])
+    ex2._dll_latch_state_path = str(path)
+    monkeypatch.setattr(ex_mod, "get_db", _fake_db([_row(1315, -10.0, "flatten")]))
+    assert ex2._hydrate_daily_loss_latches(_today_et()) is True
+    assert ex2._daily_loss_latched(s2)
+    assert ex2._daily_loss_latch_blocks_entry(s2, "signal")
+
+
+def test_failed_stamp_is_retried_from_the_loop(monkeypatch):
+    s = _strategy()
+    ex = _executor([s])
+    ex.stamp_ok = False
+    asyncio.run(ex._run_protective_dll_flatten())
+    executed = []
+
+    @contextmanager
+    def _db():
+        yield SimpleNamespace(execute=lambda q, params: executed.append(params))
+
+    monkeypatch.setattr(ex_mod, "get_db", _db)
+    ex._retry_daily_loss_latch_persistence()
+    assert executed and executed[0]["reason"] == ex_mod._CLOSE_REASON_DLL_FLATTEN
+    assert ex._dll_stamp_pending == {}
+
+
+def test_state_file_write_failure_is_retried(tmp_path):
+    s = _strategy()
+    ex = _executor([s])
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("x")
+    ex._dll_latch_state_path = str(blocker / "dll_latches.json")
+    ex._set_daily_loss_latch(s, "can_trade")
+    assert ex._daily_loss_latch_dirty is True
+    assert ex._daily_loss_latched(s)  # in-memory latch still blocks
+    ex._dll_latch_state_path = str(tmp_path / "dll_latches.json")
+    ex._retry_daily_loss_latch_persistence()
+    assert ex._daily_loss_latch_dirty is False
+    assert ex._read_daily_loss_latch_file(_today_et()) == {1315}
+
+
+def test_corrupt_state_file_fails_closed_then_recovers(monkeypatch, tmp_path):
+    path = tmp_path / "dll_latches.json"
+    path.write_text("{not json")
+    s = _strategy(current_position=0)
+    ex = _executor([s])
+    ex._dll_latch_state_path = str(path)
+    monkeypatch.setattr(ex_mod, "get_db", _fake_db([]))
+    assert ex._hydrate_daily_loss_latches(TODAY) is False
+    assert ex._daily_loss_latched(s, today=TODAY) is True
+    path.write_text('{"version": 1, "latches": {}}')
+    ex._daily_loss_latch_retry_at = 0.0
+    assert ex._daily_loss_latched(s, today=TODAY) is False
+
+
+def test_next_day_clear_rewrites_state_file(monkeypatch, tmp_path):
+    path = tmp_path / "dll_latches.json"
+    s = _strategy(current_position=0)
+    ex = _executor([s])
+    ex._dll_latch_state_path = str(path)
+    ex._set_daily_loss_latch(s, "can_trade", today=TODAY, persist=False)
+    ex._persist_daily_loss_latches(TODAY)
+    assert ex._read_daily_loss_latch_file(TODAY) == {1315}
+    ex._clear_stale_daily_loss_latches(TOMORROW)
+    assert ex._read_daily_loss_latch_file(TODAY) == set()
+    # Even an un-rewritten file never latches the next day.
+    path.write_text('{"version": 1, "latches": {"1315": "2026-10-08"}}')
+    ex2 = _executor([s])
+    ex2._dll_latch_state_path = str(path)
+    monkeypatch.setattr(ex_mod, "get_db", _fake_db([]))
+    assert ex2._hydrate_daily_loss_latches(TOMORROW) is True
+    assert not ex2._daily_loss_latched(s, today=TOMORROW)
+
+
+def test_protective_flatten_defers_file_write_until_after_flatten(tmp_path):
+    order = []
+    s = _strategy()
+    ex = _executor([s])
+    ex._dll_latch_state_path = str(tmp_path / "dll_latches.json")
+    real_persist = ex._persist_daily_loss_latches
+
+    async def _flatten(strategy, instrument, *a, **k):
+        order.append("flatten")
+        return True
+
+    def _persist(*a, **k):
+        order.append("persist")
+        return real_persist(*a, **k)
+
+    ex._flatten_with_verify = _flatten
+    ex._persist_daily_loss_latches = _persist
+    asyncio.run(ex._run_protective_dll_flatten())
+    assert order == ["flatten", "persist"]

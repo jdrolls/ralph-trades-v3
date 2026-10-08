@@ -1137,6 +1137,14 @@ _CLOSE_REASON_SL_REJECT = "sl_reject_flatten"
 # position closed today with this reason (see _hydrate_daily_loss_latches).
 _CLOSE_REASON_DLL_FLATTEN = "daily_loss_limit_flatten"
 
+# #2143: primary durable store for the DLL latch, independent of the position
+# ledger (the close_reason stamp is best-effort). Host-local, gitignored via
+# engine/state/*.json. strategy_id -> ET trade date, atomic tmp+fsync+rename.
+_DLL_LATCH_STATE_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "state", "dll_latches.json",
+)
+
 # #1854: bounded windows for the post-dispatch safety tasks. The overlap
 # flatten-after-fill waits this long for the entry fill to appear in
 # nt_executions (200ms-class local DB reads — zero CT REST budget) before
@@ -8732,7 +8740,7 @@ class StrategyExecutor:
 
     def _stamp_position_close_reason(
         self, strategy: "LiveStrategy", reason: str, pos_id: Optional[int] = None,
-    ) -> None:
+    ) -> bool:
         """#1337: best-effort, first-writer-wins position-close attribution. Its own
         txn + try/except means a missing ``close_reason`` column (code deployed
         before the additive migration) degrades to "attribution skipped" and can
@@ -8786,6 +8794,7 @@ class StrategyExecutor:
                     "position_close_reason_stamped: strategy_id=%d pos_id=%d reason=%s",
                     strategy.id, pos_id, reason,
                 )
+            return True
         except Exception as e:  # noqa: BLE001 — observability must never block a close
             if pos_id is None:
                 log.warning(
@@ -8797,6 +8806,7 @@ class StrategyExecutor:
                     "position_close_reason_stamp_failed: strategy_id=%s pos_id=%s reason=%s error=%s",
                     getattr(strategy, "id", None), pos_id, reason, str(e),
                 )
+            return False
 
     def _handle_naked_bracket(
         self,
@@ -14213,8 +14223,14 @@ class StrategyExecutor:
 
     def _set_daily_loss_latch(
         self, strategy, source: str, today: Optional[date] = None,
+        *, persist: bool = True,
     ) -> None:
-        """Latch new entries off for ``strategy`` for the trade date. Never raises."""
+        """Latch new entries off for ``strategy`` for the trade date. Never raises.
+
+        ``persist=False`` defers the state-file write (marked dirty) so the
+        protective flatten is never delayed by disk I/O; the caller flushes
+        right after the flatten, and the loop retries a failed write.
+        """
         try:
             day = today or datetime.now(ET).date()
             latches = self.__dict__.get("_daily_loss_latches")
@@ -14224,6 +14240,7 @@ class StrategyExecutor:
             if latches.get(strategy.id) == day:
                 return
             latches[strategy.id] = day
+            self._daily_loss_latch_dirty = True
         except Exception as e:  # noqa: BLE001 — latch code must never break the loop
             # Cannot record the latch: fail toward blocking entries for the day.
             try:
@@ -14248,6 +14265,127 @@ class StrategyExecutor:
             )
         except Exception:  # noqa: BLE001
             pass
+        if persist:
+            self._persist_daily_loss_latches()
+
+    def _daily_loss_latch_state_path(self) -> str:
+        return getattr(self, "_dll_latch_state_path", None) or _DLL_LATCH_STATE_PATH
+
+    def _persist_daily_loss_latches(self, today: Optional[date] = None) -> bool:
+        """Atomically write today's latches to the state file. Never raises.
+
+        A failure leaves the dirty flag set; the main loop retries it every
+        tick via ``_retry_daily_loss_latch_persistence``.
+        """
+        try:
+            day = today or datetime.now(ET).date()
+            latches = self.__dict__.get("_daily_loss_latches") or {}
+            payload = {
+                "version": 1,
+                "latches": {
+                    str(sid): d.isoformat() for sid, d in latches.items() if d == day
+                },
+            }
+            path = self._daily_loss_latch_state_path()
+            directory = os.path.dirname(path)
+            os.makedirs(directory, exist_ok=True)
+            tmp = f"{path}.tmp.{os.getpid()}"
+            with open(tmp, "w") as fh:
+                json.dump(payload, fh, sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+            try:
+                dir_fd = os.open(directory, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+            self._daily_loss_latch_dirty = False
+            return True
+        except Exception as e:  # noqa: BLE001
+            self._daily_loss_latch_dirty = True
+            log.error(
+                "daily_loss_latch_persist_failed: path=%s error=%s — in-memory latch "
+                "still blocks entries; retrying each tick",
+                getattr(self, "_dll_latch_state_path", None) or _DLL_LATCH_STATE_PATH, e,
+            )
+            return False
+
+    def _read_daily_loss_latch_file(self, today: date) -> set[int]:
+        """Strategy ids latched for ``today`` in the state file. Missing file =
+        empty; an unreadable/corrupt file RAISES (caller fails closed)."""
+        path = self._daily_loss_latch_state_path()
+        try:
+            with open(path) as fh:
+                raw = fh.read()
+        except FileNotFoundError:
+            return set()
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not isinstance(data.get("latches"), dict):
+            raise ValueError("dll latch state file has no latches mapping")
+        out: set[int] = set()
+        for sid, day in data["latches"].items():
+            if date.fromisoformat(str(day)) == today:
+                out.add(int(sid))
+        return out
+
+    def _queue_dll_close_reason_retry(self, strategy) -> None:
+        pending = self.__dict__.get("_dll_stamp_pending")
+        if pending is None:
+            pending = {}
+            self._dll_stamp_pending = pending
+        pending[strategy.id] = (datetime.utcnow(), datetime.now(ET).date())
+
+    def _retry_dll_close_reason_stamps(self) -> None:
+        """Retry failed DLL close_reason stamps (secondary attribution). Never raises."""
+        pending = self.__dict__.get("_dll_stamp_pending") or {}
+        if not pending:
+            return
+        if _time_mod.monotonic() < getattr(self, "_dll_stamp_retry_at", 0.0):
+            return
+        self._dll_stamp_retry_at = _time_mod.monotonic() + 60.0
+        today = datetime.now(ET).date()
+        for sid, (fired_at, day) in list(pending.items()):
+            if day != today:
+                pending.pop(sid, None)
+                continue
+            try:
+                from sqlalchemy import text
+
+                with get_db() as db:
+                    # The position open when the flatten fired. Overwrites only
+                    # the generic "flatten" stamp _close_position wrote for
+                    # that same close, never a more specific attribution.
+                    db.execute(
+                        text("""
+                            UPDATE live_positions
+                            SET close_reason = :reason
+                            WHERE id = (
+                                SELECT id FROM live_positions
+                                WHERE live_strategy_id = :sid AND opened_at <= :fired_at
+                                ORDER BY opened_at DESC
+                                LIMIT 1
+                            )
+                            AND (close_reason IS NULL OR close_reason = 'flatten')
+                        """),
+                        {"reason": _CLOSE_REASON_DLL_FLATTEN, "sid": sid, "fired_at": fired_at},
+                    )
+                pending.pop(sid, None)
+                log.info("dll_close_reason_stamp_retried: strategy_id=%d", sid)
+            except Exception as e:  # noqa: BLE001
+                log.warning("dll_close_reason_stamp_retry_failed: strategy_id=%d error=%s", sid, e)
+
+    def _retry_daily_loss_latch_persistence(self) -> None:
+        """Per-tick: re-flush a failed state-file write and retry DB stamps."""
+        try:
+            if getattr(self, "_daily_loss_latch_dirty", False):
+                self._persist_daily_loss_latches()
+            self._retry_dll_close_reason_stamps()
+        except Exception as e:  # noqa: BLE001
+            log.error("daily_loss_latch_retry_failed: error=%s", e)
 
     def _daily_loss_latched(self, strategy, today: Optional[date] = None) -> bool:
         """True when new entries are latched off. Fails closed (True) on error."""
@@ -14304,11 +14442,18 @@ class StrategyExecutor:
             unknown = getattr(self, "_daily_loss_latch_unknown_day", None)
             if unknown is not None and unknown != today:
                 self._daily_loss_latch_unknown_day = None
+            pending = self.__dict__.get("_dll_stamp_pending") or {}
+            for sid, (_fired, day) in list(pending.items()):
+                if day != today:
+                    pending.pop(sid, None)
         except Exception as e:  # noqa: BLE001
             log.error("daily_loss_latch_clear_failed: error=%s", e)
+        # Rewrite the state file with only today's latches (stale ones are
+        # also ignored by date at hydration, so a failed rewrite is harmless).
+        self._persist_daily_loss_latches(today)
 
     def _hydrate_daily_loss_latches(self, today: date) -> bool:
-        """Startup: re-arm today's latches from the position ledger.
+        """Startup: re-arm today's latches from the state file + position ledger.
 
         On a read failure, every seat is entry-blocked (fail closed) until a
         later throttled retry succeeds; exits are unaffected.
@@ -14331,19 +14476,25 @@ class StrategyExecutor:
                 ).fetchall()
             limits = {s.id: s.daily_loss_limit for s in self.strategies}
             latched = _daily_loss_latched_strategy_ids(rows, limits)
+            # Union with the primary store; corrupt/unreadable raises -> fail closed.
+            latched |= self._read_daily_loss_latch_file(today)
         except Exception as e:  # noqa: BLE001
             self._daily_loss_latch_unknown_day = today
             self._daily_loss_latch_retry_at = _time_mod.monotonic() + 60.0
             log.error(
                 "daily_loss_latch_hydration_failed: trade_date=%s error=%s — all "
-                "new entries blocked fail-closed until the ledger is readable",
+                "new entries blocked fail-closed until the latch state is readable",
                 today, e,
             )
             return False
         self._daily_loss_latch_unknown_day = None
         for strategy in self.strategies:
             if strategy.id in latched:
-                self._set_daily_loss_latch(strategy, "startup_ledger", today=today)
+                self._set_daily_loss_latch(
+                    strategy, "startup_hydration", today=today, persist=False,
+                )
+        if getattr(self, "_daily_loss_latch_dirty", False):
+            self._persist_daily_loss_latches(today)
         log.info(
             "daily_loss_latch_hydrated: trade_date=%s latched=%s",
             today, sorted(latched),
@@ -14373,8 +14524,9 @@ class StrategyExecutor:
                 and _s.id not in self._flatten_pending
             ):
                 # #2143: the breach latches new entries off for the trade date
-                # whether or not the flatten below can be sent.
-                self._set_daily_loss_latch(_s, "protective_flatten")
+                # whether or not the flatten below can be sent. The state-file
+                # write is deferred until after the flatten (no exit delay).
+                self._set_daily_loss_latch(_s, "protective_flatten", persist=False)
                 # #1639: a latched seat's flatten is deterministically refused
                 # (no send). Skip instead of re-firing + re-paging every tick.
                 _latch_skip = self._skip_latched_per_tick_flatten(
@@ -14428,7 +14580,8 @@ class StrategyExecutor:
                         # (first-writer-wins beats the generic "flatten" stamp
                         # in _close_position). Startup hydration reads it to
                         # re-arm the latch after a restart. Best-effort.
-                        self._stamp_position_close_reason(_s, _CLOSE_REASON_DLL_FLATTEN)
+                        if not self._stamp_position_close_reason(_s, _CLOSE_REASON_DLL_FLATTEN):
+                            self._queue_dll_close_reason_retry(_s)
                         _bars = self.md_feed.get_bars(_s.instrument_id, limit=1)
                         _exit = float(_bars.iloc[-1]["Close"]) if not _bars.empty else 0.0
                         _exit, _verified_exit = self._flatten_booking_price(_s, _exit)
@@ -14458,6 +14611,8 @@ class StrategyExecutor:
                     )
                 finally:
                     self._flatten_pending.discard(_s.id)
+                    if getattr(self, "_daily_loss_latch_dirty", False):
+                        self._persist_daily_loss_latches()
 
     async def _run_heartbeat_time_exit(self) -> None:
         """Per-tick heartbeat time-exit (extracted from run() for #1639)."""
@@ -24599,6 +24754,8 @@ class StrategyExecutor:
 
                 self._timing_start("protective_flatten")
                 await self._run_protective_dll_flatten()
+                # #2143: recover a failed latch-file write / DLL stamp.
+                self._retry_daily_loss_latch_persistence()
 
                 await self._run_heartbeat_time_exit()
 
