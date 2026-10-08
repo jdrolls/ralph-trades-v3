@@ -23,11 +23,21 @@ Design contract:
   * DETECTION-ONLY *in this module*: it computes findings; the executor owns the
     alarm and the gate. The gate is ARMED as of #1437 — `_stale_tick_entry_block`
     blocks a NEW ENTRY whose traded contract is a suspect that persisted across
-    `ralph_stale_tick_persistence_probes` probes AND whose root is inside
-    `ralph_stale_tick_entry_gate_roots` (default `GC,MGC`, from the 2026-07-23→
-    08-10 soak). Every other root stays observe-only and only logs the entry it
-    WOULD have blocked. Nothing in THIS module blocks a trade, and no path gates
-    an exit or a flatten — the gate is reachable only from the flat-seat entry path.
+    `ralph_stale_tick_persistence_probes` probes AND either (a) whose root is
+    inside `ralph_stale_tick_entry_gate_roots` (default `GC,MGC`, from the
+    2026-07-23→08-10 soak) or (b) — since #2140 — whose NT clock has been dead
+    for at least `ralph_stale_tick_entry_gate_sustained_freeze_seconds` (default
+    900s; see `is_sustained_freeze`). #1437 kept non-metal roots observe-only for
+    fear of false blocks on thin contracts; the 2026-09-28→10-08 per-entry
+    would-block evidence answered that: every out-of-scope would-block was either
+    <=600s old (thin-contract gaps, still observe-only) or >3,600s old (the NT feed
+    frozen fleet-wide, the 2026-10-08 NG/ZB copier incident), with nothing in
+    between. Short, thin-contract suspects outside the scope still only log the
+    entry they WOULD have blocked. `retain_unconfirmed_suspects` keeps a confirmed
+    suspect armed across a probe whose IBKR reference was merely unproven, so the
+    gate cannot be slipped between probes. Nothing in THIS module blocks a trade,
+    and no path gates an exit or a flatten — the gate is reachable only from the
+    flat-seat entry path.
   * FAIL-SAFE on missing data (ISC-4): a MISSING NT heartbeat is UNKNOWN, never
     stale. The detector emits ZERO findings from absent data — the addon may not
     be deployed / subscribed yet, and the heartbeat table starts empty. It fires
@@ -39,6 +49,7 @@ Design contract:
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -70,7 +81,9 @@ from typing import Mapping, Optional
 #
 # FROZEN and DELAYED are both genuine stale-fill hazards — a 10-minute-delayed
 # feed drives the NT sim engine off 10-minute-old prices just as surely as a dead
-# one. The mode is DIAGNOSTIC ONLY and changes no gating decision. It exists so
+# one. The mode is DIAGNOSTIC except for one narrow use (#2140): an INTERMITTENT
+# verdict can never trigger the sustained-freeze widening of the entry gate
+# (`is_sustained_freeze`); it never relaxes a scoped root. It exists so
 # the next occurrence names itself in one log line instead of costing a 10-day
 # investigation into feed entitlements that were never the problem.
 FREEZE_MODE_FROZEN = "frozen"
@@ -318,7 +331,7 @@ def classify_stale_mode(
 
     Returns ``FREEZE_MODE_UNKNOWN`` whenever the window cannot support a verdict
     (too few samples, no elapsed wall time, missing timestamps). UNKNOWN is the
-    fail-safe: this value is diagnostic only and never gates, so an unclassified
+    fail-safe: UNKNOWN never suppresses a finding or a sustained-freeze block, so an unclassified
     finding is still a full-strength suspect — it just does not claim a cause.
     """
     if window is None or window.samples < min_samples:
@@ -358,6 +371,93 @@ def classify_stale_mode(
     if float(window.min_lag_s) > stale_threshold_s:
         return FREEZE_MODE_DELAYED
     return FREEZE_MODE_INTERMITTENT
+
+
+# #2140: shipped default of ralph_stale_tick_entry_gate_sustained_freeze_seconds;
+# also the fail-toward-gating fallback for a non-finite/unparseable threshold.
+SUSTAINED_FREEZE_DEFAULT_S = 900.0
+
+
+def is_sustained_freeze(
+    nt_last_tick_age_s: Optional[float],
+    mode: Optional[str],
+    threshold_s: float,
+) -> bool:
+    """True when a suspect's NT clock has been dead long enough to gate ANY root (#2140).
+
+    The out-of-scope widening rule for the armed entry gate. Age is the
+    load-bearing signal, not ``mode``: on 2026-10-08 a genuine 11-hour NG freeze
+    flipped to ``mode=unknown`` mid-run (too few heartbeat samples in the window),
+    while a healthy thin NG contract is labelled ``frozen`` at 63-300s overnight
+    because its tick rate dips under 1/min. The only mode that can never be a
+    sustained freeze is ``intermittent`` — by definition its clock advanced and
+    returned to real time inside the window — so it is excluded explicitly.
+
+    A FINITE ``threshold_s`` <= 0 is the explicit disable and restores the pure
+    root-scope behaviour. A non-finite or unparseable threshold is NOT a disable:
+    it falls back to ``SUSTAINED_FREEZE_DEFAULT_S`` (fail toward gating; #2140
+    review — ``nan >= x`` is always False and ``inf`` never trips, so either would
+    silently re-open the incident). Age: ``None``/``nan``/unparseable -> no verdict
+    (False, never raises); ``+inf`` -> frozen forever, counts as sustained.
+    """
+    try:
+        threshold = float(threshold_s)
+    except (TypeError, ValueError, OverflowError):
+        threshold = SUSTAINED_FREEZE_DEFAULT_S
+    if not math.isfinite(threshold):
+        threshold = SUSTAINED_FREEZE_DEFAULT_S
+    if threshold <= 0 or nt_last_tick_age_s is None:
+        return False
+    if mode == FREEZE_MODE_INTERMITTENT:
+        return False
+    try:
+        age = float(nt_last_tick_age_s)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if math.isnan(age):
+        return False
+    return age >= threshold
+
+
+def retain_unconfirmed_suspects(
+    *,
+    now_utc: datetime,
+    previous_contracts: "set[str] | frozenset[str]",
+    confirmed_contracts: "set[str] | frozenset[str]",
+    tracked_contracts: "set[str] | frozenset[str]",
+    nt_last_tick_utc: Mapping[str, Optional[datetime]],
+    nt_stale_threshold_s: float,
+) -> dict[str, float]:
+    """Previous suspects an INCONCLUSIVE probe must not drop (#2140 slip-through).
+
+    `detect_stale_ticks` skips an instrument whose IBKR reference is not proven
+    fresh. That reference is the in-progress 1m bar aged by its OPEN timestamp,
+    so a probe in the first seconds of a minute sees every instrument that has
+    not printed yet in the new minute as >60s old and emits no finding — even
+    though nothing about the NT side changed. Treating that silence as recovery
+    dropped the contract from the suspect set and zeroed its persistence counter,
+    which let an entry through between probes (2026-10-08 16:19:13, NG 11-26 at
+    26,300s frozen) or demoted it to probe_pending.
+
+    A previous suspect is retained only when ALL hold:
+      * this probe did not already confirm it (no double counting);
+      * a current seat still trades that exact contract (a roll or disable drops it);
+      * its NT heartbeat EXISTS in this probe's window (missing stays UNKNOWN and
+        fails open, exactly like the detector) and is STILL older than the
+        stale threshold — i.e. NT has not printed since.
+
+    Only a previously CONFIRMED suspect can be retained; an inconclusive probe
+    can never create one. Returns contract -> current NT tick age (seconds).
+    """
+    kept: dict[str, float] = {}
+    for contract in previous_contracts:
+        if contract in confirmed_contracts or contract not in tracked_contracts:
+            continue
+        age = _age_s(now_utc, _lookup_nt_tick_for_contract(nt_last_tick_utc, contract))
+        if age is None or age <= nt_stale_threshold_s:
+            continue
+        kept[contract] = age
+    return kept
 
 
 def detect_stale_ticks(
