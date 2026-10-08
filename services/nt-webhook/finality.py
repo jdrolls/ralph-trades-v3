@@ -153,6 +153,56 @@ def resolved_contract(value: str | None) -> str | None:
     return f"{root.upper()} {year:04d}-{month:02d}"
 
 
+_CONTINUOUS_CONTRACT_RE = re.compile(r"^[A-Z0-9]+\.v\.0$")
+_ENGINE_DIR = Path(__file__).resolve().parents[2] / "engine"
+
+
+def _production_instrument_for_nt():
+    """Return the PRODUCTION continuous→dated resolver (gotcha #115).
+
+    ``src.crosstrade.trading._instrument_for_nt`` is the exact helper the
+    executor uses at send time; front-month logic is never reimplemented here.
+    Loaded lazily (only when a continuous ID is seen) so module import stays
+    dependency-free; tests patch this function. The reconciler runs from the
+    repo root with the engine venv, so engine/ is appended (never prepended) to
+    sys.path once if the package is not already importable.
+    """
+    module = sys.modules.get("src.crosstrade.trading")
+    if module is None:
+        engine_dir = str(_ENGINE_DIR)
+        if engine_dir not in sys.path:
+            sys.path.append(engine_dir)
+        module = importlib.import_module("src.crosstrade.trading")
+    return module._instrument_for_nt
+
+
+def intent_resolved_contract(canonical: str | None, created_at: datetime | None) -> str | None:
+    """Resolve a source intent's contract, including continuous IDs (#2113).
+
+    Production intents store the CONTINUOUS id (e.g. ``ZF.v.0``). Those are
+    resolved through the production resolver at the intent's own time, using
+    the executor's send-time clock (naive UTC, as ``datetime.utcnow()`` is its
+    default), then canonicalized by ``resolved_contract``. Dated identities pass
+    through unchanged. Any import or resolution failure returns None (fail
+    closed: no tuple match, no link).
+    """
+    direct = resolved_contract(canonical)
+    if direct is not None:
+        return direct
+    text = (canonical or "").strip()
+    if not _CONTINUOUS_CONTRACT_RE.match(text) or created_at is None:
+        return None
+    try:
+        ref_date = _utc(created_at).replace(tzinfo=None)
+        return resolved_contract(_production_instrument_for_nt()(text, ref_date=ref_date))
+    except Exception as exc:  # noqa: BLE001 — unresolved identity is never a match
+        log.warning(
+            "intent_contract_unresolved: canonical=%s created_at=%s error_type=%s",
+            text, created_at, type(exc).__name__,
+        )
+        return None
+
+
 def action_from_side(side: str | None) -> str | None:
     """Map an NT execution's resulting market position to a Ralph entry."""
     normalized = (side or "").strip().lower()
@@ -278,7 +328,7 @@ def _tuple_matches(intent: Intent, evidence: Evidence) -> bool:
     """Match non-identity fields only; never use this result as terminal proof."""
     if _text(intent.account) != _text(evidence.account):
         return False
-    intent_contract = resolved_contract(intent.contract)
+    intent_contract = intent_resolved_contract(intent.contract, intent.created_at)
     if intent_contract is None or intent_contract != resolved_contract(evidence.contract):
         return False
     if evidence.kind == "rejection":

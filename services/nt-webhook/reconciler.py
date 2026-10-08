@@ -1619,6 +1619,39 @@ def _resolved_contract(value):
     return _load_finality_module().resolved_contract(value)
 
 
+def _intent_contract(intent_row, at=None):
+    """Intent-side contract: continuous IDs ('ZF.v.0') resolve through the
+    production resolver at the intent's time (or ``at``); None fails closed."""
+    when = at if at is not None else intent_row.get("created_at")
+    return _load_finality_module().intent_resolved_contract(intent_row.get("canonical_contract"), when)
+
+
+def _intent_contract_for_link(intent_row):
+    """Return (contract, refusal_reason) with roll-boundary safety.
+
+    The continuous ID must resolve to the SAME dated contract at created_at and
+    at the recorded transport acceptance; a disagreement means the dispatch
+    straddled a roll and the traded contract is ambiguous.
+    """
+    at_created = _intent_contract(intent_row)
+    if at_created is None:
+        return None, "contract_unresolved"
+    accepted_at = intent_row.get("accepted_at")
+    if accepted_at is None:
+        return None, "interval_unrecorded"
+    if _intent_contract(intent_row, accepted_at) != at_created:
+        return None, "roll_boundary_ambiguity"
+    return at_created, None
+
+
+def _log_link_refused(intent_row, reason, **detail):
+    log.warning(
+        "native_rejection_link_refused: intent_id=%s live_order_id=%s reason=%s%s",
+        intent_row.get("intent_id"), intent_row.get("live_order_id"), reason,
+        "".join(f" {key}={value}" for key, value in detail.items()),
+    )
+
+
 def _utc_aware(value):
     if value is None:
         return None
@@ -1697,7 +1730,7 @@ def _native_order_shape_matches(intent_row, summary):
     if summary is None:
         return False
     allowed = _NATIVE_ENTRY_ACTIONS.get(intent_row["requested_action"])
-    contract = _resolved_contract(intent_row["canonical_contract"])
+    contract = _intent_contract(intent_row)
     try:
         quantity = int(intent_row["requested_quantity"])
     except (TypeError, ValueError, OverflowError):
@@ -1775,6 +1808,14 @@ def link_native_entry_rejections(cur, now=None):
         interval = _dispatch_interval(intent_row)
         if interval is None:
             stats["refused"] += 1
+            _log_link_refused(intent_row, "interval_unrecorded")
+            continue
+        intent_contract, contract_refusal = _intent_contract_for_link(intent_row)
+        if intent_contract is None:
+            stats["refused"] += 1
+            _log_link_refused(
+                intent_row, contract_refusal, canonical_contract=intent_row.get("canonical_contract"),
+            )
             continue
         cur.execute(NATIVE_REJECTION_CANDIDATE_EVENTS_SQL, {
             "account": account, "start": interval[0], "end": interval[1],
@@ -1782,6 +1823,11 @@ def link_native_entry_rejections(cur, now=None):
         created = _native_orders_created_in_interval(cur.fetchall(), interval)
         if not created:
             stats["no_candidate"] += 1
+            log.info(
+                "native_rejection_link_no_candidate: intent_id=%s live_order_id=%s "
+                "reason=no_native_order_in_dispatch_interval",
+                intent_id, live_order_id,
+            )
             continue
         if len(created) != 1:
             # Any other native order created during this dispatch on the
@@ -1811,6 +1857,14 @@ def link_native_entry_rejections(cur, now=None):
             # Filled, non-Market, OCO, not-yet-rejected, or inconsistent: never
             # a rejection link. A filled order belongs to the fill reconciler.
             stats["refused"] += 1
+            _log_link_refused(
+                intent_row, "shape_or_lifecycle", native_order_id=native_order_id,
+                intent_contract=intent_contract,
+                native_contract=None if summary is None else summary["contract"],
+                native_action=None if summary is None else summary["action"],
+                native_type=None if summary is None else summary["order_type"],
+                native_states=None if summary is None else sorted(summary["states"]),
+            )
             continue
         # Reverse uniqueness: the native order's creation must fall inside
         # exactly one source intent's dispatch interval (any state/shape).
@@ -1847,9 +1901,8 @@ def link_native_entry_rejections(cur, now=None):
                 blockers["seat_not_owned_by_intent_strategy"] = 1
         if blockers:
             stats["refused"] += 1
-            log.warning(
-                "native_rejection_link_refused: intent_id=%s live_order_id=%s native_order_id=%s blockers=%s",
-                intent_id, live_order_id, native_order_id, blockers,
+            _log_link_refused(
+                intent_row, "seat_guard", native_order_id=native_order_id, blockers=blockers,
             )
             continue
         cur.execute(NATIVE_REJECTION_LINK_UPDATE_SQL, {
@@ -1857,10 +1910,7 @@ def link_native_entry_rejections(cur, now=None):
         })
         if cur.fetchone() is None:
             stats["refused"] += 1
-            log.warning(
-                "native_rejection_link_not_applied: intent_id=%s native_order_id=%s",
-                intent_id, native_order_id,
-            )
+            _log_link_refused(intent_row, "update_not_applied", native_order_id=native_order_id)
             continue
         stats["linked"] += 1
         log.info(

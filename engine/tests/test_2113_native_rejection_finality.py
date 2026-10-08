@@ -46,7 +46,7 @@ reconciler = _load("_t2113_reconciler", "services/nt-webhook/reconciler.py")
 UTC = timezone.utc
 # Shape of the verified production row: SimRalph-60 / ZF DEC26 / Market Sell /
 # no OCO / qty 1 / Rejected ~20s after Initialized.
-CREATED = datetime(2026, 10, 8, 14, 0, 0, tzinfo=UTC)
+CREATED = datetime(2026, 10, 8, 13, 30, 24, 327000, tzinfo=UTC)  # live_order 25410 intent.created_at
 ACCEPTED = CREATED + timedelta(seconds=10.088)  # transport_accepted_at (25410 timings)
 NATIVE_ID = "1f7c0277aa4e41cdad085310b2665fae"
 ACCOUNT = "SimRalph-60"
@@ -60,7 +60,7 @@ ACCOUNT = "SimRalph-60"
 def _intent(**changes):
     values = dict(
         id="00000000-0000-0000-0000-000000002113", live_order_id=25410,
-        account=ACCOUNT, contract="ZF 12-26", action="Sell", quantity=1,
+        account=ACCOUNT, contract="ZF.v.0", action="Sell", quantity=1,
         created_at=CREATED, status="Uncertain", enabled_alert_seat=True,
     )
     values.update(changes)
@@ -173,7 +173,7 @@ def test_repair_lane_reselects_uncertain_rows_for_durable_re_evaluation():
 def _intent_row(**changes):
     row = dict(
         intent_id="00000000-0000-0000-0000-000000002113", live_order_id=25410,
-        source_account=ACCOUNT, canonical_contract="ZF 12-26", requested_action="Sell",
+        source_account=ACCOUNT, canonical_contract="ZF.v.0", requested_action="Sell",
         requested_quantity=1, created_at=CREATED, native_order_id=None,
         accepted_at=ACCEPTED, live_strategy_id=60,
     )
@@ -195,6 +195,59 @@ def _event(state, seconds, **changes):
 # intent.created_at 13:30:24.327 (pre-dispatch), native Initialized 13:30:33.818,
 # transport_accepted_at 13:30:34.415 (written after the HTTP call returns).
 ZF_LIFECYCLE = [_event("Initialized", 9.491), _event("Submitted", 9.6), _event("Rejected", 29.5)]
+
+
+def test_continuous_intent_contract_resolves_through_production_resolver():
+    # Production intents store the continuous id (1652/1652 over 14 days).
+    assert finality.intent_resolved_contract("ZF.v.0", CREATED) == "ZF 2026-12"
+    assert finality.intent_resolved_contract("YM.v.0", CREATED) == "YM 2026-12"
+    # Dated identities pass through unchanged; malformed ones fail closed.
+    assert finality.intent_resolved_contract("ZF 12-26", CREATED) == "ZF 2026-12"
+    assert finality.intent_resolved_contract("zf.v.0", CREATED) is None
+    assert finality.intent_resolved_contract("ZF.v.0", None) is None
+
+
+def test_ym_continuous_intent_links_ym_dec26_native(monkeypatch):
+    # Index quarterly rule: YM.v.0 on 2026-10-08 is the DEC26 contract.
+    row = _intent_row(canonical_contract="YM.v.0")
+    events = [{**event, "instrument": "YM DEC26"} for event in ZF_LIFECYCLE]
+    summary = reconciler._summarize_native_order(events)
+    assert reconciler._native_order_is_linkable_rejection(row, summary)
+    assert reconciler._intent_contract_for_link(row) == ("YM 2026-12", None)
+    wrong_month = reconciler._summarize_native_order([{**event, "instrument": "YM MAR27"} for event in ZF_LIFECYCLE])
+    assert not reconciler._native_order_is_linkable_rejection(row, wrong_month)
+
+
+def test_resolver_import_failure_fails_closed(monkeypatch):
+    def broken():
+        raise ImportError("engine package unavailable")
+
+    monkeypatch.setattr(finality, "_production_instrument_for_nt", broken)
+    monkeypatch.setitem(sys.modules, "finality", finality)
+    assert finality.intent_resolved_contract("ZF.v.0", CREATED) is None
+    row = _intent_row()
+    assert reconciler._intent_contract_for_link(row) == (None, "contract_unresolved")
+    assert not reconciler._native_order_is_linkable_rejection(row, reconciler._summarize_native_order(ZF_LIFECYCLE))
+    # Finality cannot tuple-match an unresolvable intent either.
+    assert not finality._tuple_matches(_intent(native_order_id=NATIVE_ID), _rejection())
+
+
+def test_roll_boundary_disagreement_between_created_and_accepted_is_refused():
+    # YM rolls DEC26 -> MAR27 on 2026-12-15 under the production resolver.
+    created = datetime(2026, 12, 14, 23, 59, 59, 500000, tzinfo=UTC)
+    row = _intent_row(canonical_contract="YM.v.0", created_at=created,
+                      accepted_at=created + timedelta(seconds=1.5))
+    assert reconciler._intent_contract_for_link(row) == (None, "roll_boundary_ambiguity")
+    same_day = _intent_row(canonical_contract="YM.v.0", created_at=created - timedelta(hours=1),
+                           accepted_at=created - timedelta(hours=1) + timedelta(seconds=1.5))
+    assert reconciler._intent_contract_for_link(same_day) == ("YM 2026-12", None)
+
+
+def test_finality_continuous_intent_with_linked_native_id_is_rejected():
+    source = _intent(contract="ZF.v.0", native_order_id=NATIVE_ID)
+    assert finality._tuple_matches(source, _rejection())
+    outcome = finality.finality_for_intent(source, [_rejection()], now=CREATED + timedelta(hours=1))
+    assert (outcome.state, outcome.status) == ("rejected", "Rejected")
 
 
 def test_native_order_summary_shape_matches_production_zf_rejection():
@@ -424,7 +477,7 @@ def pg():
 
 def _seed_intent(pg, *, order_id=25410, created=CREATED, action="Sell", quantity=1,
                  native_order_id=None, finality_state="uncertain", status="Uncertain",
-                 strategy_id=60, contract="ZF 12-26", account=ACCOUNT, accepted=None,
+                 strategy_id=60, contract="ZF.v.0", account=ACCOUNT, accepted=None,
                  accepted_attempt=True):
     intent_id = str(uuid.uuid4())
     accepted = accepted or created + (ACCEPTED - CREATED)
@@ -681,6 +734,53 @@ def test_pg_finality_terminal_unaccepted_intent_does_not_block(pg):
     _seed_native(pg, ZF_LIFECYCLE)
     assert _link(pg)["linked"] == 1
     assert _native_id_for(pg, intent_id) == NATIVE_ID
+
+
+def test_pg_real_25410_shape_with_continuous_contract_links(pg):
+    """Exact production shape: intent ZF.v.0 created 13:30:24.327Z, native
+    'ZF DEC26' Initialized +9.491s then Rejected, accepted +10.088s."""
+    assert CREATED == datetime(2026, 10, 8, 13, 30, 24, 327000, tzinfo=UTC)
+    intent_id = _seed_intent(pg, contract="ZF.v.0", accepted=CREATED + timedelta(seconds=10.088))
+    _seed_native(pg, ZF_LIFECYCLE)
+    stats = _link(pg)
+    assert stats["linked"] == 1, stats
+    assert _native_id_for(pg, intent_id) == NATIVE_ID
+
+
+def test_pg_dated_canonical_contract_still_links(pg):
+    intent_id = _seed_intent(pg, contract="ZF 12-26")
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link(pg)["linked"] == 1
+    assert _native_id_for(pg, intent_id) == NATIVE_ID
+
+
+def test_pg_resolver_failure_is_refused_and_logged(pg, monkeypatch, caplog):
+    import logging
+
+    def broken():
+        raise ImportError("engine package unavailable")
+
+    monkeypatch.setattr(finality, "_production_instrument_for_nt", broken)
+    monkeypatch.setitem(sys.modules, "finality", finality)
+    intent_id = _seed_intent(pg)
+    _seed_native(pg, ZF_LIFECYCLE)
+    with caplog.at_level(logging.WARNING, logger="nt-reconciler"):
+        stats = _link(pg)
+    assert stats["linked"] == 0 and stats["refused"] == 1
+    assert _native_id_for(pg, intent_id) is None
+    assert "native_rejection_link_refused" in caplog.text and "reason=contract_unresolved" in caplog.text
+
+
+def test_pg_every_refusal_is_logged_with_a_reason(pg, caplog):
+    import logging
+
+    intent_id = _seed_intent(pg)
+    _seed_native(pg, [{**event, "order_type": "Limit"} for event in ZF_LIFECYCLE])
+    with caplog.at_level(logging.WARNING, logger="nt-reconciler"):
+        stats = _link(pg)
+    assert stats["refused"] == 1
+    assert _native_id_for(pg, intent_id) is None
+    assert "reason=shape_or_lifecycle" in caplog.text
 
 
 def test_pg_linked_rejection_drives_finality_to_rejected(pg):
