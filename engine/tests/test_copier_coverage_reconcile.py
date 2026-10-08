@@ -285,7 +285,7 @@ def test_loader_indexes_continuous_and_month_contracts_by_canonical_root(
 
     class FakeDb:
         def __init__(self) -> None:
-            self.results = iter(([seat_row], [], recent_rows))
+            self.results = iter(([seat_row], [], recent_rows, []))
             self.sql: list[str] = []
 
         def __enter__(self) -> "FakeDb":
@@ -305,7 +305,7 @@ def test_loader_indexes_continuous_and_month_contracts_by_canonical_root(
         SimpleNamespace(get_db=lambda: fake_db),
     )
 
-    _, _, recent = load_db_state()
+    _, _, recent, _ = load_db_state()
 
     assert recent == {
         ("simcttradeify2", "MNQ"): "MNQ.v.0",
@@ -313,6 +313,197 @@ def test_loader_indexes_continuous_and_month_contracts_by_canonical_root(
     }
     assert "split_part(split_part(BTRIM(instrument), ' ', 1), '.', 1)" in fake_db.sql[2]
     assert "nt_time DESC, id DESC" in fake_db.sql[2]
+
+
+# --- Pending-execution seats are money seats for coverage (#2099) -----------------
+# Live seats 1315/1326 (NG, execution_status='pending') traded through the executor's
+# operator-direct authorization while the loader filtered them out, so their copier
+# tabs sat on NG OCT26 for 10 days after the roll and only paged as a WARNING orphan.
+
+def _pending_ng_seat(**kwargs: object) -> object:
+    values: dict[str, object] = {
+        "master": "SimCT-Apex-4",
+        "instrument_id": "NG.v.0",
+        "follower": "APEX2573690000066",
+        "firm": "apex",
+        "status": "eval",
+        "eval_start_date": "2026-09-25",
+        "execution_status": "pending",
+    }
+    values.update(kwargs)
+    return eligible_seat(**values)
+
+
+def _stale_ng_tab(
+    master: str = "SimCT-Apex-4", follower: str = "APEX2573690000066",
+) -> object:
+    return tab(master=master, instrument="NG OCT26", followers=(CopierFollower(follower, True),))
+
+
+def test_pending_execution_seat_on_stale_contract_is_critical_contract_month_drift() -> None:
+    result = evaluate(
+        [_pending_ng_seat()],
+        [_stale_ng_tab()],
+        [],
+        {},
+        executor_contracts(master="SimCT-Apex-4", root="NG", value="NG NOV26"),
+    )
+
+    assert codes(result, "critical") == ["contract_month_drift"]
+    assert "expected_instrument=NG 11-26" in result.critical[0].detail
+    assert "orphan_armed_tab" not in codes(result, "warning")
+
+
+def test_loader_includes_pending_seats_and_active_prop_followers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    seat_row = SimpleNamespace(_mapping={
+        "ls_id": 1315,
+        "master": "SimCT-Apex-4",
+        "instrument_id": "NG.v.0",
+        "pfa_id": 66,
+        "follower": "APEX2573690000066",
+        "firm": "apex",
+        "status": "eval",
+        "eval_start_date": date(2026, 9, 25),
+        "role": "live",
+        "execution_status": "pending",
+        "account_active": True,
+    })
+    follower_rows = [
+        SimpleNamespace(_mapping={"account_name": "APEX2573690000066"}),
+        SimpleNamespace(_mapping={"account_name": "BX103090-11"}),
+    ]
+
+    class FakeDb:
+        def __init__(self) -> None:
+            self.results = iter(([seat_row], [], [], follower_rows))
+            self.sql: list[str] = []
+
+        def __enter__(self) -> "FakeDb":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def execute(self, statement: object) -> object:
+            self.sql.append(str(statement))
+            return SimpleNamespace(fetchall=lambda: next(self.results))
+
+    fake_db = FakeDb()
+    monkeypatch.setitem(
+        sys.modules, "src.database.connection", SimpleNamespace(get_db=lambda: fake_db),
+    )
+
+    seats, _, _, active_followers = load_db_state()
+
+    assert [(item.live_strategy_id, item.execution_status) for item in seats] == [("1315", "pending")]
+    # Coverage must not filter on execution evidence: the executor trades any
+    # enabled live seat it is authorized for, including pending ones.
+    assert "execution_status IN" not in fake_db.sql[0]
+    assert "ls.role = 'live'" in fake_db.sql[0]
+    assert "pfa.status IN ('eval', 'eval_passed', 'pa_active', 'funded')" in fake_db.sql[0]
+    assert "status IN ('eval', 'eval_passed', 'pa_active', 'funded')" in fake_db.sql[3]
+    assert active_followers == frozenset({"apex2573690000066", "bx10309011"})
+
+
+def test_desired_state_still_rejects_pending_execution_seats() -> None:
+    """Detection widened for #2099; automated copier mutation did not."""
+    with pytest.raises(ValueError, match="not execution-verified"):
+        build_desired_state(
+            [eligible_seat(execution_status="pending")], current_contracts(), exclusion_evidence(),
+        )
+
+
+def test_orphan_armed_tab_with_active_prop_follower_is_critical_with_stale_contract() -> None:
+    result = evaluate(
+        [],
+        [_stale_ng_tab(master="SimCT-Bulenox-4", follower="BX103090-11")],
+        [],
+        {},
+        {},
+        active_followers={"BX103090-11"},
+        front_contracts={"NG": "NG NOV26"},
+    )
+
+    assert codes(result, "critical") == ["orphan_armed_live_follower"]
+    assert codes(result, "warning") == []
+    detail = result.critical[0].detail
+    assert "master=SimCT-Bulenox-4" in detail
+    assert "live_followers=BX103090-11" in detail
+    assert "stale_contract expected_front=NG 11-26" in detail
+
+
+def test_orphan_live_follower_matches_normalized_account_and_current_contract() -> None:
+    result = evaluate(
+        [],
+        [tab(master="SimCT-Bulenox-4", instrument="NG NOV26",
+             followers=(CopierFollower("BX103090_11", True), CopierFollower("BX-OLD", True)))],
+        [],
+        {},
+        {},
+        active_followers={"BX103090-11"},
+        front_contracts={"NG": "NG NOV26"},
+    )
+
+    assert codes(result, "critical") == ["orphan_armed_live_follower"]
+    assert "live_followers=BX103090_11 " in result.critical[0].detail
+    assert "stale_contract" not in result.critical[0].detail
+
+
+def test_orphan_live_follower_reports_unresolved_front_contract() -> None:
+    result = evaluate(
+        [], [_stale_ng_tab(master="SimCT-Bulenox-4", follower="BX103090-11")], [], {}, {},
+        active_followers={"BX103090-11"},
+    )
+
+    assert codes(result, "critical") == ["orphan_armed_live_follower"]
+    assert "front_contract=unresolved" in result.critical[0].detail
+
+
+@pytest.mark.parametrize("active", [None, set(), {"SOME-OTHER-ACCT"}])
+def test_orphan_armed_tab_with_blown_or_unknown_follower_stays_warning(active: object) -> None:
+    """Seat 1308 shape: CL tab armed only to blown followers keeps the WARNING."""
+    result = evaluate(
+        [],
+        [tab(master="SimCT-Bulenox-3", instrument="CL NOV26",
+             followers=(CopierFollower("BX-BLOWN-1", True),))],
+        [],
+        {},
+        {},
+        active_followers=active,
+        front_contracts={"CL": "CL DEC26"},
+    )
+
+    assert codes(result, "critical") == []
+    assert codes(result, "warning") == ["orphan_armed_tab"]
+
+
+def test_front_contracts_resolve_once_per_armed_tab_root_and_tolerate_failures() -> None:
+    calls: list[str] = []
+
+    def resolver(instrument_id: str, *, ref_date: object = None) -> str:
+        calls.append(instrument_id)
+        if instrument_id == "ZZ.v.0":
+            raise ValueError("unknown root")
+        return {"NG.v.0": "NG 11-26", "CL.v.0": "CL 12-26"}[instrument_id]
+
+    contracts = MODULE.resolve_front_contracts_for_tabs(
+        [
+            _stale_ng_tab(),
+            _stale_ng_tab(master="SimCT-Bulenox-4", follower="BX103090-11"),
+            tab(master="SimCT-Bulenox-3", instrument="CL NOV26",
+                followers=(CopierFollower("BX-BLOWN-1", True),)),
+            tab(master="SimCT-Off", instrument="GC DEC26",
+                followers=(CopierFollower("X", False),)),
+            tab(master="SimCT-Weird", instrument="ZZ DEC26"),
+        ],
+        resolver=resolver,
+    )
+
+    assert contracts == {"NG": "NG 11-26", "CL": "CL 12-26"}
+    assert sorted(calls) == ["CL.v.0", "NG.v.0", "ZZ.v.0"]
 
 
 def test_zero_roots_is_not_a_silent_clean_parse() -> None:

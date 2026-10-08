@@ -16,7 +16,7 @@ import xml.etree.ElementTree as ElementTree
 from datetime import date, datetime, timedelta, timezone
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Mapping, Optional, Sequence
+from typing import Callable, Collection, Mapping, Optional, Sequence
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -179,6 +179,14 @@ def _is_on(value: Optional[str]) -> bool:
 # the authoritative loader must fail closed rather than broaden eligibility in
 # Python (notably pa_pending/payout_received are not currently copier seats).
 _ELIGIBLE_PFA_STATUSES = frozenset({"eval", "eval_passed", "pa_active", "funded"})
+# DETECTION vs MUTATION split (#2099).  ``load_db_state`` deliberately does NOT
+# filter on execution_status: the executor trades any enabled live seat it is
+# authorized for (operator_direct grants admit 'pending' seats), so every such
+# seat is a money seat for coverage alarms and the --check-seat gate.  This
+# narrower set is enforced only by ``build_desired_state``, which feeds the
+# automated copier repair (copier_desired_repair.py) — automation must not arm
+# or mutate a route for a seat lacking execution evidence.  Callers feeding
+# loader output into the planner must filter to this set first.
 _ELIGIBLE_EXECUTION_STATUSES = frozenset({"execution_verified", "grandfathered"})
 
 # Apex V4.0 evaluations expire 30 calendar days after eval_start_date, with no
@@ -300,6 +308,32 @@ def resolve_executor_contracts(
         if previous is not None and previous != contract:
             raise ValueError(f"conflicting executor contract authority for {key}")
         resolved[key] = contract
+    return resolved
+
+
+def resolve_front_contracts_for_tabs(
+    tabs: Sequence[CopierTab],
+    *,
+    ref_date: Optional[datetime] = None,
+    resolver: Callable[..., str] = resolve_executor_contract,
+) -> dict[str, str]:
+    """Best-effort production front contract per armed tab root (#2099).
+
+    Annotation only — used to tell an operator whether an unrecognized armed
+    tab is also stale.  A root the resolver cannot handle is omitted (the
+    finding then reports ``front_contract=unresolved``) rather than turning an
+    orphan annotation into a fail-closed abort of the whole reconcile.
+    """
+    roots = sorted({
+        symbol_root_from_copier_instrument(tab.instrument)
+        for tab in tabs if any(follower.on for follower in tab.followers)
+    } - {""})
+    resolved: dict[str, str] = {}
+    for root in roots:
+        try:
+            resolved[root] = resolver(f"{root}.v.0", ref_date=ref_date)
+        except Exception:  # noqa: BLE001 — annotation degrades, never aborts
+            continue
     return resolved
 
 
@@ -640,6 +674,8 @@ def evaluate(
     master_recent_instruments: Mapping[tuple[str, str], str],
     executor_contracts: Mapping[tuple[str, str], str],
     today: Optional[date] = None,
+    active_followers: Optional[Collection[str]] = None,
+    front_contracts: Optional[Mapping[str, str]] = None,
 ) -> Evaluation:
     """Evaluate all coverage checks without I/O or wall-clock access.
 
@@ -647,6 +683,10 @@ def evaluate(
     order-path resolver; historical executions are diagnostics only.
     ``today`` is the caller's clock injection for the Apex eval-age warnings;
     when it is omitted the age checks are skipped entirely.
+    ``active_followers`` names every non-blown prop follower (eligible status);
+    an armed tab no recognized seat covers that still mirrors to one of them is
+    CRITICAL, not a WARNING orphan (#2099).  ``front_contracts`` maps root ->
+    production-resolved front contract, used only to annotate such tabs.
     """
     if not tabs:
         raise ValueError("cannot evaluate zero copier tabs")
@@ -733,17 +773,42 @@ def evaluate(
         if expiry_finding is not None:
             warning.append(expiry_finding)
 
+    live_follower_keys = {
+        normalize_account(name) for name in (active_followers or ())
+        if isinstance(name, str) and name.strip()
+    }
     for tab in tabs:
         if not any(follower.on for follower in tab.followers):
             continue
-        key = (normalize_account(tab.master), symbol_root_from_copier_instrument(tab.instrument))
-        if key not in covered:
-            armed = ",".join(follower.account for follower in tab.followers if follower.on)
+        tab_root = symbol_root_from_copier_instrument(tab.instrument)
+        key = (normalize_account(tab.master), tab_root)
+        if key in covered:
+            continue
+        armed_accounts = [follower.account for follower in tab.followers if follower.on]
+        armed = ",".join(armed_accounts)
+        live = [name for name in armed_accounts if normalize_account(name) in live_follower_keys]
+        if not live:
             warning.append(Finding(
                 "orphan_armed_tab",
                 f"master={tab.master} instrument={tab.instrument} followers={armed}",
                 "WARNING",
             ))
+            continue
+        # No recognized seat explains this tab, yet it mirrors to a live prop
+        # account: whatever the master trades lands on real money (#2099).
+        front = (front_contracts or {}).get(tab_root)
+        if not front:
+            contract_note = "front_contract=unresolved"
+        elif _same_contract(tab.instrument, front):
+            contract_note = f"front_contract={canonical_nt_contract(front)}"
+        else:
+            contract_note = f"stale_contract expected_front={canonical_nt_contract(front)}"
+        critical.append(Finding(
+            "orphan_armed_live_follower",
+            f"master={tab.master} instrument={tab.instrument} live_followers={','.join(live)} "
+            f"followers={armed} {contract_note}",
+            "CRITICAL",
+        ))
 
     return Evaluation(tuple(critical), tuple(warning), len(seats), len(tabs))
 
@@ -763,9 +828,15 @@ def _required_text(row: object, name: str) -> str:
 
 
 def load_db_state() -> tuple[
-    list[Seat], list[FirmInstrumentPolicy], dict[tuple[str, str], str]
+    list[Seat], list[FirmInstrumentPolicy], dict[tuple[str, str], str], frozenset[str]
 ]:
-    """Read only the bounded reconciliation facts through the engine DB mechanism."""
+    """Read only the bounded reconciliation facts through the engine DB mechanism.
+
+    Returns seats, disallowed policies, recent executions, and the normalized
+    names of every non-blown prop follower (eligible status) for the orphan
+    escalation in ``evaluate``.  Seats are NOT filtered on execution_status —
+    see ``_ELIGIBLE_EXECUTION_STATUSES`` for the detection/mutation split (#2099).
+    """
     from sqlalchemy import create_engine, text
 
     seats_sql = text("""
@@ -780,9 +851,15 @@ def load_db_state() -> tuple[
         WHERE ls.is_enabled
           AND sa.is_active = TRUE
           AND ls.role = 'live'
-          AND ls.execution_status IN ('execution_verified', 'grandfathered')
           AND pfa.status IN ('eval', 'eval_passed', 'pa_active', 'funded')
         ORDER BY sa.name
+    """)
+    active_followers_sql = text("""
+        SELECT DISTINCT account_name
+        FROM prop_farm_accounts
+        WHERE status IN ('eval', 'eval_passed', 'pa_active', 'funded')
+          AND account_name IS NOT NULL
+          AND BTRIM(account_name) <> ''
     """)
     policy_sql = text("""
         SELECT firm, symbol, state
@@ -825,6 +902,7 @@ def load_db_state() -> tuple[
                 seat_rows = db.execute(seats_sql).fetchall()
                 policy_rows = db.execute(policy_sql).fetchall()
                 recent_rows = db.execute(recent_sql).fetchall()
+                follower_rows = db.execute(active_followers_sql).fetchall()
         finally:
             engine.dispose()
     else:
@@ -833,6 +911,7 @@ def load_db_state() -> tuple[
             seat_rows = db.execute(seats_sql).fetchall()
             policy_rows = db.execute(policy_sql).fetchall()
             recent_rows = db.execute(recent_sql).fetchall()
+            follower_rows = db.execute(active_followers_sql).fetchall()
 
     seats = [Seat(
         live_strategy_id=str(_row_value(row, "ls_id")),
@@ -858,7 +937,10 @@ def load_db_state() -> tuple[
         instrument_root = _required_text(row, "instrument_root").upper()
         instrument = _required_text(row, "instrument")
         recent[(normalize_account(account), instrument_root)] = instrument
-    return seats, policies, recent
+    active_followers = frozenset(
+        normalize_account(_required_text(row, "account_name")) for row in follower_rows
+    )
+    return seats, policies, recent, active_followers
 
 
 def fetch_xml(host: str) -> str:
@@ -1079,7 +1161,7 @@ def main() -> int:
         observed_at = datetime.now(timezone.utc)
         xml_text = args.xml_file.read_text(encoding="utf-8") if args.xml_file else fetch_xml(args.nt_host)
         tabs = parse_copier_tabs(xml_text)
-        seats, policies, recent = load_db_state()
+        seats, policies, recent, active_followers = load_db_state()
         if args.check_seat:
             executor_contract = resolve_executor_contract(
                 args.check_instrument, ref_date=observed_at,
@@ -1110,6 +1192,8 @@ def main() -> int:
         evaluation = evaluate(
             seats, tabs, policies, recent, executor_contracts,
             today=observed_at.date(),
+            active_followers=active_followers,
+            front_contracts=resolve_front_contracts_for_tabs(tabs, ref_date=observed_at),
         )
     except Exception as exc:
         return _fatal(str(exc), args.json)
