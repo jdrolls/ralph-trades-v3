@@ -606,25 +606,29 @@ def test_pg_second_non_oco_order_of_any_shape_in_interval_is_ambiguous(pg):
     assert _native_id_for(pg, intent_id) is None
 
 
-def test_pg_shared_seat_is_not_linked(pg):
+def test_pg_shared_seat_with_idle_cotenant_is_linked(pg):
+    """Prod has shared seats; an idle co-tenant is not a static veto."""
     with pg.cursor() as cur:
         cur.execute("UPDATE live_strategies SET sim_account_id = 1 WHERE id = 61")
     pg.commit()
     intent_id = _seed_intent(pg)
     _seed_native(pg, ZF_LIFECYCLE)
-    stats = _link(pg)
-    assert stats["linked"] == 0 and stats["refused"] == 1
-    assert _native_id_for(pg, intent_id) is None
-
-
-def test_pg_disabled_second_strategy_keeps_seat_exclusive(pg):
-    with pg.cursor() as cur:
-        cur.execute("UPDATE live_strategies SET sim_account_id = 1, is_enabled = FALSE WHERE id = 61")
-    pg.commit()
-    intent_id = _seed_intent(pg)
-    _seed_native(pg, ZF_LIFECYCLE)
     assert _link(pg)["linked"] == 1
     assert _native_id_for(pg, intent_id) == NATIVE_ID
+
+
+def test_pg_shared_seat_cotenant_dispatch_overlapping_is_not_linked(pg):
+    """A co-tenant intent whose dispatch interval covers the native order blocks."""
+    with pg.cursor() as cur:
+        cur.execute("UPDATE live_strategies SET sim_account_id = 1 WHERE id = 61")
+    pg.commit()
+    intent_id = _seed_intent(pg)
+    other_id = _seed_intent(pg, order_id=25499, strategy_id=61, action="Buy",
+                            contract="ES 12-26", created=CREATED + timedelta(seconds=1))
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link(pg)["linked"] == 0
+    assert _native_id_for(pg, intent_id) is None
+    assert _native_id_for(pg, other_id) is None
 
 
 def test_pg_linked_rejection_drives_finality_to_rejected(pg):
