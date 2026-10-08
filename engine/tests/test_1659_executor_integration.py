@@ -1450,3 +1450,21 @@ async def test_policy_snapshot_failure_does_not_prevent_tracker_observation():
 
     assert snapshot.call_count == 1
     assert executor._copy_episode_tracker.episode(route) is not None
+
+
+@pytest.mark.asyncio
+async def test_2141_divergence_handler_runs_when_episode_observation_raises():
+    """#2141 security: a copy-episode failure never skips the protective handler."""
+    executor, strategy = _executor(), _strategy()
+    executor.broker = "crosstrade"
+    divergence = (strategy.follower_accounts[0], 1, 0)
+    executor._check_follower_divergence = AsyncMock(return_value=[divergence])
+    executor._handle_follower_divergences = AsyncMock()
+    executor._observe_copy_episodes_from_divergences = AsyncMock(
+        side_effect=OverflowError("date value out of range"),
+    )
+
+    await executor._check_and_track_follower_divergences(strategy)
+
+    executor._observe_copy_episodes_from_divergences.assert_awaited_once()
+    executor._handle_follower_divergences.assert_awaited_once_with(strategy, [divergence])

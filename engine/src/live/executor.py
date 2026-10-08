@@ -1791,31 +1791,33 @@ class StrategyExecutor:
         """
         tracker = getattr(self, "_copy_episode_tracker", None)
         if tracker is None:
-            try:
-                from src.config import get_settings
-                exit_debounce_seconds = float(
-                    get_settings().ralph_copy_episode_exit_debounce_seconds
-                )
-            except Exception:
-                exit_debounce_seconds = 5.0
-            # #2141 knobs are read independently so a settings object without
-            # them keeps the tracker defaults rather than dropping the others.
-            try:
-                late_exit_tolerance_seconds = float(
-                    get_settings().ralph_copy_episode_late_exit_tolerance_seconds
-                )
-            except Exception:
-                late_exit_tolerance_seconds = 120.0
-            try:
-                follower_flat_confirm_seconds = float(
-                    get_settings().ralph_copy_episode_follower_flat_confirm_seconds
-                )
-            except Exception:
-                follower_flat_confirm_seconds = 30.0
+            from src.config import bounded_copy_episode_seconds
+
+            def _copy_episode_seconds(name: str, default: float) -> float:
+                # Each knob is read independently so one missing/bad value keeps
+                # its own default. #2141 security: bound again here (settings
+                # objects can bypass validation) so inf/1e100/nan can never
+                # overflow timedelta and disable copy-episode tracking.
+                try:
+                    from src.config import get_settings
+                    raw = getattr(get_settings(), name)
+                except Exception:
+                    return default
+                return bounded_copy_episode_seconds(raw, default)
+
+            exit_debounce_seconds = _copy_episode_seconds(
+                "ralph_copy_episode_exit_debounce_seconds", 5.0,
+            )
+            late_exit_tolerance_seconds = _copy_episode_seconds(
+                "ralph_copy_episode_late_exit_tolerance_seconds", 120.0,
+            )
+            follower_flat_confirm_seconds = _copy_episode_seconds(
+                "ralph_copy_episode_follower_flat_confirm_seconds", 30.0,
+            )
             tracker = CopyEpisodeTracker(
-                exit_debounce=timedelta(seconds=max(0.0, exit_debounce_seconds)),
-                late_exit_tolerance=timedelta(seconds=max(0.0, late_exit_tolerance_seconds)),
-                follower_flat_confirm=timedelta(seconds=max(0.0, follower_flat_confirm_seconds)),
+                exit_debounce=timedelta(seconds=exit_debounce_seconds),
+                late_exit_tolerance=timedelta(seconds=late_exit_tolerance_seconds),
+                follower_flat_confirm=timedelta(seconds=follower_flat_confirm_seconds),
                 persist=lambda episode: persist_copy_episode(get_db, episode, logger=log),
                 persist_halt=lambda route, episode: persist_copy_route_halt(get_db, route, episode, logger=log),
                 record_containment=self._record_copy_episode_containment,
@@ -20529,7 +20531,15 @@ class StrategyExecutor:
             self._follower_divergence_active.add((strategy.id, follower))
 
         if read_ok:
-            await self._observe_copy_episodes_from_divergences(strategy, divergences)
+            # #2141 security: copy-episode evidence is observation-only and must
+            # never prevent the protective divergence handler below from running.
+            try:
+                await self._observe_copy_episodes_from_divergences(strategy, divergences)
+            except Exception as exc:
+                log.warning(
+                    "copy_episode_observation_isolated: strategy_id=%s error_type=%s",
+                    getattr(strategy, "id", "unknown"), type(exc).__name__,
+                )
         if divergences:
             await self._handle_follower_divergences(strategy, divergences)
 

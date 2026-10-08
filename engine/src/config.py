@@ -11,6 +11,30 @@ from pydantic_settings import BaseSettings
 from pydantic import Field, field_validator
 from functools import lru_cache
 
+# #2141: copy-episode timing knobs. One day is far beyond any copier lag or
+# reconnect window and keeps every value safely inside ``timedelta``.
+COPY_EPISODE_SECONDS_MAX = 86400.0
+_COPY_EPISODE_SECONDS_DEFAULTS = {
+    "ralph_copy_episode_exit_debounce_seconds": 5.0,
+    "ralph_copy_episode_late_exit_tolerance_seconds": 120.0,
+    "ralph_copy_episode_follower_flat_confirm_seconds": 30.0,
+}
+
+
+def bounded_copy_episode_seconds(value, default: float) -> float:
+    """Garbage/bool/non-finite/negative -> ``default``; finite -> [0, max]."""
+    import math
+
+    if isinstance(value, bool):
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(parsed) or parsed < 0:
+        return default
+    return min(parsed, COPY_EPISODE_SECONDS_MAX)
+
 
 class Settings(BaseSettings):
     """Application settings loaded from environment."""
@@ -525,6 +549,21 @@ class Settings(BaseSettings):
     # span at least this long before the first is accepted as the follower
     # exit, so a broker reconnect blip cannot end the follower leg.
     ralph_copy_episode_follower_flat_confirm_seconds: float = Field(default=30.0, ge=0)
+
+    @field_validator(
+        "ralph_copy_episode_exit_debounce_seconds",
+        "ralph_copy_episode_late_exit_tolerance_seconds",
+        "ralph_copy_episode_follower_flat_confirm_seconds",
+        mode="before",
+    )
+    @classmethod
+    def _copy_episode_seconds_bounded(cls, value, info):
+        """#2141 security: inf/1e100 overflowed ``timedelta`` at tracker
+        construction, disabling copy-episode detection on every cycle. Following
+        the #2112/#2140 precedent a bad env value never stops Settings
+        construction: garbage, non-finite, or negative becomes the default and a
+        finite value is clamped to ``COPY_EPISODE_SECONDS_MAX``."""
+        return bounded_copy_episode_seconds(value, _COPY_EPISODE_SECONDS_DEFAULTS[info.field_name])
 
     # #575: Auto-flatten a naked position when a bracket entry FILLS but the
     # protective TP/SL never become trackable Working orders (CrossTrade
