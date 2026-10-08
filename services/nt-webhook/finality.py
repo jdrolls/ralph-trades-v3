@@ -478,10 +478,20 @@ def outcomes_for(intents: Iterable[Intent], evidence: Iterable[Evidence], *, now
 
 # Queries intentionally select persisted evidence only.  No REST or broker lookup
 # belongs in this worker.
-def _intents_sql_params() -> tuple[int, int, int]:
-    """(fresh, linked repair, unlinked repair) budgets; the repair split is fixed."""
-    linked = (UNCERTAIN_REPAIR_BATCH_SIZE + 1) // 2
-    return FRESH_INTENT_BATCH_SIZE, linked, UNCERTAIN_REPAIR_BATCH_SIZE - linked
+def _intents_sql_params(now: datetime | None = None) -> tuple[int, int, int]:
+    """(fresh, linked repair, unlinked repair) budgets.
+
+    Each sub-lane is reserved half the repair budget. A budget of 1 cannot be
+    split, so the single slot alternates between sub-lanes by minute parity;
+    neither sub-lane is ever starved for more than one pass.
+    """
+    budget = UNCERTAIN_REPAIR_BATCH_SIZE
+    if budget < 2:
+        minute = int((now or datetime.now(timezone.utc)).timestamp() // 60)
+        linked = budget if minute % 2 == 0 else 0
+    else:
+        linked = (budget + 1) // 2
+    return FRESH_INTENT_BATCH_SIZE, linked, budget - linked
 
 
 _INTENTS_SQL = """

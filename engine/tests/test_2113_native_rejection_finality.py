@@ -179,11 +179,18 @@ def test_repair_lane_cannot_be_starved_by_unpersistable_or_unlinked_rows():
 
 
 def test_repair_budget_reserves_both_sub_lanes_and_sums_to_the_repair_budget(monkeypatch):
-    for budget in (1, 2, 19, 20, 21):
+    for budget in (2, 19, 20, 21):
         monkeypatch.setattr(finality, "UNCERTAIN_REPAIR_BATCH_SIZE", budget)
         fresh, linked, unlinked = finality._intents_sql_params()
         assert fresh == finality.FRESH_INTENT_BATCH_SIZE
-        assert linked + unlinked == budget and linked >= unlinked >= budget // 2
+        assert linked + unlinked == budget and linked >= unlinked >= 1
+
+
+def test_single_slot_repair_budget_alternates_between_sub_lanes(monkeypatch):
+    monkeypatch.setattr(finality, "UNCERTAIN_REPAIR_BATCH_SIZE", 1)
+    base = datetime(2026, 10, 8, 18, 0, tzinfo=timezone.utc)
+    served = {finality._intents_sql_params(base + timedelta(minutes=m))[1:] for m in range(2)}
+    assert served == {(1, 0), (0, 1)}
 
 
 # ---------------------------------------------------------------------------
