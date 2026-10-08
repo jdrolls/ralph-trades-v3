@@ -261,17 +261,26 @@ def test_has_new_bar_empty_buffer_seeds_completed_bar():
     assert [b["timestamp"] for b in feed._bars["GC.v.0"]] == [_T14, _T15]
 
 
-def test_has_new_bar_never_rewrites_older_history():
-    """A completed bar OLDER than buf[-1] must not reorder or clobber history."""
+def test_has_new_bar_older_completed_bar_updates_in_place_never_reorders():
+    """A completed bar OLDER than buf[-1] updates that minute's existing row
+    with IBKR's final values (review: write-back must not assume buf[-1]), but
+    never reorders history or inserts a missing minute."""
     feed = _feed("GC.v.0", [_bar(_T13, 4201.0), _bar(_T14, 4201.6)])
     with patch.object(feed, "_record_live_bars"):
         feed._on_bar_update(
-            "GC.v.0", [_ib_bar(_T13, 9999.0), _ib_bar(_T15, 4201.5)], has_new_bar=True
+            "GC.v.0", [_ib_bar(_T13, 4201.2), _ib_bar(_T15, 4201.5)], has_new_bar=True
         )
     buf = feed._bars["GC.v.0"]
     assert [b["timestamp"] for b in buf] == [_T13, _T14, _T15]
-    assert buf[0]["close"] == 4201.0
-    assert buf[1]["close"] == 4201.6
+    assert [b["close"] for b in buf] == [4201.2, 4201.6, 4201.5]
+
+    feed = _feed("GC.v.0", [_bar(_T13, 4201.0), _bar(_T15, 4201.6)])
+    with patch.object(feed, "_record_live_bars"):
+        feed._on_bar_update(
+            "GC.v.0", [_ib_bar(_T14, 9999.0), _ib_bar(_T15, 4201.5)], has_new_bar=True
+        )
+    assert [b["timestamp"] for b in feed._bars["GC.v.0"]][:2] == [_T13, _T15]
+    assert all(b["close"] != 9999.0 for b in feed._bars["GC.v.0"])
 
 
 # --------------------------------------------------------------------------
@@ -412,3 +421,109 @@ def test_legacy_rule_evaluates_provisional_value_and_loses_the_signal(_t578):
             feed._on_bar_update("PL.v.0", _rollover_bars(fixture, shift), has_new_bar=True)
         with _clock(bar_1629 + timedelta(seconds=65)):
             assert asyncio.run(ex.generate_signal(strategy)) is None
+
+
+# --------------------------------------------------------------------------
+# #2083 review: duplicate timestamps after a reconnect / historical reload
+# --------------------------------------------------------------------------
+
+
+def _dup_buffer() -> list[dict]:
+    """Raw buffer as the pre-review reload left it: history appended blindly
+    onto the retained buffer, so 17:14 exists twice — an OLD provisional copy
+    earlier (4201.6) and a newer copy last (4201.4)."""
+    return [
+        _bar(_T13, 4201.0), _bar(_T14, 4201.6),   # retained (stale intra-bar)
+        _bar(_T13, 4201.0), _bar(_T14, 4201.4),   # reloaded overlap
+    ]
+
+
+def test_duplicate_trailing_minute_excluded_entirely_at_t_plus_63():
+    feed = _feed("GC.v.0", _dup_buffer())
+    with _clock(_T15 + timedelta(seconds=3)):
+        df = feed.get_bars("GC.v.0", limit=10)
+    assert list(df.index) == [pd.Timestamp(_T13)], (
+        "an older provisional copy of the trailing minute leaked through"
+    )
+    assert _snapshot_minutes(feed, "GC.v.0", _T15 + timedelta(seconds=3)) == {13}
+
+
+def test_duplicate_trailing_minute_after_successor_returns_final_value():
+    feed = _feed("GC.v.0", _dup_buffer())
+    with patch.object(feed, "_record_live_bars"):
+        feed._on_bar_update(
+            "GC.v.0", [_ib_bar(_T14, 4201.3), _ib_bar(_T15, 4201.5)], has_new_bar=True
+        )
+    with _clock(_T15 + timedelta(seconds=5)):
+        df = feed.get_bars("GC.v.0", limit=10)
+    assert list(df.index) == [pd.Timestamp(_T13), pd.Timestamp(_T14)]
+    assert df["Close"].iloc[-1] == 4201.3
+
+
+def test_has_new_bar_writes_back_when_minute_is_not_buf_last():
+    """Write-back finds the last copy of the minute even if it isn't buf[-1]."""
+    feed = _feed("GC.v.0", [_bar(_T13, 4201.0), _bar(_T14, 4201.6), _bar(_T15, 4201.5)])
+    with patch.object(feed, "_record_live_bars"):
+        feed._on_bar_update(
+            "GC.v.0", [_ib_bar(_T14, 4201.4), _ib_bar(_T15, 4201.5)], has_new_bar=True
+        )
+    with _clock(_T15 + timedelta(seconds=75)):
+        df = feed.get_bars("GC.v.0", limit=10)
+    assert df.loc[pd.Timestamp(_T14), "Close"] == 4201.4
+    assert not df.index.duplicated().any()
+
+
+def test_reload_merges_by_timestamp_without_duplicates():
+    feed = _feed("GC.v.0", [_bar(_T13, 4201.0), _bar(_T14, 4201.6)])
+    with patch.object(feed, "_record_live_bars"):
+        feed._process_historical_bars(
+            "GC.v.0", [_ib_bar(_T13, 4201.1), _ib_bar(_T14, 4201.4)]
+        )
+    buf = feed._bars["GC.v.0"]
+    assert [b["timestamp"] for b in buf] == [_T13, _T14]
+    assert [b["close"] for b in buf] == [4201.1, 4201.4]  # reloaded copy wins
+    with _clock(_T15 + timedelta(seconds=3)):
+        assert list(feed.get_bars("GC.v.0", limit=10).index) == [pd.Timestamp(_T13)]
+
+
+def test_intrabar_update_for_newer_minute_appends_not_overwrites():
+    feed = _feed("GC.v.0", [_bar(_T13, 4201.0), _bar(_T14, 4201.4)])
+    feed._on_bar_update("GC.v.0", [_ib_bar(_T15, 4201.5)], has_new_bar=False)
+    assert [b["timestamp"] for b in feed._bars["GC.v.0"]] == [_T13, _T14, _T15]
+
+
+def test_steady_state_normalization_is_identity():
+    bars = [_bar(_T13, 1.0), _bar(_T14, 2.0), _bar(_T15, 3.0)]
+    out = ibkr_feed_module._normalize_bar_series(bars)
+    assert out == bars and out is not bars
+
+
+def test_executor_after_reload_with_duplicate_provisional_minute(_t578):
+    """Reload → executor: an older provisional 16:29 copy sits mid-buffer, a
+    newer provisional copy last. At T+63s no decision, watermark parked; after
+    the final bar + successor the bucket is evaluated once on final values."""
+    shift = _shift()
+    fixture = _t578._pl_fixture_1m("2026-06-11 16:29:00", shift=shift)
+    feed = _feed_from_fixture(fixture, provisional_close=1680.0)
+    # Simulate the pre-review blind append: retained buffer + overlapping reload.
+    reloaded = _feed_from_fixture(fixture, provisional_close=1679.0)._bars["PL.v.0"]
+    feed._bars["PL.v.0"] = feed._bars["PL.v.0"] + reloaded[-20:]
+    ex = _executor_over(_t578, feed)
+    strategy = _t578._make_strategy()
+    wm0 = pd.Timestamp("2026-06-11 16:00:00") + shift
+    strategy._last_evaluated_bar_time = wm0.to_pydatetime()
+    bar_1629 = fixture.index[-1].to_pydatetime()
+
+    with _keep_fixture_attrs(fixture):
+        with _clock(bar_1629 + timedelta(seconds=63)):
+            assert asyncio.run(ex.generate_signal(strategy)) is None
+        assert pd.Timestamp(strategy._last_evaluated_bar_time) == wm0
+
+        with patch.object(feed, "_record_live_bars"):
+            feed._on_bar_update("PL.v.0", _rollover_bars(fixture, shift), has_new_bar=True)
+        with _clock(bar_1629 + timedelta(seconds=65)):
+            sig = asyncio.run(ex.generate_signal(strategy))
+        assert sig is not None and sig["action"] == "Sell"
+        assert pd.Timestamp(sig["_bar_time"]) == (
+            pd.Timestamp("2026-06-11 16:15:00") + shift
+        )

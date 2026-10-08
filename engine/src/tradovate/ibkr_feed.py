@@ -171,18 +171,54 @@ def _drop_provisional_trailing_bar(bars: list[dict], now_utc: datetime) -> list[
     Fallback for thin instruments where no successor may arrive: the trailing
     bar is accepted once wall-clock ≥ T + 60s + grace.
 
-    Returns ``bars`` unchanged or ``bars[:-1]``. Never mutates the input.
+    Finality is decided on the NORMALIZED series (see ``_normalize_bar_series``):
+    after a reconnect/reload the raw buffer may hold the same minute twice, and
+    dropping only the raw last record could leave an OLDER provisional copy of
+    the trailing minute visible once ``get_bars`` dedups (#2083 review).
+
+    Returns a new normalized list, possibly minus its trailing bar. Never
+    mutates the input.
     """
+    bars = _normalize_bar_series(bars)
     if not bars:
         return bars
-    last_ts = bars[-1]["timestamp"]
-    # `_bar_to_dict` normalizes timestamps to UTC-naive datetime.
-    if isinstance(last_ts, pd.Timestamp):
-        last_ts = last_ts.to_pydatetime()
+    last_ts = _bar_ts(bars[-1])
     final_after_s = 60.0 + _bar_final_grace_seconds()
     if (now_utc - last_ts).total_seconds() < final_after_s:
         return bars[:-1]
     return bars
+
+
+def _bar_ts(bar: dict) -> datetime:
+    """Bar timestamp as a UTC-naive ``datetime`` (``_bar_to_dict`` convention)."""
+    ts = bar["timestamp"]
+    if isinstance(ts, pd.Timestamp):
+        ts = ts.to_pydatetime()
+    return ts
+
+
+def _normalize_bar_series(bars: list[dict]) -> list[dict]:
+    """One bar per timestamp, ascending; the LAST-appended copy wins.
+
+    ``keep=last`` matches ``get_bars``' existing DataFrame dedup, so this only
+    moves that normalization ahead of the finality decision. Fast path: an
+    already strictly-increasing buffer (the steady state) is returned as a
+    shallow copy without rebuilding.
+    """
+    if len(bars) < 2:
+        return list(bars)
+    prev = _bar_ts(bars[0])
+    for bar in bars[1:]:
+        ts = _bar_ts(bar)
+        if ts <= prev:
+            break
+        prev = ts
+    else:
+        return list(bars)
+    latest: dict[datetime, dict] = {}
+    for bar in bars:
+        latest[_bar_ts(bar)] = bar
+    return [latest[ts] for ts in sorted(latest)]
 
 
 def _in_ibkr_maintenance_window() -> bool:
@@ -605,15 +641,20 @@ class IBKRFeed:
         # ON CONFLICT DO NOTHING means re-runs across restarts/reconnects
         # are no-ops; the FIRST historical load after live_bars goes live
         # populates the past ~2000 bars of trailing context.
-        records: list[dict] = []
-        for bar in bars:
-            d = self._bar_to_dict(bar)
-            buf.append(d)
-            records.append(d)
+        records: list[dict] = [self._bar_to_dict(bar) for bar in bars]
+
+        # #2083 review: a reconnect reload overlaps the retained buffer. Merge
+        # by timestamp (the reloaded copy — newer data — wins) instead of
+        # blindly appending, so the buffer stays one-bar-per-minute ascending:
+        # buf[-1] is then truly the newest minute (has_new_bar write-back and
+        # the finality rule rely on that) and duplicates don't eat the
+        # MAX_BARS_PER_INSTRUMENT budget.
+        merged = _normalize_bar_series(list(buf) + records)
 
         # Trim to max size
-        if len(buf) > MAX_BARS_PER_INSTRUMENT:
-            self._bars[instrument_id] = buf[-MAX_BARS_PER_INSTRUMENT:]
+        if len(merged) > MAX_BARS_PER_INSTRUMENT:
+            merged = merged[-MAX_BARS_PER_INSTRUMENT:]
+        self._bars[instrument_id] = merged
 
         self._history_complete.add(instrument_id)
         self._last_bar_update[instrument_id] = _time.monotonic()
@@ -650,19 +691,26 @@ class IBKRFeed:
             # "has a successor" a valid finality proof in get_bars().
             if completed_bar is not None:
                 completed_dict = self._bar_to_dict(completed_bar)
-                if not buf:
-                    buf.append(completed_dict)
-                elif buf[-1]["timestamp"] == completed_dict["timestamp"]:
-                    buf[-1] = completed_dict
-                elif buf[-1]["timestamp"] < completed_dict["timestamp"]:
+                completed_ts = _bar_ts(completed_dict)
+                if not buf or _bar_ts(buf[-1]) < completed_ts:
                     # The buffer never saw this minute (e.g. no intra-bar
                     # update reached us); add it so it isn't a silent hole.
                     buf.append(completed_dict)
-                # else: completed bar is OLDER than buf[-1] — never rewrite or
-                # reorder already-settled history from a rollover callback.
+                else:
+                    # Overwrite the LAST copy of this minute in place (the
+                    # copy normalization keeps — keep=last). Normally that is
+                    # buf[-1]; after a reload it may sit a few rows back. No
+                    # match → never insert into or reorder settled history.
+                    for i in range(len(buf) - 1, max(len(buf) - 16, -1), -1):
+                        if _bar_ts(buf[i]) == completed_ts:
+                            buf[i] = completed_dict
+                            break
 
             current_bar_dict = self._bar_to_dict(current_bar)
-            buf.append(current_bar_dict)
+            if buf and _bar_ts(buf[-1]) == _bar_ts(current_bar_dict):
+                buf[-1] = current_bar_dict  # never duplicate the open minute
+            else:
+                buf.append(current_bar_dict)
 
             # Trim to max size
             if len(buf) > MAX_BARS_PER_INSTRUMENT:
@@ -682,10 +730,15 @@ class IBKRFeed:
             # Update to the current (incomplete) bar — update last entry
             bar = bars[-1]
             buf = self._bars[instrument_id]
-            if buf:
-                buf[-1] = self._bar_to_dict(bar)
-            else:
-                buf.append(self._bar_to_dict(bar))
+            bar_dict = self._bar_to_dict(bar)
+            if not buf or _bar_ts(buf[-1]) < _bar_ts(bar_dict):
+                # #2083 review: a newer minute than buf[-1] must be appended,
+                # never written over a different (completed) minute.
+                buf.append(bar_dict)
+            elif _bar_ts(buf[-1]) == _bar_ts(bar_dict):
+                buf[-1] = bar_dict
+            # else: an update for a minute OLDER than buf[-1] — ignore rather
+            # than clobber the newer bar.
 
     @staticmethod
     def _bar_to_dict(bar: BarData) -> dict:
