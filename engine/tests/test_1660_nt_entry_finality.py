@@ -155,6 +155,19 @@ def test_correlated_sellshort_rejection_is_terminal_and_exit_actions_are_rejecte
     assert finality.action_from_native_order_action("SellShort") == "Sell"
     assert finality.action_from_native_order_action("Sell") is None
     assert finality.action_from_native_order_action("BuyToCover") is None
+    # #2113: NT reports a CrossTrade short ENTRY from flat as "Sell". The tuple
+    # vocabulary map above stays entry-only (Sell is still exit vocabulary for
+    # tuple correlation), but a Sell rejection carrying the exact NT order ID the
+    # strict reconciler linker wrote onto the source intent is admitted.
+    sell_rejection = evidence("rejection", side="Sell", native_order_id="NT-SELL-1", reason="no market data")
+    assert not finality._tuple_matches(intent(), sell_rejection)
+    assert not finality.evidence_matches(intent(native_order_id="NT-OTHER"), sell_rejection)
+    linked = finality.finality_for_intent(intent(native_order_id="NT-SELL-1"), [sell_rejection], now=T0)
+    assert (linked.state, linked.status) == ("rejected", "Rejected")
+    assert not finality.evidence_matches(
+        intent(native_order_id="NT-SELL-1"),
+        evidence("rejection", side="BuyToCover", native_order_id="NT-SELL-1"),
+    )
 
 
 def test_fair_intent_batch_sql_projects_its_repair_lane_and_reserves_both_lanes():

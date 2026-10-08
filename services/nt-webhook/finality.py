@@ -170,6 +170,8 @@ def action_from_native_order_action(order_action: str | None) -> str | None:
     ``BuyToCover``.  Only Buy and SellShort can be entries from a flat account.
     Sell and BuyToCover are exit vocabulary and must never be tuple-correlated
     to a source entry merely because their account, contract, and quantity fit.
+    (#2113: a ``Sell`` rejection may still finalize an entry Sell, but only via
+    an exact native-order-ID link; see ``_rejection_action_matches``.)
     """
     normalized = (order_action or "").strip().lower()
     if normalized == "buy":
@@ -181,6 +183,33 @@ def action_from_native_order_action(order_action: str | None) -> str | None:
 
 def _action_for_evidence(evidence: Evidence) -> str | None:
     return action_from_native_order_action(evidence.side) if evidence.kind == "rejection" else action_from_side(evidence.side)
+
+
+def _native_order_id_linked(intent: Intent, evidence: Evidence) -> bool:
+    """Return whether both sides carry the same exact NT-native order ID."""
+    intent_order_id = _text(intent.native_order_id)
+    return bool(intent_order_id and intent_order_id == _text(evidence.native_order_id))
+
+
+def _rejection_action_matches(intent: Intent, evidence: Evidence) -> bool:
+    """Admit #2113 ``Sell`` short-entry rejections only through a native-ID link.
+
+    NT reports a CrossTrade short entry from a flat seat as ``Sell``, not
+    ``SellShort`` (production 2026-10-08, ZF DEC26 on SimRalph-60). ``Sell`` is
+    also exit vocabulary, so it is never admitted by tuple shape: only when the
+    reconciler's strict rejection linker has already written this exact NT order
+    ID onto the source intent. That linker admits only Market, OCO-free, fill-free
+    native orders that are the unique candidate for exactly one source intent on
+    a seat with no open position. ``BuyToCover`` remains excluded outright.
+    """
+    action = action_from_native_order_action(evidence.side)
+    if action is not None:
+        return action == intent.action
+    return (
+        intent.action == "Sell"
+        and (evidence.side or "").strip().lower() == "sell"
+        and _native_order_id_linked(intent, evidence)
+    )
 
 
 def normalize_native_reason(value: Any) -> str | None:
@@ -252,7 +281,10 @@ def _tuple_matches(intent: Intent, evidence: Evidence) -> bool:
     intent_contract = resolved_contract(intent.contract)
     if intent_contract is None or intent_contract != resolved_contract(evidence.contract):
         return False
-    if _action_for_evidence(evidence) != intent.action:
+    if evidence.kind == "rejection":
+        if not _rejection_action_matches(intent, evidence):
+            return False
+    elif _action_for_evidence(evidence) != intent.action:
         return False
     if evidence.quantity is not None and (evidence.quantity <= 0 or evidence.quantity > intent.quantity):
         return False
@@ -284,7 +316,8 @@ def finality_for_intent(intent: Intent, evidence: Iterable[Evidence], *, now: da
     # They may belong to another native order; treating either a fill or a
     # rejection as this source order's finality would fabricate finality. Exit
     # OrderAction vocabulary is excluded by _tuple_matches and therefore cannot
-    # contaminate entry reconciliation.
+    # contaminate entry reconciliation; the sole #2113 exception (a Sell
+    # rejection) requires the exact native order ID, so it is never uncorrelated.
     identity_mismatches = [
         event for event in evidence
         if _tuple_matches(intent, event)
@@ -335,6 +368,13 @@ def finality_for_intent(intent: Intent, evidence: Iterable[Evidence], *, now: da
         )
     if fills and rejections:
         return Outcome("ambiguous", "Uncertain", "native_partial_fill_rejection_conflict", ids, True)
+    if rejections and uncorrelated_fills:
+        # #2113: a tuple-shaped fill under another/no native ID may be this
+        # source order's real entry. A linked rejection must never hide it.
+        return Outcome(
+            "ambiguous", "Uncertain", "native_rejection_with_uncorrelated_fill",
+            tuple(sorted(event.id for event in matched + uncorrelated_fills)), True,
+        )
     if rejections:
         # Exact durable correlation was checked by evidence_matches. Multiple
         # distinct rejections are replays unless their reasons disagree.

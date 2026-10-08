@@ -19832,6 +19832,231 @@ class StrategyExecutor:
             )
             return False
 
+    def _native_rejection_late_fill_evidence(
+        self, order_db_id, native_order_id: str, account: str, root: str, created_at,
+    ) -> Optional[int]:
+        """#2113 TOCTOU recheck: count native fill evidence through NOW.
+
+        Executions on the source order or its native ID, Filled/PartFilled
+        lifecycle events for the native ID, and any execution on the seat
+        account/root from created_at-120s through NOW. Returns None when the
+        read fails (callers refuse release).
+        """
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                row = db.execute(text("""
+                    SELECT
+                      (SELECT COUNT(*) FROM nt_executions ne
+                        WHERE ne.matched_order_id = :order_id
+                           OR (ne.order_id = :native_order_id
+                               AND LOWER(BTRIM(ne.account)) = LOWER(BTRIM(:account))))
+                    + (SELECT COUNT(*) FROM nt_order_events e
+                        WHERE e.order_id = :native_order_id
+                          AND LOWER(BTRIM(e.account)) = LOWER(BTRIM(:account))
+                          AND LOWER(BTRIM(e.order_state)) IN
+                              ('filled', 'fill', 'partfilled', 'partfill', 'partiallyfilled'))
+                    + (SELECT COUNT(*) FROM nt_executions ne
+                        WHERE LOWER(BTRIM(ne.account)) = LOWER(BTRIM(:account))
+                          AND UPPER(split_part(BTRIM(ne.instrument), ' ', 1)) = :root
+                          AND ne.nt_time >=
+                              (CAST(:created_at AS timestamp) AT TIME ZONE 'UTC') - INTERVAL '120 seconds')
+                      AS late_evidence
+                """), {
+                    "order_id": int(order_db_id), "native_order_id": native_order_id,
+                    "account": account, "root": root, "created_at": created_at,
+                }).fetchone()
+            if row is None:
+                return None
+            return int(row.late_evidence or 0)
+        except Exception as exc:  # noqa: BLE001 — unreadable evidence never releases
+            log.warning(
+                "native_rejection_late_evidence_read_failed: live_order_id=%s error_type=%s",
+                order_db_id, type(exc).__name__,
+            )
+            return None
+
+    async def _release_native_rejected_entry(self, pending: dict) -> bool:
+        """#2113: release an entry quarantine once native NT rejection is durable.
+
+        Mirrors the synchronous CrossTrade ``Rejected`` path (``_clear_orphan_state``)
+        for an accepted webhook that NinjaTrader later rejected natively. Callers
+        invoke this only after a broker-flat CrossTrade snapshot. Release requires
+        all of: exactly one execution_intents row for this live order, owned by
+        this strategy and seat; #1660 finality ``rejected`` with live status
+        ``Rejected``; an exact NT-native order ID (written by the reconciler's
+        strict rejection linker); a persisted native Rejected event for it; and
+        zero native fill evidence (no nt_executions for the order or its native
+        ID, no Filled/PartFilled lifecycle, no execution on the seat/root in the
+        entry window, no open ledger position for the strategy). Any DB error,
+        ambiguity, or deferred clear keeps the quarantine (fail closed).
+        """
+        from sqlalchemy import text
+
+        strategy = pending.get("strategy")
+        order_db_id = pending.get("order_db_id")
+        if strategy is None or not order_db_id:
+            return False
+        account = str(getattr(strategy, "broker_account_name", "") or "").strip()
+        root = instrument_root(str(pending.get("instrument") or strategy.instrument_id or "").replace(".v.0", ""))
+        if not account or not root or int(getattr(strategy, "current_position", 0) or 0) != 0:
+            return False
+        try:
+            with get_db() as db:
+                identities = db.execute(text("""
+                    SELECT ei.native_order_id, ei.finality_state, ei.source_account,
+                           lo.status, lo.live_strategy_id, lo.created_at
+                      FROM execution_intents ei
+                      JOIN live_orders lo ON lo.id = ei.live_order_id
+                     WHERE lo.id = :order_id
+                """), {"order_id": int(order_db_id)}).fetchall()
+                if len(identities) != 1:
+                    return False
+                identity = identities[0]
+                native_order_id = str(identity.native_order_id or "").strip()
+                if (
+                    not native_order_id or native_order_id == "0"
+                    or identity.finality_state != "rejected"
+                    or identity.status != "Rejected"
+                    or int(identity.live_strategy_id) != int(strategy.id)
+                    or str(identity.source_account or "").strip().casefold() != account.casefold()
+                    or identity.created_at is None
+                ):
+                    return False
+                evidence = db.execute(text("""
+                    SELECT
+                      (SELECT COUNT(*) FROM nt_executions ne
+                        WHERE ne.matched_order_id = :order_id
+                           OR (ne.order_id = :native_order_id
+                               AND LOWER(BTRIM(ne.account)) = LOWER(BTRIM(:account)))) AS executions,
+                      (SELECT COUNT(*) FROM nt_order_events e
+                        WHERE e.order_id = :native_order_id
+                          AND LOWER(BTRIM(e.account)) = LOWER(BTRIM(:account))
+                          AND LOWER(BTRIM(e.order_state)) IN
+                              ('filled', 'fill', 'partfilled', 'partfill', 'partiallyfilled')) AS fill_events,
+                      (SELECT COUNT(*) FROM nt_order_events e
+                        WHERE e.order_id = :native_order_id
+                          AND LOWER(BTRIM(e.account)) = LOWER(BTRIM(:account))
+                          AND LOWER(BTRIM(e.order_state)) IN ('rejected', 'reject')) AS rejection_events,
+                      (SELECT COUNT(*) FROM live_positions p
+                        WHERE p.live_strategy_id = :strategy_id
+                          AND p.closed_at IS NULL) AS open_positions,
+                      (SELECT COUNT(*) FROM nt_executions ne
+                        WHERE LOWER(BTRIM(ne.account)) = LOWER(BTRIM(:account))
+                          AND UPPER(split_part(BTRIM(ne.instrument), ' ', 1)) = :root
+                          AND ne.nt_time BETWEEN
+                              (CAST(:created_at AS timestamp) AT TIME ZONE 'UTC') - INTERVAL '120 seconds'
+                              AND (CAST(:created_at AS timestamp) AT TIME ZONE 'UTC') + INTERVAL '450 seconds'
+                      ) AS seat_fills
+                """), {
+                    "order_id": int(order_db_id), "native_order_id": native_order_id,
+                    "account": account, "strategy_id": int(strategy.id), "root": root,
+                    "created_at": identity.created_at,
+                }).fetchone()
+            if (
+                evidence is None
+                or int(evidence.executions or 0) != 0
+                or int(evidence.fill_events or 0) != 0
+                or int(evidence.rejection_events or 0) < 1
+                or int(evidence.open_positions or 0) != 0
+                or int(evidence.seat_fills or 0) != 0
+            ):
+                return False
+        except Exception as exc:  # noqa: BLE001 — uncertainty never releases quarantine
+            log.warning(
+                "native_rejection_release_check_failed: strategy_id=%s live_order_id=%s error_type=%s "
+                "— quarantine retained",
+                getattr(strategy, "id", "?"), order_db_id, type(exc).__name__,
+            )
+            return False
+
+        # Strict CrossTrade working-order read for the seat account. A durable
+        # native rejection proves THIS order cannot fill; it does not prove the
+        # account has no other resting/working order that could. Any order on the
+        # account, or any degraded/failed read, keeps the quarantine.
+        try:
+            working_orders = await self.ct_trader.get_orders(account, raise_on_degraded=True)
+        except Exception as exc:  # noqa: BLE001 — a failed read never releases quarantine
+            log.warning(
+                "native_rejection_release_refused: reason=orders_read_failed strategy_id=%d "
+                "live_order_id=%s native_order_id=%s error_type=%s",
+                strategy.id, order_db_id, native_order_id, type(exc).__name__,
+            )
+            return False
+        if not isinstance(working_orders, list) or working_orders:
+            log.warning(
+                "native_rejection_release_refused: reason=working_orders strategy_id=%d "
+                "live_order_id=%s native_order_id=%s count=%s",
+                strategy.id, order_db_id, native_order_id,
+                len(working_orders) if isinstance(working_orders, list) else "unreadable",
+            )
+            return False
+
+        # TOCTOU close-out (#2113 round 3). The callers' broker-flat snapshot
+        # predates the awaited orders read, so a delayed source fill can land in
+        # between. AFTER the orders read and immediately before clearing:
+        # (a) a fresh STRICT positions read must show no position at all on the
+        #     seat account (degraded/failed read refuses);
+        try:
+            broker_positions = await self.ct_trader.get_positions(account, raise_on_degraded=True)
+        except Exception as exc:  # noqa: BLE001 — a failed read never releases quarantine
+            log.warning(
+                "native_rejection_release_refused: reason=positions_read_failed strategy_id=%d "
+                "live_order_id=%s native_order_id=%s error_type=%s",
+                strategy.id, order_db_id, native_order_id, type(exc).__name__,
+            )
+            return False
+        if not isinstance(broker_positions, list) or broker_positions:
+            log.warning(
+                "native_rejection_release_refused: reason=broker_position strategy_id=%d "
+                "live_order_id=%s native_order_id=%s count=%s",
+                strategy.id, order_db_id, native_order_id,
+                len(broker_positions) if isinstance(broker_positions, list) else "unreadable",
+            )
+            return False
+        # (b) then re-run the native fill-evidence check through NOW.
+        late_evidence = self._native_rejection_late_fill_evidence(
+            order_db_id, native_order_id, account, root, identity.created_at,
+        )
+        if late_evidence != 0:
+            log.warning(
+                "native_rejection_release_refused: reason=late_fill_evidence strategy_id=%d "
+                "live_order_id=%s native_order_id=%s evidence=%s",
+                strategy.id, order_db_id, native_order_id,
+                "unreadable" if late_evidence is None else late_evidence,
+            )
+            return False
+
+        self._clear_orphan_state(strategy)
+        if getattr(strategy, "orphan_quarantined_at", None) is not None:
+            log.warning(
+                "native_rejection_quarantine_release_deferred: strategy_id=%d live_order_id=%s "
+                "native_order_id=%s — clear not confirmed; quarantine retained",
+                strategy.id, order_db_id, native_order_id,
+            )
+            return False
+        pending["_native_rejection_released"] = True
+        log.warning(
+            "native_rejection_quarantine_released: strategy_id=%d live_order_id=%s native_order_id=%s",
+            strategy.id, order_db_id, native_order_id,
+        )
+        # A native rejection is a broker rejection: count it toward the same
+        # 3-strike failure pause as the synchronous Rejected path so a seat
+        # whose NT feed is dead cannot loop fire → reject → release unbounded.
+        import time as _time
+        count = self._consecutive_failures.get(strategy.id, 0) + 1
+        self._consecutive_failures[strategy.id] = count
+        if count >= 3:
+            pause_until = _time.time() + 1800
+            self._failure_pause_until[strategy.id] = pause_until
+            self._failure_recovery_until[strategy.id] = pause_until + 60
+            log.warning(
+                "failure_pause_activated: strategy_id=%d source=native_rejection failures=%d paused_until=%s",
+                strategy.id, count, datetime.utcfromtimestamp(pause_until).strftime("%H:%M:%S"),
+            )
+        return True
+
     def _try_nt_entry_only_recovery(self, pending: dict) -> bool:
         """Issue #352: NT-execution-backed entry-only recovery for CT-lag misses.
 
@@ -20372,6 +20597,11 @@ class StrategyExecutor:
                         "live_order_id=%s — native position timestamped; exit proof follows",
                         strategy.id, pending.get("order_db_id"),
                     )
+                elif not post_session_ct_pos and await self._release_native_rejected_entry(pending):
+                    # #2113: broker flat and the accepted entry is durably,
+                    # natively Rejected with zero fill evidence.
+                    resolved.append(pending)
+                    continue
                 else:
                     log.critical(
                         "post_session_pending_entry_unresolved: strategy_id=%d "
@@ -20605,6 +20835,11 @@ class StrategyExecutor:
                             recovered_entry_only = self._try_nt_entry_only_recovery(pending)
                             if recovered_entry_only:
                                 self._consecutive_failures[strategy.id] = 0
+                                resolved.append(pending)
+                            elif late_pos is None and await self._release_native_rejected_entry(pending):
+                                # #2113: durable native NT rejection with zero
+                                # fill evidence on a broker-flat seat — the same
+                                # terminal outcome as a synchronous CT Rejected.
                                 resolved.append(pending)
                             else:
                                 # No combination of eventually-consistent CrossTrade
