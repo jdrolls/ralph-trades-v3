@@ -688,3 +688,15 @@ async def test_cancelled_during_stagger_returns_the_send_slot() -> None:
 
     assert slot._held is False
     await asyncio.wait_for(semaphore.acquire(), timeout=0.5)  # permit not leaked
+
+
+def test_verify_deadline_exceeds_fleet_rate_limited_verify_queue() -> None:
+    """2026-10-08 regression: a 25s verify budget expired on all 16 seats while
+    their verify reads were merely queued behind the 1 req/s client limiter,
+    falsely quarantining every filled close. The budget must cover a 50-seat
+    fleet doing ~5 verify reads each through that limiter."""
+    from src.crosstrade.client import MAX_REQUESTS_PER_MINUTE
+
+    seats, reads_per_seat = 50, 5
+    queued_s = seats * reads_per_seat * (60.0 / MAX_REQUESTS_PER_MINUTE)
+    assert ex_mod._FLATTEN_VERIFY_SESSION_DEADLINE_SECONDS > queued_s
