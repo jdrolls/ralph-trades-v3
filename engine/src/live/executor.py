@@ -19939,6 +19939,20 @@ class StrategyExecutor:
             "native_rejection_quarantine_released: strategy_id=%d live_order_id=%s native_order_id=%s",
             strategy.id, order_db_id, native_order_id,
         )
+        # A native rejection is a broker rejection: count it toward the same
+        # 3-strike failure pause as the synchronous Rejected path so a seat
+        # whose NT feed is dead cannot loop fire → reject → release unbounded.
+        import time as _time
+        count = self._consecutive_failures.get(strategy.id, 0) + 1
+        self._consecutive_failures[strategy.id] = count
+        if count >= 3:
+            pause_until = _time.time() + 1800
+            self._failure_pause_until[strategy.id] = pause_until
+            self._failure_recovery_until[strategy.id] = pause_until + 60
+            log.warning(
+                "failure_pause_activated: strategy_id=%d source=native_rejection failures=%d paused_until=%s",
+                strategy.id, count, datetime.utcfromtimestamp(pause_until).strftime("%H:%M:%S"),
+            )
         return True
 
     def _try_nt_entry_only_recovery(self, pending: dict) -> bool:

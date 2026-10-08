@@ -588,6 +588,9 @@ class _ReleaseHarness:
 
     def __init__(self):
         self.cleared = []
+        self._consecutive_failures = {}
+        self._failure_pause_until = {}
+        self._failure_recovery_until = {}
 
     def _clear_orphan_state(self, strategy):
         self.cleared.append(strategy.id)
@@ -625,6 +628,21 @@ def test_native_proven_rejection_releases_quarantine(monkeypatch, caplog):
         f"native_rejection_quarantine_released: strategy_id=60 live_order_id=25410 "
         f"native_order_id={NATIVE_ID}" in caplog.text
     )
+
+
+def test_native_rejection_release_counts_toward_three_strike_failure_pause(monkeypatch):
+    """A dead NT feed must not loop fire -> native reject -> release unbounded."""
+    harness = _ReleaseHarness()
+    monkeypatch.setattr(ex_mod, "get_db", lambda: _ScriptedDB([[_rejected_identity()], [_evidence()]] * 3))
+    method = ex_mod.StrategyExecutor._release_native_rejected_entry.__get__(harness, type(harness))
+    for attempt in range(1, 4):
+        strategy = _Strategy()
+        assert method(_pending(strategy)) is True
+        assert harness._consecutive_failures[60] == attempt
+        if attempt < 3:
+            assert 60 not in harness._failure_pause_until
+    assert harness._failure_pause_until[60] > 0
+    assert harness._failure_recovery_until[60] == harness._failure_pause_until[60] + 60
 
 
 @pytest.mark.parametrize("evidence", [
