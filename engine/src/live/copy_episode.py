@@ -19,7 +19,31 @@ from sqlalchemy import text
 
 log = logging.getLogger(__name__)
 
-EpisodeState = Literal["open", "copy_pass", "follower_missed_roundtrip", "follower_early_exit"]
+EpisodeState = Literal[
+    "open", "copy_pass", "follower_missed_roundtrip", "follower_early_exit", "follower_late_exit",
+    "follower_exit_unconfirmed",
+]
+
+# Terminal episode evidence is immutable once any of these is reached.
+TERMINAL_STATES: frozenset[str] = frozenset({
+    "copy_pass", "follower_missed_roundtrip", "follower_early_exit", "follower_late_exit",
+    "follower_exit_unconfirmed",
+})
+# Copy-fidelity failures: page the operator and (when enabled) halt the route.
+INCIDENT_STATES: frozenset[str] = frozenset({
+    "follower_missed_roundtrip", "follower_early_exit", "follower_late_exit",
+})
+# #2141: the follower was observed still holding the copied leg materially
+# after the source leg closed (e.g. its copied stop was rejected).
+LATE_EXIT_CLASSIFICATION = "follower_open_after_source_exit"
+# #2141: a newer source trade opened before the follower exit of this episode
+# was corroborated and without proof it was late. Non-pass, non-paging
+# telemetry: the copy outcome is inconclusive.
+UNCONFIRMED_EXIT_CLASSIFICATION = "superseded_before_follower_exit_confirmed"
+
+
+def _sign(value: int) -> int:
+    return (value > 0) - (value < 0)
 
 
 @dataclass(frozen=True)
@@ -93,6 +117,16 @@ class CopyEpisode:
     pending_source_exit_at: datetime | None = None
     pending_follower_exit_at: datetime | None = None
     pending_follower_exit_id: str | None = None
+    # #2141: first follower-flat read at/after the source exit that is not yet
+    # confirmed by a second flat read or a follower exit execution. A broker
+    # reconnect can report a transient flat position.
+    pending_follower_flat_at: datetime | None = None
+    pending_follower_flat_id: str | None = None
+    # Latest observation proving the follower still held the copied leg after
+    # the source exit, and the most recent flat read a later open read disproved.
+    follower_open_after_source_exit_at: datetime | None = None
+    disproved_follower_flat_at: datetime | None = None
+    follower_flat_confirmation: str | None = None
     state: EpisodeState = "open"
     causal_classification: str | None = None
     observations: list[dict[str, Any]] = field(default_factory=list)
@@ -113,6 +147,11 @@ class CopyEpisode:
             "pending_source_exit_at": _iso(self.pending_source_exit_at),
             "pending_follower_exit_at": _iso(self.pending_follower_exit_at),
             "pending_follower_exit_id": self.pending_follower_exit_id,
+            "pending_follower_flat_at": _iso(self.pending_follower_flat_at),
+            "pending_follower_flat_id": self.pending_follower_flat_id,
+            "follower_open_after_source_exit_at": _iso(self.follower_open_after_source_exit_at),
+            "disproved_follower_flat_at": _iso(self.disproved_follower_flat_at),
+            "follower_flat_confirmation": self.follower_flat_confirmation,
             "observations": self.observations[-32:],
         }
 
@@ -149,13 +188,25 @@ class CopyEpisodeTracker:
         self,
         *,
         exit_debounce: timedelta = timedelta(seconds=5),
+        late_exit_tolerance: timedelta = timedelta(seconds=120),
+        follower_flat_confirm: timedelta = timedelta(seconds=30),
         persist: Callable[[CopyEpisode], bool] | None = None,
         persist_halt: Callable[[CopyRoute, CopyEpisode], bool] | None = None,
         record_containment: Callable[[str, str, CopyRoute, dict[str, Any], dict[str, Any]], Any] | None = None,
     ) -> None:
         if exit_debounce.total_seconds() < 0:
             raise ValueError("exit_debounce must be non-negative")
+        if late_exit_tolerance.total_seconds() < 0:
+            raise ValueError("late_exit_tolerance must be non-negative")
+        if follower_flat_confirm.total_seconds() < 0:
+            raise ValueError("follower_flat_confirm must be non-negative")
         self.exit_debounce = exit_debounce
+        # A follower proven open longer than this after the source exit is a
+        # late exit, not copier lag.
+        self.late_exit_tolerance = late_exit_tolerance
+        # Minimum span between two consecutive follower-flat reads at/after
+        # the source exit before the first one is accepted as the exit.
+        self.follower_flat_confirm = follower_flat_confirm
         self._persist = persist or (lambda _episode: True)
         self._persist_halt = persist_halt or (lambda _route, _episode: True)
         self._record_containment = record_containment
@@ -173,6 +224,7 @@ class CopyEpisodeTracker:
         # containment signal.  They must remain effective when #1659 is still
         # observe-only, because the follower may be liquidation-only.
         self._rejected_entry_halted_routes: set[CopyRouteKey] = set()
+        self._superseded_incidents: list[CopyEpisode] = []
 
     @property
     def halted_routes(self) -> frozenset[CopyRouteKey]:
@@ -328,6 +380,10 @@ class CopyEpisodeTracker:
         if episode is None:
             if source_position == 0:
                 return None
+            self._supersede_older_episodes(
+                route, at=at, source_position=source_position,
+                follower_position=follower_position, halt_enabled=halt_enabled,
+            )
             episode = CopyEpisode(
                 route=route,
                 source_entry_at=at,
@@ -350,7 +406,7 @@ class CopyEpisodeTracker:
 
         # A duplicate observation of a terminal source trade must not reopen,
         # backdate, or otherwise rewrite its proven outcome.
-        if episode.state in ("follower_missed_roundtrip", "follower_early_exit", "copy_pass"):
+        if episode.state in TERMINAL_STATES:
             return episode
 
         prior_state = episode.state
@@ -363,6 +419,11 @@ class CopyEpisodeTracker:
             # A source reopen disproves an unterminalized flat read.  Do not
             # retain its provisional exit evidence: the next real source exit
             # must carry its own timestamp and native identity into the audit.
+            # Follower evidence measured against that provisional exit is
+            # equally provisional.
+            episode.pending_follower_flat_at = None
+            episode.pending_follower_flat_id = None
+            episode.follower_open_after_source_exit_at = None
             episode.pending_source_exit_at = None
             episode.source_exit_at = None
             episode.source_exit_id = None
@@ -466,11 +527,26 @@ class CopyEpisodeTracker:
                 episode.causal_classification = "follower_exited_while_source_open_then_reversed"
                 self._arm_halt(episode, route, halt_enabled)
                 return episode
+            # #2141: the follower still holds the copied leg after the source
+            # exit. Any flat read since the source exit is disproved (e.g. a
+            # broker reconnect briefly reported the follower flat).
+            if episode.pending_follower_flat_at is not None:
+                episode.disproved_follower_flat_at = episode.pending_follower_flat_at
+                episode.pending_follower_flat_at = None
+                episode.pending_follower_flat_id = None
+            episode.follower_open_after_source_exit_at = at
             episode.follower_window_end = at
+            if self._follower_open_past_tolerance(episode):
+                episode.state = "follower_late_exit"
+                episode.causal_classification = LATE_EXIT_CLASSIFICATION
+                self._arm_halt(episode, route, halt_enabled)
+                return episode
             self._save(episode)
             return episode
         if episode.follower_entry_at is not None:
             if episode.pending_follower_exit_at is not None:
+                # The follower already read flat while the source was open, so
+                # this flat read is the second consecutive one.
                 episode.follower_exit_at = episode.pending_follower_exit_at
                 episode.follower_exit_id = follower_order_id
                 gap = episode.source_exit_at - episode.follower_exit_at
@@ -480,10 +556,40 @@ class CopyEpisodeTracker:
                     episode.causal_classification = "follower_exited_while_source_open"
                     self._arm_halt(episode, route, halt_enabled)
                     return episode
-            else:
-                episode.follower_exit_at = at
+                episode.follower_flat_confirmation = "consecutive_flat_reads"
+            elif follower_order_id:
+                # A follower exit execution corroborates a single flat read.
+                episode.follower_exit_at = episode.pending_follower_flat_at or at
                 episode.follower_exit_id = follower_order_id
+                episode.follower_flat_confirmation = "follower_exit_execution"
+            elif episode.pending_follower_flat_at is None:
+                # #2141: one flat follower read is not an exit. Wait for a
+                # second flat read so a broker reconnect blip cannot end the
+                # follower leg.
+                episode.pending_follower_flat_at = at
+                episode.pending_follower_flat_id = follower_order_id
+                episode.follower_window_end = at
+                self._save(episode)
+                return episode
+            elif at - episode.pending_follower_flat_at < self.follower_flat_confirm:
+                # Still inside a plausible reconnect window; keep waiting.
+                episode.follower_window_end = at
+                self._save(episode)
+                return episode
+            else:
+                episode.follower_exit_at = episode.pending_follower_flat_at
+                episode.follower_exit_id = episode.pending_follower_flat_id
+                episode.follower_flat_confirmation = "consecutive_flat_reads"
+            episode.pending_follower_flat_at = None
+            episode.pending_follower_flat_id = None
             episode.follower_window_end = at
+            if self._follower_open_past_tolerance(episode):
+                # Defensive: open-past-tolerance normally terminalizes on the
+                # open read itself, before any confirming flat read arrives.
+                episode.state = "follower_late_exit"
+                episode.causal_classification = LATE_EXIT_CLASSIFICATION
+                self._arm_halt(episode, route, halt_enabled)
+                return episode
             episode.state = "copy_pass"
             episode.causal_classification = "follower_entry_observed"
             self._save(episode)
@@ -531,6 +637,90 @@ class CopyEpisodeTracker:
             if not halt_persisted:
                 self._halt_persistence_failed_routes.add(route.halt_key)
         return episode
+
+    def _follower_open_past_tolerance(self, episode: CopyEpisode) -> bool:
+        """Whether an observation proves the follower open beyond tolerance.
+
+        Measured from the last read that saw the follower open, not from the
+        first flat read: the real follower exit lies somewhere between those
+        two reads, so only the open read proves lateness.
+        """
+        return (
+            episode.source_exit_at is not None
+            and episode.follower_open_after_source_exit_at is not None
+            and episode.follower_open_after_source_exit_at - episode.source_exit_at > self.late_exit_tolerance
+        )
+
+    def take_superseded_incidents(self) -> list[CopyEpisode]:
+        """Return (and clear) older episodes a new source trade terminalized as incidents.
+
+        ``observe`` returns the new trade's episode, so a caller that pages on
+        the returned episode must also page these.
+        """
+        incidents, self._superseded_incidents = self._superseded_incidents, []
+        return incidents
+
+    def _supersede_older_episodes(
+        self, route: CopyRoute, *, at: datetime, source_position: int, follower_position: int,
+        halt_enabled: bool,
+    ) -> None:
+        """Finalize older post-source-exit episodes when a new source trade opens.
+
+        The executor routes observations to the newest source trade once one
+        opens, so an older episode on the same exact route that is still
+        waiting on its follower leg would never be observed again. The opening
+        observation of the new trade is that episode's last follower evidence.
+        A pass needs corroborated exit evidence; supersession alone is not.
+        """
+        for other in list(self._episodes.values()):
+            if (
+                other.route == route or other.state != "open"
+                or other.route.halt_key != route.halt_key
+                or other.source_exit_at is None
+                or other.follower_entry_at is None
+            ):
+                continue
+            self._record(other, at, source_position, follower_position)
+            other.follower_window_end = at
+            other.follower_flat_confirmation = "superseded_by_next_source_trade"
+            old_side = _sign(other.follower_entry_position or other.source_entry_position or 0)
+            follower_side = _sign(follower_position)
+            if follower_position == 0:
+                if (
+                    other.pending_follower_flat_at is not None
+                    and at - other.pending_follower_flat_at >= self.follower_flat_confirm
+                ):
+                    # Second consecutive flat read spanning the confirmation
+                    # window: the same corroboration as the normal path.
+                    other.follower_exit_at = other.pending_follower_flat_at
+                    other.follower_exit_id = other.pending_follower_flat_id
+                    other.pending_follower_flat_at = None
+                    other.pending_follower_flat_id = None
+                    other.follower_flat_confirmation = "consecutive_flat_reads"
+                    other.state = "copy_pass"
+                    other.causal_classification = "follower_entry_observed"
+                    self._save(other)
+                    continue
+            elif follower_side == old_side and (
+                _sign(source_position) != old_side or abs(follower_position) > abs(source_position)
+            ):
+                # The new source trade cannot explain this follower position:
+                # the follower still holds the old copied leg.
+                if other.pending_follower_flat_at is not None:
+                    other.disproved_follower_flat_at = other.pending_follower_flat_at
+                    other.pending_follower_flat_at = None
+                    other.pending_follower_flat_id = None
+                other.follower_open_after_source_exit_at = at
+                if self._follower_open_past_tolerance(other):
+                    other.state = "follower_late_exit"
+                    other.causal_classification = LATE_EXIT_CLASSIFICATION
+                    self._arm_halt(other, other.route, halt_enabled)
+                    self._superseded_incidents.append(other)
+                    continue
+            # No corroborated follower exit and no proof of a late exit.
+            other.state = "follower_exit_unconfirmed"
+            other.causal_classification = UNCONFIRMED_EXIT_CLASSIFICATION
+            self._save(other)
 
     def _arm_halt(self, episode: CopyEpisode, route: CopyRoute, halt_enabled: bool) -> None:
         """Terminalize containment while keeping audit/alert failures isolated."""
@@ -586,7 +776,7 @@ async def notify_missed_roundtrip(
     to the supplied money-path audit seams.  Audit/notification failures never
     change the already-local containment state.
     """
-    if episode.state not in ("follower_missed_roundtrip", "follower_early_exit"):
+    if episode.state not in INCIDENT_STATES:
         return False
 
     alert_type = episode.state
@@ -874,6 +1064,11 @@ def load_open_copy_episodes(
                 pending_source_exit_at=parse_time(evidence.get("pending_source_exit_at")),
                 pending_follower_exit_at=parse_time(evidence.get("pending_follower_exit_at")),
                 pending_follower_exit_id=evidence.get("pending_follower_exit_id"),
+                pending_follower_flat_at=parse_time(evidence.get("pending_follower_flat_at")),
+                pending_follower_flat_id=evidence.get("pending_follower_flat_id"),
+                follower_open_after_source_exit_at=parse_time(evidence.get("follower_open_after_source_exit_at")),
+                disproved_follower_flat_at=parse_time(evidence.get("disproved_follower_flat_at")),
+                follower_flat_confirmation=evidence.get("follower_flat_confirmation"),
             ))
         return episodes
     except Exception as exc:
