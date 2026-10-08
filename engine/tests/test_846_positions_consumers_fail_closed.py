@@ -156,6 +156,10 @@ class _PendingHarness:
         self._entry_only_calls += 1
         return False
 
+    def _release_native_rejected_entry(self, pending):
+        # #2113: no durable native rejection in these fixtures.
+        return False
+
     def _mark_order_discarded(self, order_db_id):
         self.discarded_ids.append(order_db_id)
 

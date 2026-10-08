@@ -197,6 +197,10 @@ class _PendingHarness:
     def _try_nt_entry_only_recovery(self, pending):
         return False
 
+    def _release_native_rejected_entry(self, pending):
+        # #2113: no durable native rejection in these fixtures.
+        return False
+
     def _pending_entry_open_position_match(self, pending):
         # `_book_exact_entry` stands in for a successful exact source/native
         # booker, so only its deliberately attributed fixture can authorize the
