@@ -6079,6 +6079,16 @@ def detect_price_frame_divergence(
     }
 
 
+# Source executions the live reconciler has never classified. Since #2049 the
+# reconciler deliberately leaves an executor-issued exit (EOD flatten, market
+# close) pending forever when the fill carries a native order ID but no saved
+# bracket identity, so those exits never become matched_* rows. The loader tags
+# them with this label so they can serve ONLY as unlinked time-window fallback
+# legs — they never carry matched_position_id, so the exact-link path cannot
+# select them (#2092).
+COPY_TRADE_UNRECONCILED_SOURCE_CLASSIFICATION = "unreconciled"
+
+
 def _copy_trade_source_fill_classification(fill: dict) -> bool:
     classification = str(fill.get("classification") or "").lower()
     return (
@@ -6087,6 +6097,10 @@ def _copy_trade_source_fill_classification(fill: dict) -> bool:
         or (
             classification == "partial_fill"
             and _copy_trade_fill_matched_position_id(fill) is not None
+        )
+        or (
+            classification == COPY_TRADE_UNRECONCILED_SOURCE_CLASSIFICATION
+            and _copy_trade_fill_matched_position_id(fill) is None
         )
     )
 
@@ -7400,7 +7414,13 @@ def load_copy_trade_parity_records(db, target_date: date) -> list[dict]:
     source_fill_rows = []
     if source_accounts:
         source_fill_stmt = text("""
-            SELECT account, instrument, side, quantity, price, nt_time, classification, matched_position_id
+            SELECT account, instrument, side, quantity, price, nt_time,
+                   CASE
+                       WHEN classification IS NULL AND reconciled_at IS NULL
+                           THEN :unreconciled
+                       ELSE classification
+                   END AS classification,
+                   matched_position_id
             FROM nt_executions
             WHERE account IN :accounts
               AND nt_time >= :start
@@ -7412,11 +7432,19 @@ def load_copy_trade_parity_records(db, target_date: date) -> list[dict]:
                         classification = 'partial_fill'
                         AND matched_position_id IS NOT NULL
                     )
+                    -- #2092: executor-issued exits the reconciler leaves
+                    -- pending (ambiguous_entry since #2049). Fallback-only.
+                    OR (
+                        classification IS NULL
+                        AND reconciled_at IS NULL
+                        AND matched_position_id IS NULL
+                    )
                   )
             ORDER BY account, instrument, nt_time
         """).bindparams(bindparam("accounts", expanding=True))
         source_fill_rows = db.execute(source_fill_stmt, {
             "accounts": source_accounts,
+            "unreconciled": COPY_TRADE_UNRECONCILED_SOURCE_CLASSIFICATION,
             "start": fill_start,
             "end_dt": fill_end,
         }).fetchall()
