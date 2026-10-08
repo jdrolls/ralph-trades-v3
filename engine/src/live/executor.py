@@ -557,11 +557,16 @@ _SESSION_FLATTEN_PREFLIGHT_RETRY_CAP_SECONDS = 30.0
 _FLATTEN_VERIFY_READ_RETRY_DELAYS_SECONDS = (2.0, 4.0, 8.0)
 _FLATTEN_VERIFY_READ_RETRY_JITTER_FRACTION = 0.25
 # #2106: wall-clock budget for the whole session-close verify phase after the
-# post-send settle sleep (reads, re-reads and their backoff). A read stuck
-# behind the client rate limiter cannot hold the seat open past it; expiry
-# falls through to the existing failure path (ORPHANED + quarantine + page),
-# still without resending the close.
-_FLATTEN_VERIFY_SESSION_DEADLINE_SECONDS = 25.0
+# post-send settle sleep (reads, re-reads and their backoff). Expiry falls
+# through to the existing failure path (ORPHANED + quarantine + page), still
+# without resending the close. The budget MUST exceed the time verify reads
+# spend queued behind the CrossTrade client rate limiter (1 req/s, shared by
+# every seat): the send slot is released before verify, so all seats verify
+# concurrently and ~5 reads/seat queue fleet-wide. The original 25s budget
+# expired on all 16 seats at the 2026-10-08 close while every close had in
+# fact filled, falsely quarantining them. 300s covers 50 seats x 5 reads at
+# 1 req/s with headroom; it bounds only a genuinely hung verify.
+_FLATTEN_VERIFY_SESSION_DEADLINE_SECONDS = 300.0
 # Filter to real exception classes: some test modules replace
 # src.crosstrade.client with a MagicMock, and a non-class in an ``except``
 # tuple raises TypeError at match time instead of catching anything.
