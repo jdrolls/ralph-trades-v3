@@ -8,7 +8,7 @@ import os
 from typing import Literal
 
 from pydantic_settings import BaseSettings
-from pydantic import Field
+from pydantic import Field, field_validator
 from functools import lru_cache
 
 
@@ -552,6 +552,23 @@ class Settings(BaseSettings):
             "with a warning); a non-numeric/non-finite value falls back to 10"
         ),
     )
+
+    @field_validator("ralph_ibkr_bar_final_grace_seconds", mode="before")
+    @classmethod
+    def _grace_seconds_fail_safe(cls, value):
+        """#2112: a garbage env value must never stop Settings construction
+        (that would keep the executor from starting). Anything that does not
+        parse to a finite float becomes the 10s default; range clamping stays
+        in the feed reader (``ibkr_feed._bar_final_grace_seconds``)."""
+        import math
+
+        if isinstance(value, bool):
+            return 10.0
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return 10.0
+        return parsed if math.isfinite(parsed) else 10.0
 
     # #1591: canonical IBKR health is a fail-closed NEW-ENTRY predicate. The
     # executor persists the maintenance latch and must observe this many wholly

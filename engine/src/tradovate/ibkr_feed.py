@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 # Unpatchable alias for isinstance checks: tests patch the module-level
 # ``datetime`` name with a MagicMock to pin the clock.
 from datetime import datetime as _DATETIME_CLS
+from datetime import date as _date_cls
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -207,6 +208,14 @@ def _drop_provisional_trailing_bar(bars: list[dict], now_utc: datetime) -> list[
     if (now_utc - last_ts).total_seconds() < final_after_s:
         return bars[:-1]
     return bars
+
+
+def _strict_float(value) -> float:
+    """Float from a real number only (int/float/numpy number); strings, bools
+    and None raise — a broker field must not be coerced from text."""
+    if isinstance(value, bool) or isinstance(value, (str, bytes)) or value is None:
+        raise TypeError(f"non-numeric field {type(value).__name__}")
+    return float(value)
 
 
 def _valid_bar_ts(ts) -> Optional[datetime]:
@@ -685,14 +694,26 @@ class IBKRFeed:
         carried IBKR's values verbatim; the audit writer still rejects them).
         """
         try:
+            # #2112 r2: gate the ORIGINAL broker type before _bar_to_dict's
+            # permissive pd.Timestamp() coercion (which would turn a bare
+            # int/float epoch or an arbitrary string into a plausible-looking
+            # timestamp). ib_async yields datetime (intraday) or date (daily
+            # bars); pd.Timestamp is a datetime subclass.
+            raw_ts = getattr(bar, "date", None)
+            if not isinstance(raw_ts, (_DATETIME_CLS, _date_cls)) or isinstance(raw_ts, bool):
+                raise ValueError(f"unsupported timestamp type {type(raw_ts).__name__}")
             d = self._bar_to_dict(bar)
             ts = _valid_bar_ts(d.get("timestamp"))
             if ts is None:
                 raise ValueError(f"invalid timestamp {d.get('timestamp')!r}")
-            o, h, l, c = (float(d[k]) for k in ("open", "high", "low", "close"))
+            o, h, l, c = (_strict_float(getattr(bar, k)) for k in ("open", "high", "low", "close"))
             if "nonfinite_ohlc" in self._live_bar_violations(o, h, l, c, 0):
                 raise ValueError(f"nonfinite ohlc o={o} h={h} l={l} c={c}")
-            d["timestamp"] = ts
+            vol = _strict_float(getattr(bar, "volume"))
+            if not math.isfinite(vol):
+                raise ValueError(f"nonfinite volume {vol}")
+            # Store the VALIDATED numeric values, never the broker's originals.
+            d.update(timestamp=ts, open=o, high=h, low=l, close=c, volume=int(vol))
             return d
         except Exception as e:  # noqa: BLE001 — any malformed shape is skipped
             self._warn_malformed_bar(instrument_id, context, e)
@@ -712,6 +733,43 @@ class IBKRFeed:
             "suppressed_since_last=%d",
             instrument_id, context, err, suppressed,
         )
+
+    def _drop_rejected_completed_minute(
+        self, instrument_id: str, buf: list, raw_bar, current_ts: Optional[datetime]
+    ) -> None:
+        """Remove buffered copies of a minute whose final bar failed validation.
+
+        The minute is named from the raw broker timestamp when that is a real
+        datetime/date. If the timestamp itself is unusable, the minute cannot
+        be named; then the newest buffered bar is removed iff it is older than
+        the incoming successor — exactly the bar the successor would otherwise
+        promote to final (fail closed). Searches back like the write-back does
+        and never reorders.
+        """
+        raw_ts = getattr(raw_bar, "date", None)
+        minute = None
+        if isinstance(raw_ts, (_DATETIME_CLS, _date_cls)) and not isinstance(raw_ts, bool):
+            try:
+                minute = _valid_bar_ts(pd.Timestamp(raw_ts))
+            except Exception:  # noqa: BLE001
+                minute = None
+        removed = 0
+        if minute is None:
+            last_ts = _bar_ts(buf[-1]) if buf else None
+            if last_ts is not None and (current_ts is None or last_ts < current_ts):
+                minute = last_ts
+                buf.pop()
+                removed = 1
+        else:
+            for i in range(len(buf) - 1, max(len(buf) - 16, -1), -1):
+                if _bar_ts(buf[i]) == minute:
+                    del buf[i]
+                    removed += 1
+        if removed:
+            log.warning(
+                "ibkr_rejected_completed_bar_removed: instrument=%s minute=%s removed=%d",
+                instrument_id, minute, removed,
+            )
 
     def _append_bar(self, instrument_id: str, bar_dict: dict) -> list:
         """Append to the instrument buffer and enforce MAX_BARS_PER_INSTRUMENT.
@@ -804,6 +862,15 @@ class IBKRFeed:
             # Write it back BEFORE appending the successor so the buffer holds
             # final values for every completed bar — that is what makes
             # "has a successor" a valid finality proof in get_bars().
+            if completed_dict is None and len(bars) >= 2:
+                # #2112 r2: IBKR's final value for this minute was rejected.
+                # The buffered copy is provisional; appending the successor
+                # would promote it to "final". Remove it so the minute is a
+                # gap the #578/#1685 coverage logic treats as incomplete.
+                self._drop_rejected_completed_minute(
+                    instrument_id, buf, bars[-2],
+                    current_bar_dict["timestamp"] if current_bar_dict else None,
+                )
             if completed_dict is not None:
                 completed_ts = completed_dict["timestamp"]
                 last_ts = _bar_ts(buf[-1]) if buf else None

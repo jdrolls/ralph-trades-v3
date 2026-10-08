@@ -558,10 +558,14 @@ def test_grace_clamp_warns_once_per_value(caplog):
 _BAD_BARS = [
     ("none_ts", SimpleNamespace(date=None, open=1.0, high=1.5, low=0.5, close=1.0, volume=1)),
     ("nat_ts", SimpleNamespace(date=pd.NaT, open=1.0, high=1.5, low=0.5, close=1.0, volume=1)),
-    ("str_ts", SimpleNamespace(date="garbage", open=1.0, high=1.5, low=0.5, close=1.0, volume=1)),
-    ("nan_close", _ib_bar(_T15, float("nan"))),
-    ("inf_high", SimpleNamespace(date=_T15, open=1.0, high=float("inf"), low=0.5, close=1.0, volume=1)),
-    ("none_open", SimpleNamespace(date=_T15, open=None, high=1.5, low=0.5, close=1.0, volume=1)),
+    ("str_ts", SimpleNamespace(date="2026-10-01 17:14", open=1.0, high=1.5, low=0.5, close=1.0, volume=1)),
+    ("int_epoch_ts", SimpleNamespace(date=1790874840, open=1.0, high=1.5, low=0.5, close=1.0, volume=1)),
+    ("float_epoch_ts", SimpleNamespace(date=1790874840.0, open=1.0, high=1.5, low=0.5, close=1.0, volume=1)),
+    ("nan_close", _ib_bar(_T14, float("nan"))),
+    ("inf_high", SimpleNamespace(date=_T14, open=1.0, high=float("inf"), low=0.5, close=1.0, volume=1)),
+    ("none_open", SimpleNamespace(date=_T14, open=None, high=1.5, low=0.5, close=1.0, volume=1)),
+    ("str_close", SimpleNamespace(date=_T14, open=1.0, high=1.5, low=0.5, close="1.0", volume=1)),
+    ("nan_volume", SimpleNamespace(date=_T14, open=1.0, high=1.5, low=0.5, close=1.0, volume=float("nan"))),
 ]
 
 
@@ -575,12 +579,13 @@ def test_malformed_intrabar_update_is_skipped(label, bad):
 
 @pytest.mark.parametrize("label,bad", _BAD_BARS, ids=[b[0] for b in _BAD_BARS])
 def test_malformed_completed_bar_skipped_valid_current_kept(label, bad):
-    feed = _feed("GC.v.0", [_bar(_T13, 4201.0), _bar(_T14, 4201.4)])
+    """#2112 r2: the rejected completed minute's provisional copy (17:14 4201.6)
+    is REMOVED — never promoted to final by the 17:15 successor."""
+    feed = _feed("GC.v.0", [_bar(_T13, 4201.0), _bar(_T14, 4201.6)])
     with patch.object(feed, "_record_live_bars") as record:
         feed._on_bar_update("GC.v.0", [bad, _ib_bar(_T15, 4201.5)], has_new_bar=True)
     buf = feed._bars["GC.v.0"]
-    assert [b["timestamp"] for b in buf] == [_T13, _T14, _T15]
-    assert buf[1]["close"] == 4201.4
+    assert [b["timestamp"] for b in buf] == [_T13, _T15]
     record.assert_not_called()
     assert "GC.v.0" in feed._last_bar_update  # valid current bar = fresh
 
@@ -667,3 +672,105 @@ def test_completed_and_current_appends_are_trimmed():
         )
     buf = feed._bars["GC.v.0"]
     assert len(buf) == cap and buf[-2]["close"] == 3.5
+
+
+# --------------------------------------------------------------------------
+# #2112 security round 2
+# --------------------------------------------------------------------------
+
+
+def test_rejected_final_bar_never_promotes_provisional_value():
+    """T provisional 1.6; completed T arrives with NaN close plus valid T+1.
+    At T+65s get_bars must not return the provisional 1.6 for T."""
+    feed = _feed("GC.v.0", [_bar(_T13, 1.0), _bar(_T14, 1.6)])
+    with patch.object(feed, "_record_live_bars"):
+        feed._on_bar_update(
+            "GC.v.0", [_ib_bar(_T14, float("nan")), _ib_bar(_T15, 1.7)], has_new_bar=True
+        )
+    with _clock(_T15 + timedelta(seconds=5)):  # T+65s
+        df = feed.get_bars("GC.v.0", limit=10)
+    assert pd.Timestamp(_T14) not in df.index
+    assert 1.6 not in set(df["Close"])
+
+
+def test_rejected_completed_unnamed_minute_keeps_bar_newer_than_successor():
+    """Unnameable completed minute: only a bar OLDER than the successor is
+    removed; the successor's own minute is never dropped."""
+    feed = _feed("GC.v.0", [_bar(_T13, 1.0), _bar(_T15, 1.6)])
+    with patch.object(feed, "_record_live_bars"):
+        feed._on_bar_update(
+            "GC.v.0", [_BAD_BARS[0][1], _ib_bar(_T15, 1.7)], has_new_bar=True
+        )
+    buf = feed._bars["GC.v.0"]
+    assert [b["timestamp"] for b in buf] == [_T13, _T15]
+    assert buf[-1]["close"] == 1.7
+
+
+def test_validated_numeric_values_are_stored_not_originals():
+    import numpy as np
+
+    bar = SimpleNamespace(date=_T14, open=np.float64(1.0), high=2, low=np.float32(0.5),
+                          close=1.5, volume=np.int64(7))
+    feed = _feed("GC.v.0", [])
+    feed._on_bar_update("GC.v.0", [bar], has_new_bar=False)
+    d = feed._bars["GC.v.0"][-1]
+    assert all(type(d[k]) is float for k in ("open", "high", "low", "close"))
+    assert type(d["volume"]) is int and d["volume"] == 7
+
+
+def test_legit_broker_timestamp_types_accepted():
+    from datetime import date
+    from zoneinfo import ZoneInfo
+
+    feed = _feed("GC.v.0", [])
+    aware = datetime(2026, 10, 1, 12, 14, tzinfo=ZoneInfo("America/Chicago"))
+    feed._on_bar_update("GC.v.0", [_ib_bar(aware, 1.0)], has_new_bar=False)
+    assert feed._bars["GC.v.0"][-1]["timestamp"] == _T14
+    feed._on_bar_update("GC.v.0", [_ib_bar(pd.Timestamp(_T15), 1.0)], has_new_bar=False)
+    assert feed._bars["GC.v.0"][-1]["timestamp"] == _T15
+    feed2 = _feed("GC.v.0", [])
+    feed2._on_bar_update("GC.v.0", [_ib_bar(date(2026, 10, 2), 1.0)], has_new_bar=False)
+    assert feed2._bars["GC.v.0"][-1]["timestamp"] == datetime(2026, 10, 2)
+
+
+def test_executor_does_not_evaluate_bucket_when_final_bar_rejected(_t578):
+    """The removed minute is a gap → #578/#1685 coverage keeps the 16:15
+    bucket incomplete; the watermark stays parked on 16:00."""
+    shift = _shift()
+    fixture = _t578._pl_fixture_1m("2026-06-11 16:29:00", shift=shift)
+    feed = _feed_from_fixture(fixture, provisional_close=1671.0)  # would signal
+    ex = _executor_over(_t578, feed)
+    strategy = _t578._make_strategy()
+    wm0 = pd.Timestamp("2026-06-11 16:00:00") + shift
+    strategy._last_evaluated_bar_time = wm0.to_pydatetime()
+    bar_1629 = fixture.index[-1].to_pydatetime()
+    rejected = _ib_bar(bar_1629, float("nan"))
+    opened = _ib_bar(bar_1629 + timedelta(minutes=1), 1671.0)
+    # Fixture provenance must not paper over the new gap as "known no-trade".
+    attrs = dict(fixture.attrs)
+    attrs["known_no_trade_intervals"] = [
+        iv for iv in attrs.get("known_no_trade_intervals", [])
+        if pd.Timestamp(iv[0]) != pd.Timestamp(bar_1629)
+    ]
+    fixture.attrs = attrs
+    with _keep_fixture_attrs(fixture):
+        with patch.object(feed, "_record_live_bars"):
+            feed._on_bar_update("PL.v.0", [rejected, opened], has_new_bar=True)
+        with _clock(bar_1629 + timedelta(seconds=65)):
+            assert asyncio.run(ex.generate_signal(strategy)) is None
+    assert pd.Timestamp(strategy._last_evaluated_bar_time) == wm0
+
+
+def test_settings_garbage_grace_falls_back_to_default(monkeypatch):
+    from src.config import Settings
+
+    assert Settings(_env_file=None, ralph_ibkr_bar_final_grace_seconds="garbage") \
+        .ralph_ibkr_bar_final_grace_seconds == 10.0
+    assert Settings(_env_file=None, ralph_ibkr_bar_final_grace_seconds="nan") \
+        .ralph_ibkr_bar_final_grace_seconds == 10.0
+    assert Settings(_env_file=None, ralph_ibkr_bar_final_grace_seconds="4.5") \
+        .ralph_ibkr_bar_final_grace_seconds == 4.5
+    monkeypatch.setenv("RALPH_IBKR_BAR_FINAL_GRACE_SECONDS", "not-a-number")
+    assert Settings(_env_file=None).ralph_ibkr_bar_final_grace_seconds == 10.0
+    monkeypatch.setenv("RALPH_IBKR_BAR_FINAL_GRACE_SECONDS", "7")
+    assert Settings(_env_file=None).ralph_ibkr_bar_final_grace_seconds == 7.0
