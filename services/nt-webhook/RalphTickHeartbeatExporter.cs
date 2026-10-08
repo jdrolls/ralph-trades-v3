@@ -71,7 +71,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ── Configuration ──────────────────────────────────────────────────────
         // Bump ADDON_VERSION on every recompile so the deploy step can visually
         // confirm the new DLL loaded (look for the version string in NT Output).
-        private const string ADDON_VERSION = "v2026-10-08-issue2115-feed-self-heal-r2";
+        private const string ADDON_VERSION = "v2026-10-08-issue2115-feed-self-heal-r3";
         private const string AUTH_TOKEN_ENV = "RALPH_NT_WEBHOOK_TOKEN";
         private const bool FEED_SELF_HEAL_ENABLED = true;
         private const string FEED_SELF_HEAL_ENV = "RALPH_NT_FEED_SELF_HEAL";
@@ -89,8 +89,10 @@ namespace NinjaTrader.NinjaScript.AddOns
         private static readonly TimeSpan FRESH_PEER_MAX_AGE = TimeSpan.FromMinutes(2);
         private static readonly TimeSpan FEED_SELF_HEAL_RECONNECT_MIN_INTERVAL = TimeSpan.FromMinutes(30);
         private static readonly TimeSpan FEED_SELF_HEAL_DISCONNECT_TIMEOUT = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan FEED_SELF_HEAL_CONNECT_TIMEOUT = TimeSpan.FromSeconds(60);
+        private static readonly TimeSpan FEED_SELF_HEAL_INEFFECTIVE_CHECK_DELAY = TimeSpan.FromMinutes(5);
         private const int FEED_SELF_HEAL_REQUIRED_EVALUATIONS = 2;
-        private const int FEED_SELF_HEAL_MAX_RECONNECTS_PER_UTC_DAY = 3;
+        private const int FEED_SELF_HEAL_MAX_RECONNECTS_PER_UTC_DAY = 2;
         private static readonly HashSet<string> FEED_SELF_HEAL_PROVIDERS =
             new HashSet<string>(new string[] { "IBKR" }, StringComparer.OrdinalIgnoreCase);
 
@@ -188,7 +190,20 @@ namespace NinjaTrader.NinjaScript.AddOns
             public DateTime ReconnectDayUtc;
             public int ReconnectsToday;
             public bool DailyCapSuppressedLogged;
+            // A successful reconnect must restore the originally dead streams.
+            // Keep this evidence until it is checked five minutes later.
+            public DateTime ReconnectCompletedUtc;
+            public DateTime ReconnectStartedUtc;
+            public HashSet<string> DeadInstrumentsAtReconnect;
+            public DateTime HealsSuppressedUtcDay;
         }
+
+        // SessionIterator is stateful and is therefore used only under this lock.
+        // An iterator failure is discarded; the affected instrument is ineligible
+        // for that watchdog evaluation rather than risking a cross-session heal.
+        private readonly Dictionary<string, SessionIterator> _sessionIterators =
+            new Dictionary<string, SessionIterator>(StringComparer.OrdinalIgnoreCase);
+        private readonly object _sessionIteratorLock = new object();
 
         // Recovery state is accessed from timer and background recovery threads.
         // Never call a NinjaTrader API while this lock is held.
@@ -634,11 +649,12 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ── IBKR dead-subscription self-heal (runs on heartbeat timer) ────────
 
         // Pure decision rule for review: only a green connection with a fresh
-        // same-connection peer may heal. An active-front instrument with no local
-        // arrival is UNKNOWN, not dead or fresh. Of the eligible active fronts
-        // (those with a known arrival), at least three and at least 50% must be
-        // dead for two consecutive evaluations. Calibration (2026-10-08): heals
-        // an 18-of-20 failure, but not a one-instrument grain session break.
+        // same-connection peer may heal. Upstream, eligibleCount/deadCount/freshPeerCount
+        // include only active fronts that were in session at both local now and
+        // now-DEAD_FEED_THRESHOLD; a no-arrival subscription remains UNKNOWN.
+        // Of those in-session eligible fronts, at least three and at least 50%
+        // must be dead for two consecutive evaluations. Calibration (2026-10-08):
+        // heals an 18-of-20 failure, but not a one-instrument grain session break.
         private static bool ShouldSelfHeal(
             DateTime nowUtc,
             DateTime oldestDeadArrivalUtc,
@@ -746,6 +762,43 @@ namespace NinjaTrader.NinjaScript.AddOns
             return instruments;
         }
 
+        // A front is counted only when its own TradingHours says it is in an
+        // intraday session both now and one complete dead-feed window ago. This
+        // excludes holidays, early closes, and session boundaries from dead, fresh,
+        // and denominator evidence. SessionIterator exceptions fail closed and
+        // invalidate the cached iterator so a later evaluation can recreate it.
+        private bool IsInSessionForDeadFeedWindow(FeedInstrumentSnapshot snapshot)
+        {
+            if (snapshot == null || snapshot.Instrument == null ||
+                string.IsNullOrWhiteSpace(snapshot.FullName))
+                return false;
+
+            try
+            {
+                lock (_sessionIteratorLock)
+                {
+                    SessionIterator iterator;
+                    if (!_sessionIterators.TryGetValue(snapshot.FullName, out iterator))
+                    {
+                        iterator = new SessionIterator(
+                            snapshot.Instrument.MasterInstrument.TradingHours);
+                        _sessionIterators[snapshot.FullName] = iterator;
+                    }
+
+                    DateTime nowLocal = DateTime.Now;
+                    return iterator.IsInSession(nowLocal, false, true) &&
+                        iterator.IsInSession(nowLocal - DEAD_FEED_THRESHOLD, false, true);
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (_sessionIteratorLock)
+                    _sessionIterators.Remove(snapshot.FullName);
+                Log($"FEED_SELF_HEAL_SESSION_ELIGIBILITY_FAILED instrument={snapshot.FullName} err={ex.Message}");
+                return false;
+            }
+        }
+
         private static bool IsActiveFrontInstrument(FeedInstrumentSnapshot snapshot)
         {
             try
@@ -806,6 +859,80 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
         }
 
+        // Five minutes after a completed reconnect, fail closed if every front
+        // that was dead when recovery started remains eligible and has produced
+        // no market-data arrival since that reconnect. A changed/closed front
+        // defers this determination rather than converting a session transition
+        // into a false critical incident.
+        private bool SuppressIfReconnectIneffective(
+            FeedConnectionEvidence evidence, string connectionName, string provider, DateTime nowUtc)
+        {
+            DateTime completedUtc = DateTime.MinValue;
+            DateTime reconnectStartedUtc = DateTime.MinValue;
+            HashSet<string> recordedDead = null;
+            lock (_feedSelfHealLock)
+            {
+                FeedSelfHealState state;
+                if (!_feedSelfHealStates.TryGetValue(connectionName, out state) ||
+                    state.ReconnectCompletedUtc == DateTime.MinValue ||
+                    nowUtc - state.ReconnectCompletedUtc < FEED_SELF_HEAL_INEFFECTIVE_CHECK_DELAY)
+                    return false;
+                completedUtc = state.ReconnectCompletedUtc;
+                reconnectStartedUtc = state.ReconnectStartedUtc == DateTime.MinValue
+                    ? completedUtc : state.ReconnectStartedUtc;
+                if (state.DeadInstrumentsAtReconnect != null)
+                    recordedDead = new HashSet<string>(state.DeadInstrumentsAtReconnect,
+                        StringComparer.OrdinalIgnoreCase);
+            }
+
+            if (recordedDead == null || recordedDead.Count == 0)
+                return false;
+
+            var byName = new Dictionary<string, FeedInstrumentSnapshot>(StringComparer.OrdinalIgnoreCase);
+            foreach (FeedInstrumentSnapshot snapshot in evidence.ActiveFrontInstruments)
+                byName[snapshot.FullName] = snapshot;
+
+            bool allStillDead = true;
+            foreach (string fullName in recordedDead)
+            {
+                FeedInstrumentSnapshot snapshot;
+                if (!byName.TryGetValue(fullName, out snapshot) ||
+                    !IsInSessionForDeadFeedWindow(snapshot))
+                {
+                    // Do not judge a changed front or a closed market as an
+                    // ineffective reconnect; keep the check pending.
+                    return false;
+                }
+                // A tick can arrive after Connect has begun but just before it
+                // returns. Count that as recovery evidence even though the five
+                // minute assessment starts at completedUtc.
+                if (snapshot.LastMarketDataArrivalUtc > reconnectStartedUtc)
+                    allStillDead = false;
+            }
+
+            lock (_feedSelfHealLock)
+            {
+                FeedSelfHealState state;
+                if (!_feedSelfHealStates.TryGetValue(connectionName, out state) ||
+                    state.ReconnectCompletedUtc != completedUtc)
+                    return false;
+
+                // Any arrival proves this recovery was not ineffective for the
+                // recorded dead set; it needs no later re-evaluation.
+                state.ReconnectCompletedUtc = DateTime.MinValue;
+                state.ReconnectStartedUtc = DateTime.MinValue;
+                state.DeadInstrumentsAtReconnect = null;
+                if (!allStillDead)
+                    return false;
+
+                state.HealsSuppressedUtcDay = nowUtc.Date;
+                state.ConsecutiveSuspectEvaluations = 0;
+            }
+
+            Log($"FEED_SELF_HEAL_INEFFECTIVE_CRITICAL connection={connectionName} provider={provider} dead=[{string.Join(",", recordedDead)}] reconnect_completed_utc={completedUtc:o}");
+            return true;
+        }
+
         private void EvaluateFeedSelfHealConnection(FeedConnectionEvidence evidence, DateTime nowUtc)
         {
             var dead = new List<string>();
@@ -816,6 +943,9 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             foreach (FeedInstrumentSnapshot instrument in evidence.ActiveFrontInstruments)
             {
+                if (!IsInSessionForDeadFeedWindow(instrument))
+                    continue;
+
                 DateTime arrivalUtc = instrument.LastMarketDataArrivalUtc;
 
                 // A subscription with no observed event has unknown liveness. It
@@ -866,6 +996,12 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
 
             string connectionName = ConnectionName(evidence.Connection);
+            if (SuppressIfReconnectIneffective(evidence, connectionName, evidence.Provider, nowUtc))
+                return;
+
+            // Pass the required count as a hypothetical value to test only this
+            // evaluation's pure evidence predicates; the stateful call below
+            // supplies the actual consecutive count.
             bool currentCondition = ShouldSelfHeal(
                 nowUtc, oldestDeadArrivalUtc, freshestPeerArrivalUtc,
                 connectionConnected, priceConnected, dead.Count, eligibleCount,
@@ -900,6 +1036,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                     state.DailyCapSuppressedLogged = false;
                 }
 
+                if (state.HealsSuppressedUtcDay == todayUtc)
+                {
+                    // FEED_SELF_HEAL_INEFFECTIVE_CRITICAL already recorded why
+                    // this connection is locked out for the UTC day.
+                    return;
+                }
                 if (state.ReconnectsToday >= FEED_SELF_HEAL_MAX_RECONNECTS_PER_UTC_DAY)
                 {
                     if (!state.DailyCapSuppressedLogged)
@@ -929,10 +1071,18 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (!startReconnect)
                 return;
 
+            if (_isTerminating)
+            {
+                CompleteFeedSelfHealAttempt(connectionName);
+                Log($"FEED_SELF_HEAL_ABORTED_TERMINATING connection={connectionName} provider={evidence.Provider} phase=before_start");
+                return;
+            }
+
             Log($"FEED_SELF_HEAL_RECONNECT connection={connectionName} provider={evidence.Provider} dead=[{string.Join(",", dead)}] fresh_peers=[{string.Join(",", freshPeers)}]");
             try
             {
-                Task.Run(() => ReconnectFeedConnection(evidence.Connection, connectionName, evidence.Provider));
+                Task.Run(() => ReconnectFeedConnection(
+                    evidence.Connection, connectionName, evidence.Provider, dead));
             }
             catch (Exception ex)
             {
@@ -941,64 +1091,76 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
         }
 
-        private void ReconnectFeedConnection(Connection connection, string connectionName, string provider)
+        private void ReconnectFeedConnection(
+            Connection connection, string connectionName, string provider, IList<string> deadAtStart)
         {
-            ConnectOptions options = null;
-            bool disconnectCalled = false;
             try
             {
                 if (_isTerminating)
                 {
-                    Log($"FEED_SELF_HEAL_SKIPPED connection={connectionName} provider={provider} reason=addon_terminating_before_disconnect");
+                    Log($"FEED_SELF_HEAL_ABORTED_TERMINATING connection={connectionName} provider={provider} phase=before_disconnect");
                     return;
                 }
 
                 // Capture options before Disconnect: NT may invalidate the live
-                // connection object during teardown.
-                options = connection.Options;
-                disconnectCalled = true;
-                connection.Disconnect();
+                // connection object during teardown. Both mutating connection API
+                // calls themselves are dispatched to NinjaTrader's main thread.
+                ConnectOptions options = connection.Options;
+                if (!TryDisconnectFeedOnMainThread(connection, connectionName, provider))
+                    return;
                 WaitForFeedDisconnect(connection, connectionName, provider);
+
+                if (_isTerminating)
+                {
+                    Log($"FEED_SELF_HEAL_ABORTED_TERMINATING connection={connectionName} provider={provider} phase=after_disconnect");
+                    return;
+                }
+
+                ReconnectAfterDisconnect(options, connectionName, provider, deadAtStart);
             }
             catch (Exception ex)
             {
-                // A Disconnect failure or a Status read failure must not leave a
-                // connection that we asked to disconnect permanently down.
-                Log($"FEED_SELF_HEAL_DISCONNECT_PHASE_FAILED connection={connectionName} provider={provider} err={ex.Message}");
+                Log($"FEED_SELF_HEAL_RECONNECT_FAILED_CRITICAL connection={connectionName} provider={provider} err={ex.Message}");
             }
             finally
             {
-                try
-                {
-                    if (disconnectCalled)
-                        ReconnectAfterDisconnect(options, connectionName, provider);
-                }
-                catch (Exception ex)
-                {
-                    // This is a last-resort boundary around the reconnect path;
-                    // TryConnectFeed already handles Connect failures explicitly.
-                    Log($"FEED_SELF_HEAL_RECONNECT_FAILED_CRITICAL connection={connectionName} err={ex.Message} provider={provider}");
-                }
-                finally
-                {
-                    CompleteFeedSelfHealAttempt(connectionName);
-                }
+                // This is deliberately unconditional: a dispatcher timeout,
+                // termination race, or any unexpected exception must not wedge
+                // the per-connection recovery guard.
+                CompleteFeedSelfHealAttempt(connectionName);
             }
         }
 
-        // Poll only for diagnostic timing. A timeout, Status exception, or addon
-        // termination returns to the caller, which still makes the required
-        // reconnect attempt after Disconnect has been invoked.
+        private bool TryDisconnectFeedOnMainThread(
+            Connection connection, string connectionName, string provider)
+        {
+            try
+            {
+                var operation = NinjaTrader.Core.Globals.MainThreadDispatcher.InvokeAsync(
+                    () => connection.Disconnect());
+                if (!operation.Task.Wait(FEED_SELF_HEAL_DISCONNECT_TIMEOUT))
+                {
+                    Log($"FEED_SELF_HEAL_DISCONNECT_TIMEOUT connection={connectionName} provider={provider} phase=dispatcher");
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log($"FEED_SELF_HEAL_DISCONNECT_PHASE_FAILED connection={connectionName} provider={provider} err={ex.Message}");
+                return false;
+            }
+        }
+
+        // Status reads are diagnostic-only and remain on the background recovery
+        // task. Termination after Disconnect deliberately prevents reconnecting.
         private void WaitForFeedDisconnect(Connection connection, string connectionName, string provider)
         {
             DateTime deadlineUtc = DateTime.UtcNow + FEED_SELF_HEAL_DISCONNECT_TIMEOUT;
             while (true)
             {
                 if (_isTerminating)
-                {
-                    Log($"FEED_SELF_HEAL_DISCONNECT_POLL_STOPPED connection={connectionName} provider={provider} reason=addon_terminating");
                     return;
-                }
 
                 try
                 {
@@ -1013,49 +1175,70 @@ namespace NinjaTrader.NinjaScript.AddOns
 
                 if (DateTime.UtcNow >= deadlineUtc)
                 {
-                    Log($"FEED_SELF_HEAL_DISCONNECT_TIMEOUT connection={connectionName} provider={provider}");
+                    Log($"FEED_SELF_HEAL_DISCONNECT_TIMEOUT connection={connectionName} provider={provider} phase=status_poll");
                     return;
                 }
                 Thread.Sleep(250);
             }
         }
 
-        // A reconnect is mandatory after Disconnect has been called. During normal
-        // operation one failed/null result gets one delayed retry. Termination
-        // cancels only that delay: the first best-effort Connect still happened.
-        private void ReconnectAfterDisconnect(ConnectOptions options, string connectionName, string provider)
+        // There are at most four dispatcher-bound Connect attempts: immediately,
+        // then after termination-cancellable 30s, 60s, and 120s delays.
+        private void ReconnectAfterDisconnect(
+            ConnectOptions options, string connectionName, string provider, IList<string> deadAtStart)
         {
-            Connection reconnected;
-            string firstError;
-            if (TryConnectFeed(options, out reconnected, out firstError))
+            int[] retryDelaysSeconds = new int[] { 0, 30, 60, 120 };
+            string lastError = null;
+            for (int attempt = 0; attempt < retryDelaysSeconds.Length; attempt++)
             {
-                LogFeedSelfHealResult(reconnected, connectionName, provider);
-                return;
+                if (attempt > 0 && !WaitForReconnectRetryDelay(retryDelaysSeconds[attempt]))
+                {
+                    Log($"FEED_SELF_HEAL_ABORTED_TERMINATING connection={connectionName} provider={provider} phase=retry_delay");
+                    return;
+                }
+                if (_isTerminating)
+                {
+                    Log($"FEED_SELF_HEAL_ABORTED_TERMINATING connection={connectionName} provider={provider} phase=before_connect");
+                    return;
+                }
+
+                Connection reconnected;
+                string error;
+                DateTime connectAttemptStartedUtc = DateTime.UtcNow;
+                if (TryConnectFeed(options, connectionName, provider, out reconnected, out error))
+                {
+                    RecordCompletedReconnect(connectionName, deadAtStart, connectAttemptStartedUtc);
+                    LogFeedSelfHealResult(reconnected, connectionName, provider);
+                    return;
+                }
+                lastError = error;
+                Log($"FEED_SELF_HEAL_CONNECT_ATTEMPT_FAILED connection={connectionName} provider={provider} attempt={attempt + 1} err={error}");
             }
 
-            if (!WaitForReconnectRetryDelay())
-            {
-                Log($"FEED_SELF_HEAL_RECONNECT_FAILED_CRITICAL connection={connectionName} err={firstError};retry_cancelled=addon_terminating provider={provider}");
-                return;
-            }
-
-            string retryError;
-            if (TryConnectFeed(options, out reconnected, out retryError))
-            {
-                LogFeedSelfHealResult(reconnected, connectionName, provider);
-                return;
-            }
-
-            Log($"FEED_SELF_HEAL_RECONNECT_FAILED_CRITICAL connection={connectionName} err={firstError};retry_err={retryError} provider={provider}");
+            Log($"FEED_SELF_HEAL_RECONNECT_FAILED_CRITICAL connection={connectionName} provider={provider} attempts=4 err={lastError}");
         }
 
-        private static bool TryConnectFeed(ConnectOptions options, out Connection reconnected, out string error)
+        // Wait for the DispatcherOperation itself; Connection.Connect never runs
+        // from this background recovery task. A 60s dispatcher timeout is a failed
+        // attempt, so the bounded retry loop may continue after its backoff.
+        private bool TryConnectFeed(
+            ConnectOptions options, string connectionName, string provider,
+            out Connection reconnected, out string error)
         {
             reconnected = null;
             error = null;
             try
             {
-                reconnected = Connection.Connect(options);
+                Connection connected = null;
+                var operation = NinjaTrader.Core.Globals.MainThreadDispatcher.InvokeAsync(
+                    () => { connected = Connection.Connect(options); });
+                if (!operation.Task.Wait(FEED_SELF_HEAL_CONNECT_TIMEOUT))
+                {
+                    error = "dispatcher_connect_timeout";
+                    Log($"FEED_SELF_HEAL_CONNECT_TIMEOUT connection={connectionName} provider={provider}");
+                    return false;
+                }
+                reconnected = connected;
                 if (reconnected != null)
                     return true;
                 error = "connect_returned_null";
@@ -1068,9 +1251,9 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
         }
 
-        private bool WaitForReconnectRetryDelay()
+        private bool WaitForReconnectRetryDelay(int seconds)
         {
-            DateTime deadlineUtc = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+            DateTime deadlineUtc = DateTime.UtcNow + TimeSpan.FromSeconds(seconds);
             while (DateTime.UtcNow < deadlineUtc)
             {
                 if (_isTerminating)
@@ -1078,6 +1261,21 @@ namespace NinjaTrader.NinjaScript.AddOns
                 Thread.Sleep(250);
             }
             return !_isTerminating;
+        }
+
+        private void RecordCompletedReconnect(
+            string connectionName, IList<string> deadAtStart, DateTime connectAttemptStartedUtc)
+        {
+            lock (_feedSelfHealLock)
+            {
+                FeedSelfHealState state;
+                if (!_feedSelfHealStates.TryGetValue(connectionName, out state))
+                    return;
+                state.ReconnectCompletedUtc = DateTime.UtcNow;
+                state.ReconnectStartedUtc = connectAttemptStartedUtc;
+                state.DeadInstrumentsAtReconnect = new HashSet<string>(deadAtStart,
+                    StringComparer.OrdinalIgnoreCase);
+            }
         }
 
         private void LogFeedSelfHealResult(Connection reconnected, string connectionName, string provider)
