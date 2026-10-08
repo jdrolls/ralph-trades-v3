@@ -309,11 +309,8 @@ BEGIN
     PERFORM 1 FROM prop_farm_accounts pfa
      WHERE pfa.sim_account_id = v_strategy.sim_account_id
      ORDER BY pfa.id FOR UPDATE;
-    PERFORM 1 FROM firm_contract_limits fcl
-      JOIN prop_farm_accounts pfa ON fcl.firm = lower(pfa.firm)
-                                  AND fcl.account_size = pfa.account_size
-     WHERE pfa.sim_account_id = v_strategy.sim_account_id
-     FOR SHARE OF fcl;
+    -- firm_contract_limits is not row-locked: it is written only by migrations (as postgres);
+    -- the ralph runtime role has SELECT only, so no concurrent runtime writer exists.
     SELECT array_agg(pfa.id ORDER BY pfa.id), MIN(
         CASE WHEN lower(pfa.status) LIKE 'pa%' OR lower(pfa.status) IN ('funded', 'live', 'payout_received')
              THEN fcl.pa_max_contracts ELSE fcl.eval_max_contracts END)
@@ -350,6 +347,18 @@ BEGIN
  IF to_regclass('live_strategies') IS NULL OR to_regclass('prop_farm_accounts') IS NULL OR to_regclass('live_positions') IS NULL THEN
   RAISE EXCEPTION '#2114 refused — required scaling table is missing';
  END IF;
+END $$;
+
+-- Runtime-role access (house pattern, #1963): migrations apply as postgres on ralph-live,
+-- so new objects are postgres-owned; the ralph runtime/operator role must still use them.
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='ralph') THEN
+        GRANT SELECT ON firm_contract_limits TO ralph;
+        GRANT SELECT, INSERT ON live_strategy_scale_events TO ralph;
+        GRANT USAGE ON SEQUENCE live_strategy_scale_events_id_seq TO ralph;
+        GRANT EXECUTE ON FUNCTION scale_live_strategy(INTEGER, NUMERIC, TEXT, TEXT) TO ralph;
+    END IF;
 END $$;
 
 COMMIT;
