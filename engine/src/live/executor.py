@@ -2156,6 +2156,14 @@ class StrategyExecutor:
                     lambda item: self._notify_copy_episode_missed_roundtrip(strategy, item),
                     record_drop=self._record_copy_episode_drop,
                 )
+            # #2141: a new source trade can terminalize an older episode on
+            # this route as an incident; page it like any other.
+            for superseded in tracker.take_superseded_incidents():
+                await notify_missed_roundtrip(
+                    superseded,
+                    lambda item: self._notify_copy_episode_missed_roundtrip(strategy, item),
+                    record_drop=self._record_copy_episode_drop,
+                )
         except Exception as exc:
             log.warning("copy_episode_observation_failed: %s", type(exc).__name__)
 

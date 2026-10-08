@@ -13,14 +13,16 @@ Both 2026-10-08 NG fixtures are replayed from production evidence:
 """
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
+
+import pytest
 
 from src.live.copy_episode import (
     INCIDENT_STATES,
     LATE_EXIT_CLASSIFICATION,
     TERMINAL_STATES,
+    UNCONFIRMED_EXIT_CLASSIFICATION,
     CopyEpisodeTracker,
     CopyRoute,
     load_open_copy_episodes,
@@ -180,7 +182,8 @@ def test_late_exit_tolerance_is_configurable():
     assert episode.follower_exit_at == _ts("2026-10-08T17:49:56.042524Z")
 
 
-def test_late_exit_is_an_incident_that_alerts_and_arms_an_enabled_halt():
+@pytest.mark.asyncio
+async def test_late_exit_is_an_incident_that_alerts_and_arms_an_enabled_halt():
     halts = []
     tracker = _production_tracker(persist_halt=lambda route, episode: halts.append(episode.causal_classification) or True)
     episode, _ = _replay(tracker, APEX_4006, EPISODE_4006, halt_enabled=True)
@@ -192,25 +195,76 @@ def test_late_exit_is_an_incident_that_alerts_and_arms_an_enabled_halt():
 
     notifier = AsyncMock()
     with patch("src.live._alert_dedup.should_fire", AsyncMock(return_value=True)):
-        assert asyncio.run(notify_missed_roundtrip(episode, notifier))
+        assert await notify_missed_roundtrip(episode, notifier)
     notifier.assert_awaited_once_with(episode)
 
 
-def test_new_source_trade_supersedes_unconfirmed_flat_read():
-    tracker = _production_tracker()
-    start = _ts("2026-10-08T14:00:00Z")
-    old = CopyRoute("source", "follower", "NG.v.0", "trade-1")
-    new = CopyRoute("source", "follower", "NG.v.0", "trade-2")
-    tracker.observe(old, source_position=1, follower_position=1, observed_at=start)
-    pending = tracker.observe(old, source_position=0, follower_position=0, observed_at=start + timedelta(minutes=1))
-    assert pending.state == "open" and pending.pending_follower_flat_at is not None
+OLD_TRADE = CopyRoute("source", "follower", "NG.v.0", "trade-1")
+NEW_TRADE = CopyRoute("source", "follower", "NG.v.0", "trade-2")
+START = _ts("2026-10-08T14:00:00Z")
 
-    tracker.observe(new, source_position=1, follower_position=0, observed_at=start + timedelta(minutes=2))
-    superseded = tracker.episode(old)
-    assert superseded.state == "copy_pass"
-    assert superseded.follower_exit_at == start + timedelta(minutes=1)
-    assert superseded.follower_flat_confirmation == "superseded_by_next_source_trade"
-    assert tracker.open_episode_for_route("source", "follower", "NG.v.0").route == new
+
+def _supersede(new_source, new_follower, *, new_at, flat_at=timedelta(minutes=1), **kwargs):
+    """trade-1 +1/+1, unconfirmed 0/0 flat read, then trade-2 opens."""
+    tracker = _production_tracker(**kwargs)
+    tracker.observe(OLD_TRADE, source_position=1, follower_position=1, observed_at=START)
+    pending = tracker.observe(OLD_TRADE, source_position=0, follower_position=0, observed_at=START + flat_at)
+    assert pending.state == "open" and pending.pending_follower_flat_at == START + flat_at
+    tracker.observe(NEW_TRADE, source_position=new_source, follower_position=new_follower,
+                    observed_at=START + new_at, halt_enabled=True)
+    assert tracker.open_episode_for_route("source", "follower", "NG.v.0").route == NEW_TRADE
+    return tracker, tracker.episode(OLD_TRADE)
+
+
+def test_sol_probe_supersession_cannot_launder_late_exit_into_pass():
+    """Follower still holds the old long 5 min after source exit as trade-2 opens short."""
+    tracker, old = _supersede(-1, 1, new_at=timedelta(minutes=6))
+    assert old.state == "follower_late_exit"
+    assert old.causal_classification == LATE_EXIT_CLASSIFICATION
+    assert old.follower_exit_at is None
+    assert old.follower_open_after_source_exit_at == START + timedelta(minutes=6)
+    assert old.disproved_follower_flat_at == START + timedelta(minutes=1)
+    assert tracker.take_superseded_incidents() == [old]
+    assert tracker.take_superseded_incidents() == []
+    assert tracker.is_halted(OLD_TRADE)
+
+
+def test_follower_larger_than_new_same_side_trade_still_holds_old_leg():
+    _, old = _supersede(1, 2, new_at=timedelta(minutes=6))
+    assert old.state == "follower_late_exit"
+
+
+def test_flat_read_confirmed_by_superseding_flat_read_is_copy_pass():
+    tracker, old = _supersede(1, 0, new_at=timedelta(minutes=6))
+    assert old.state == "copy_pass"
+    assert old.follower_exit_at == START + timedelta(minutes=1)
+    assert old.follower_flat_confirmation == "consecutive_flat_reads"
+    assert tracker.take_superseded_incidents() == []
+
+
+def test_supersession_without_corroboration_is_never_a_pass():
+    for new_source, new_follower, new_at in [
+        (1, 0, timedelta(minutes=1, seconds=10)),  # second flat read inside confirm span
+        (1, 1, timedelta(minutes=6)),              # follower explained by the new trade
+        (-1, -1, timedelta(minutes=6)),            # follower already reversed with the source
+        (-1, 1, timedelta(minutes=2)),             # old leg held, but within tolerance
+    ]:
+        tracker, old = _supersede(new_source, new_follower, new_at=new_at)
+        assert old.state == "follower_exit_unconfirmed", (new_source, new_follower, new_at)
+        assert old.state not in INCIDENT_STATES and old.state in TERMINAL_STATES
+        assert old.causal_classification == UNCONFIRMED_EXIT_CLASSIFICATION
+        assert old.follower_flat_confirmation == "superseded_by_next_source_trade"
+        assert tracker.take_superseded_incidents() == []
+        assert not tracker.is_halted(OLD_TRADE)
+
+
+def test_supersession_of_follower_open_without_flat_read():
+    """4006 shape: follower open after source exit when the next trade opens."""
+    tracker = _production_tracker()
+    tracker.observe(OLD_TRADE, source_position=1, follower_position=1, observed_at=START)
+    tracker.observe(OLD_TRADE, source_position=0, follower_position=1, observed_at=START + timedelta(minutes=1))
+    tracker.observe(NEW_TRADE, source_position=-1, follower_position=1, observed_at=START + timedelta(minutes=4))
+    assert tracker.episode(OLD_TRADE).state == "follower_late_exit"
 
 
 def test_pending_flat_and_late_exit_evidence_survive_restart():
@@ -260,6 +314,8 @@ def test_migration_admits_late_exit_state_classification_and_halt_reason():
     sql = (root / "scripts" / "migrate_2026-10-08_2141_follower_late_exit.sql").read_text()
     assert "'follower_late_exit'" in sql
     assert f"'{LATE_EXIT_CLASSIFICATION}'" in sql
+    assert "'follower_exit_unconfirmed'" in sql
+    assert f"'{UNCONFIRMED_EXIT_CLASSIFICATION}'" in sql
     # Every pre-existing state, classification, and halt reason is preserved.
     for preserved in (
         "'open'", "'copy_pass'", "'follower_missed_roundtrip'", "'follower_early_exit'",

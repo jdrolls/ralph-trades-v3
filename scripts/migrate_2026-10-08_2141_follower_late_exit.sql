@@ -7,6 +7,10 @@
 -- When the route-halt policy is enabled, that classification is also written
 -- as a follower_copy_route_halts.reason.
 --
+-- It also admits the non-pass, non-paging 'follower_exit_unconfirmed' /
+-- 'superseded_before_follower_exit_confirmed' outcome: a newer source trade
+-- opened before the follower exit was corroborated (never a halt reason).
+--
 -- DEPLOY ORDER: apply this BEFORE deploying the executor change. Without it,
 -- every late-exit episode write fails the state/causal CHECK constraints; the
 -- writer is best-effort, so trading is unaffected but the incident evidence
@@ -30,7 +34,7 @@ ALTER TABLE public.follower_copy_episodes
     ADD CONSTRAINT follower_copy_episodes_state_known CHECK (
         state IN (
             'open', 'copy_pass', 'follower_missed_roundtrip', 'follower_early_exit',
-            'follower_late_exit'
+            'follower_late_exit', 'follower_exit_unconfirmed'
         )
     );
 
@@ -47,6 +51,8 @@ ALTER TABLE public.follower_copy_episodes
              ))
         AND (state <> 'follower_late_exit'
              OR causal_classification = 'follower_open_after_source_exit')
+        AND (state <> 'follower_exit_unconfirmed'
+             OR causal_classification = 'superseded_before_follower_exit_confirmed')
     );
 
 ALTER TABLE public.follower_copy_route_halts

@@ -21,11 +21,13 @@ log = logging.getLogger(__name__)
 
 EpisodeState = Literal[
     "open", "copy_pass", "follower_missed_roundtrip", "follower_early_exit", "follower_late_exit",
+    "follower_exit_unconfirmed",
 ]
 
 # Terminal episode evidence is immutable once any of these is reached.
 TERMINAL_STATES: frozenset[str] = frozenset({
     "copy_pass", "follower_missed_roundtrip", "follower_early_exit", "follower_late_exit",
+    "follower_exit_unconfirmed",
 })
 # Copy-fidelity failures: page the operator and (when enabled) halt the route.
 INCIDENT_STATES: frozenset[str] = frozenset({
@@ -34,6 +36,14 @@ INCIDENT_STATES: frozenset[str] = frozenset({
 # #2141: the follower was observed still holding the copied leg materially
 # after the source leg closed (e.g. its copied stop was rejected).
 LATE_EXIT_CLASSIFICATION = "follower_open_after_source_exit"
+# #2141: a newer source trade opened before the follower exit of this episode
+# was corroborated and without proof it was late. Non-pass, non-paging
+# telemetry: the copy outcome is inconclusive.
+UNCONFIRMED_EXIT_CLASSIFICATION = "superseded_before_follower_exit_confirmed"
+
+
+def _sign(value: int) -> int:
+    return (value > 0) - (value < 0)
 
 
 @dataclass(frozen=True)
@@ -214,6 +224,7 @@ class CopyEpisodeTracker:
         # containment signal.  They must remain effective when #1659 is still
         # observe-only, because the follower may be liquidation-only.
         self._rejected_entry_halted_routes: set[CopyRouteKey] = set()
+        self._superseded_incidents: list[CopyEpisode] = []
 
     @property
     def halted_routes(self) -> frozenset[CopyRouteKey]:
@@ -369,7 +380,10 @@ class CopyEpisodeTracker:
         if episode is None:
             if source_position == 0:
                 return None
-            self._supersede_unconfirmed_flat(route)
+            self._supersede_older_episodes(
+                route, at=at, source_position=source_position,
+                follower_position=follower_position, halt_enabled=halt_enabled,
+            )
             episode = CopyEpisode(
                 route=route,
                 source_entry_at=at,
@@ -637,31 +651,75 @@ class CopyEpisodeTracker:
             and episode.follower_open_after_source_exit_at - episode.source_exit_at > self.late_exit_tolerance
         )
 
-    def _supersede_unconfirmed_flat(self, route: CopyRoute) -> None:
-        """Finalize an earlier trade's unconfirmed follower-flat read.
+    def take_superseded_incidents(self) -> list[CopyEpisode]:
+        """Return (and clear) older episodes a new source trade terminalized as incidents.
+
+        ``observe`` returns the new trade's episode, so a caller that pages on
+        the returned episode must also page these.
+        """
+        incidents, self._superseded_incidents = self._superseded_incidents, []
+        return incidents
+
+    def _supersede_older_episodes(
+        self, route: CopyRoute, *, at: datetime, source_position: int, follower_position: int,
+        halt_enabled: bool,
+    ) -> None:
+        """Finalize older post-source-exit episodes when a new source trade opens.
 
         The executor routes observations to the newest source trade once one
-        opens, so an older episode on the same exact route still waiting for
-        its confirming flat read would never be observed again. Its flat read
-        is the last follower evidence and the follower was never proven open
-        past tolerance, so it closes as a pass with the confirmation basis
-        recorded as superseded rather than confirmed.
+        opens, so an older episode on the same exact route that is still
+        waiting on its follower leg would never be observed again. The opening
+        observation of the new trade is that episode's last follower evidence.
+        A pass needs corroborated exit evidence; supersession alone is not.
         """
-        for other in self._episodes.values():
+        for other in list(self._episodes.values()):
             if (
                 other.route == route or other.state != "open"
                 or other.route.halt_key != route.halt_key
-                or other.pending_follower_flat_at is None
                 or other.source_exit_at is None
+                or other.follower_entry_at is None
             ):
                 continue
-            other.follower_exit_at = other.pending_follower_flat_at
-            other.follower_exit_id = other.pending_follower_flat_id
-            other.pending_follower_flat_at = None
-            other.pending_follower_flat_id = None
+            self._record(other, at, source_position, follower_position)
+            other.follower_window_end = at
             other.follower_flat_confirmation = "superseded_by_next_source_trade"
-            other.state = "copy_pass"
-            other.causal_classification = "follower_entry_observed"
+            old_side = _sign(other.follower_entry_position or other.source_entry_position or 0)
+            follower_side = _sign(follower_position)
+            if follower_position == 0:
+                if (
+                    other.pending_follower_flat_at is not None
+                    and at - other.pending_follower_flat_at >= self.follower_flat_confirm
+                ):
+                    # Second consecutive flat read spanning the confirmation
+                    # window: the same corroboration as the normal path.
+                    other.follower_exit_at = other.pending_follower_flat_at
+                    other.follower_exit_id = other.pending_follower_flat_id
+                    other.pending_follower_flat_at = None
+                    other.pending_follower_flat_id = None
+                    other.follower_flat_confirmation = "consecutive_flat_reads"
+                    other.state = "copy_pass"
+                    other.causal_classification = "follower_entry_observed"
+                    self._save(other)
+                    continue
+            elif follower_side == old_side and (
+                _sign(source_position) != old_side or abs(follower_position) > abs(source_position)
+            ):
+                # The new source trade cannot explain this follower position:
+                # the follower still holds the old copied leg.
+                if other.pending_follower_flat_at is not None:
+                    other.disproved_follower_flat_at = other.pending_follower_flat_at
+                    other.pending_follower_flat_at = None
+                    other.pending_follower_flat_id = None
+                other.follower_open_after_source_exit_at = at
+                if self._follower_open_past_tolerance(other):
+                    other.state = "follower_late_exit"
+                    other.causal_classification = LATE_EXIT_CLASSIFICATION
+                    self._arm_halt(other, other.route, halt_enabled)
+                    self._superseded_incidents.append(other)
+                    continue
+            # No corroborated follower exit and no proof of a late exit.
+            other.state = "follower_exit_unconfirmed"
+            other.causal_classification = UNCONFIRMED_EXIT_CLASSIFICATION
             self._save(other)
 
     def _arm_halt(self, episode: CopyEpisode, route: CopyRoute, halt_enabled: bool) -> None:

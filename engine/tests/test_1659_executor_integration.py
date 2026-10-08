@@ -234,6 +234,33 @@ async def test_2141_follower_open_after_source_exit_pages_late_exit_once():
 
 
 @pytest.mark.asyncio
+async def test_2141_late_exit_found_at_supersession_still_pages():
+    executor = _executor()
+    strategy = _strategy(source="SimCT-Apex-4", followers=("APEX2573690000066",), contract="NG.v.0")
+    old = CopyRoute(strategy.broker_account_name, strategy.follower_accounts[0], "NG.v.0", "trade-1")
+    new = CopyRoute(strategy.broker_account_name, strategy.follower_accounts[0], "NG.v.0", "trade-2")
+
+    with patch("src.live._alert_dedup.should_fire", AsyncMock(return_value=True)), patch.object(
+        executor, "_notify_copy_episode_missed_roundtrip", AsyncMock()
+    ) as notifier:
+        for route, offset, source, follower in [
+            (old, timedelta(0), 1, 1), (old, timedelta(minutes=1), 0, 0),
+            (new, timedelta(minutes=6), -1, 1),
+        ]:
+            await executor._observe_copy_episode(
+                strategy, follower_account=route.follower_account, canonical_contract=route.canonical_contract,
+                source_position=source, follower_position=follower, observed_at=T0 + offset,
+                source_trade_id=route.source_trade_id, complete=True,
+            )
+
+    superseded = executor._copy_episode_tracker.episode(old)
+    assert superseded.state == "follower_late_exit"
+    notifier.assert_awaited_once()
+    assert notifier.await_args.args[1] is superseded
+    assert executor._copy_episode_entry_permitted(strategy, "NG.v.0") == (True, None)
+
+
+@pytest.mark.asyncio
 async def test_later_flat_preserves_historical_halt_without_entry_veto():
     executor, strategy = _executor(), _strategy()
     key = CopyRouteKey(strategy.broker_account_name, strategy.follower_accounts[0], "NQ SEP26")
