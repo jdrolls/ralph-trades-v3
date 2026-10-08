@@ -325,3 +325,60 @@ def test_migration_admits_late_exit_state_classification_and_halt_reason():
     ):
         assert preserved in sql
     assert "follower_copy_route_halts_reason_known" in sql
+
+
+# --------------------------------------------------------------------------
+# #2141 security follow-up: unbounded copy-episode settings
+# --------------------------------------------------------------------------
+
+_COPY_EPISODE_SETTINGS = (
+    ("ralph_copy_episode_exit_debounce_seconds", 5.0),
+    ("ralph_copy_episode_late_exit_tolerance_seconds", 120.0),
+    ("ralph_copy_episode_follower_flat_confirm_seconds", 30.0),
+)
+
+
+@pytest.mark.parametrize("name,default", _COPY_EPISODE_SETTINGS)
+@pytest.mark.parametrize("raw", ["inf", "-inf", "nan", "garbage", "", "-5", True, None])
+def test_bad_copy_episode_setting_falls_back_to_default(monkeypatch, name, default, raw):
+    from src.config import Settings
+
+    assert getattr(Settings(_env_file=None, **{name: raw}), name) == default
+    if isinstance(raw, str):
+        monkeypatch.setenv(name.upper(), raw)
+        assert getattr(Settings(_env_file=None), name) == default
+
+
+@pytest.mark.parametrize("name,default", _COPY_EPISODE_SETTINGS)
+def test_copy_episode_setting_finite_values_pass_and_clamp_to_one_day(monkeypatch, name, default):
+    from src.config import Settings
+
+    assert getattr(Settings(_env_file=None, **{name: "45.5"}), name) == 45.5
+    assert getattr(Settings(_env_file=None, **{name: 0}), name) == 0.0
+    # Finite but absurd values clamp to one day (never overflow timedelta).
+    assert getattr(Settings(_env_file=None, **{name: "1e9"}), name) == 86400.0
+    assert getattr(Settings(_env_file=None, **{name: "1e100"}), name) == 86400.0
+    assert getattr(Settings(_env_file=None, **{name: 1e308}), name) == 86400.0
+    monkeypatch.setenv(name.upper(), "1e100")
+    assert getattr(Settings(_env_file=None), name) == 86400.0
+    monkeypatch.setenv(name.upper(), "7")
+    assert getattr(Settings(_env_file=None), name) == 7.0
+
+
+def test_tracker_construction_survives_unbounded_settings_values(monkeypatch):
+    """Defence in depth: values that bypass validation never overflow timedelta."""
+    from types import SimpleNamespace
+
+    from src.live.executor import StrategyExecutor
+
+    settings = SimpleNamespace(
+        ralph_copy_episode_exit_debounce_seconds=float("inf"),
+        ralph_copy_episode_late_exit_tolerance_seconds=1e100,
+        ralph_copy_episode_follower_flat_confirm_seconds=float("nan"),
+    )
+    monkeypatch.setattr("src.config.get_settings", lambda: settings)
+    executor = StrategyExecutor.__new__(StrategyExecutor)
+    tracker = executor._copy_episode_state()
+    assert tracker.exit_debounce == timedelta(seconds=5)
+    assert tracker.late_exit_tolerance == timedelta(days=1)
+    assert tracker.follower_flat_confirm == timedelta(seconds=30)
