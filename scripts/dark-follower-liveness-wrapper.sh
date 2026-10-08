@@ -101,6 +101,19 @@ A prop follower's broker is rejecting copied orders (gotcha #87: blown / admin-o
 <pre>$(html_escape "$RESTRICTIONS")</pre>
 Time: ${END_TS} · Host: $(hostname)" dark_follower_restriction WARNING
 fi
+# #2100: a broken restriction pass must not fail silently (that is the bug class
+# #2100 fixes). Rate-limited by a stamp file so a persistent error pages ~4x/day,
+# not every 15 minutes.
+RESTRICTION_ERR_STAMP="${DARK_FOLLOWER_RESTRICTION_ERR_STAMP:-$(dirname "$LOG_FILE")/.dark-follower-restriction-error.stamp}"
+if [[ "$SUMMARY" == *"restriction_check_errors="* ]]; then
+    if [[ ! -f "$RESTRICTION_ERR_STAMP" ]] || [[ -n "$(find "$RESTRICTION_ERR_STAMP" -mmin +360 2>/dev/null)" ]]; then
+        touch "$RESTRICTION_ERR_STAMP" 2>/dev/null || true
+        send_telegram "⚠️ <b>Dark-Follower-Liveness (#2100): restriction detector FAILED</b>
+The broker-restricted follower check errored; blown/locked followers will not page until fixed. See ${LOG_FILE}.
+<pre>$(html_escape "$SUMMARY")</pre>
+Time: ${END_TS} · Host: $(hostname)" dark_follower_restriction WARNING
+    fi
+fi
 if [ "$EXIT_CODE" -eq 0 ]; then
     echo "$END_TS Dark-follower-liveness completed (exit 0). ${SUMMARY}" >> "$LOG_FILE"
 else

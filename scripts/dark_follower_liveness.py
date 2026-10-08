@@ -1053,7 +1053,7 @@ def load_rejected_copies(
            AND pfa.status IN ({statuses})
            {account_clause}
          ORDER BY noe.account, noe.nt_time
-         LIMIT {_RESTRICTION_ROW_LIMIT}
+         LIMIT {_RESTRICTION_ROW_LIMIT + 1}
     """)
     params: dict[str, object] = {
         "since": _to_aware_utc(now_utc) - timedelta(hours=lookback_hours),
@@ -1062,6 +1062,11 @@ def load_rejected_copies(
         params["account_name"] = account_name
     with get_db() as db:
         rows = db.execute(query, params).fetchall()
+    # Fail closed on truncation: a silently capped result would drop later accounts
+    # and the caller would acknowledge their open alerts as resolved (Sol review).
+    if len(rows) > _RESTRICTION_ROW_LIMIT:
+        raise RuntimeError(
+            f"restriction query exceeded {_RESTRICTION_ROW_LIMIT} rows; refusing partial evaluation")
 
     result: list[RejectedCopyRow] = []
     for row in rows:

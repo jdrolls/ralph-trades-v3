@@ -1286,6 +1286,38 @@ class FollowerRestrictionTests(unittest.TestCase):
 
     # ── SQL scope: Copied + Rejected + non-terminal followers ──────────────
 
+    def test_loader_fails_closed_when_row_cap_exceeded(self) -> None:
+        # Sol review: a truncated result must raise, never evaluate a partial set
+        # (which would acknowledge dropped accounts' open alerts as resolved).
+        from unittest.mock import patch
+
+        row = types.SimpleNamespace(_mapping={
+            "account_name": "AAA", "firm": "bulenox", "order_type": "Limit",
+            "native_reason": None, "nt_time": self.now,
+        })
+        rows = [row] * (monitor._RESTRICTION_ROW_LIMIT + 1)
+
+        class FakeDb:
+            def __enter__(self) -> object:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def execute(self, query: object, params: dict[str, object]) -> object:
+                assert f"LIMIT {monitor._RESTRICTION_ROW_LIMIT + 1}" in str(query)
+                return types.SimpleNamespace(fetchall=lambda: rows)
+
+        sqlalchemy = types.ModuleType("sqlalchemy")
+        sqlalchemy.text = lambda query: query
+        connection = types.ModuleType("src.database.connection")
+        connection.get_db = lambda: FakeDb()
+        with patch.dict(sys.modules, {
+            "sqlalchemy": sqlalchemy, "src.database.connection": connection,
+        }):
+            with self.assertRaises(RuntimeError):
+                _REAL_LOAD_REJECTED_COPIES(None, 168, self.now)
+
     def test_loader_sql_scopes_to_copied_rejects_on_non_terminal_followers(self) -> None:
         from unittest.mock import patch
 
