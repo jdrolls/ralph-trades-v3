@@ -1596,14 +1596,15 @@ BEGIN
            ls.session_start, ls.session_end
       INTO v_source
       FROM live_strategies ls
+      JOIN sim_accounts sa ON sa.id = ls.sim_account_id
      WHERE ls.winner_id = p_winner_id
-       AND ls.role = 'bench'
+       AND sa.role = 'bench'
        AND ls.execution_status = 'execution_verified'
      ORDER BY ls.execution_verified_at DESC
      LIMIT 1
      FOR UPDATE;
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'verdict-grant refused: no bench execution_verified verdict for winner';
+        RAISE EXCEPTION 'verdict-grant refused: no bench-seat execution_verified verdict for winner';
     END IF;
 
     IF p_max_verdict_age_days IS NULL

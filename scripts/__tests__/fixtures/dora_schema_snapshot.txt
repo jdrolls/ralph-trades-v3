@@ -842,6 +842,12 @@ firm_instrument_policy|provenance|text
 firm_instrument_policy|state|text
 firm_instrument_policy|symbol|text
 firm_instrument_policy|updated_at|timestamp with time zone
+firm_contract_limits|account_size|integer
+firm_contract_limits|eval_max_contracts|integer
+firm_contract_limits|firm|text
+firm_contract_limits|pa_max_contracts|integer
+firm_contract_limits|source|text
+firm_contract_limits|updated_at|timestamp with time zone
 firm_score_runs|data_end_timestamp|timestamp without time zone
 firm_score_runs|errors|integer
 firm_score_runs|finished_at|timestamp without time zone
@@ -1161,6 +1167,17 @@ live_strategies|unmatched_live|integer
 live_strategies|updated_at|timestamp without time zone
 live_strategies|verification_pin|boolean
 live_strategies|winner_id|uuid
+live_strategy_scale_events|actor|text
+live_strategy_scale_events|created_at|timestamp with time zone
+live_strategy_scale_events|id|bigint
+live_strategy_scale_events|live_strategy_id|integer
+live_strategy_scale_events|max_contracts|integer
+live_strategy_scale_events|new_contract_size|numeric
+live_strategy_scale_events|old_contract_size|numeric
+live_strategy_scale_events|prop_account_ids|ARRAY
+live_strategy_scale_events|reason|text
+live_strategy_scale_events|sim_account_id|integer
+live_strategy_scale_events|winner_id|uuid
 live_strategies_audit|after_state|jsonb
 live_strategies_audit|application_name|text
 live_strategies_audit|before_state|jsonb
@@ -2441,6 +2458,7 @@ FUNCTION|revoke_inherited_execution_provenance|
 FUNCTION|rollback_evidence_velocity_action|p_plan_id bigint, p_action_key text
 FUNCTION|run_exists|p_parameter_hash text, p_regime_id integer
 FUNCTION|seed_prop_farm_account_balance|
+FUNCTION|scale_live_strategy|p_live_strategy_id integer, p_new_contract_size numeric, p_actor text, p_reason text
 FUNCTION|set_campaign_activation_mode|p_mode text, p_enabled boolean, p_actor text, p_reason text, p_rollback_procedure text, p_evidence jsonb, p_rolled_back_from bigint
 FUNCTION|sim_recovery_acquire_lease|p_grant_id uuid, p_holder_id text, p_ttl_seconds integer
 FUNCTION|sim_recovery_append_only|
