@@ -49,6 +49,7 @@ Design contract:
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -372,6 +373,11 @@ def classify_stale_mode(
     return FREEZE_MODE_INTERMITTENT
 
 
+# #2140: shipped default of ralph_stale_tick_entry_gate_sustained_freeze_seconds;
+# also the fail-toward-gating fallback for a non-finite/unparseable threshold.
+SUSTAINED_FREEZE_DEFAULT_S = 900.0
+
+
 def is_sustained_freeze(
     nt_last_tick_age_s: Optional[float],
     mode: Optional[str],
@@ -387,18 +393,30 @@ def is_sustained_freeze(
     sustained freeze is ``intermittent`` — by definition its clock advanced and
     returned to real time inside the window — so it is excluded explicitly.
 
-    A ``threshold_s`` <= 0 (or an unparseable age) disables the widening and
-    restores the pure root-scope behaviour.
+    A FINITE ``threshold_s`` <= 0 is the explicit disable and restores the pure
+    root-scope behaviour. A non-finite or unparseable threshold is NOT a disable:
+    it falls back to ``SUSTAINED_FREEZE_DEFAULT_S`` (fail toward gating; #2140
+    review — ``nan >= x`` is always False and ``inf`` never trips, so either would
+    silently re-open the incident). Age: ``None``/``nan``/unparseable -> no verdict
+    (False, never raises); ``+inf`` -> frozen forever, counts as sustained.
     """
     try:
         threshold = float(threshold_s)
-    except (TypeError, ValueError):
-        return False
+    except (TypeError, ValueError, OverflowError):
+        threshold = SUSTAINED_FREEZE_DEFAULT_S
+    if not math.isfinite(threshold):
+        threshold = SUSTAINED_FREEZE_DEFAULT_S
     if threshold <= 0 or nt_last_tick_age_s is None:
         return False
     if mode == FREEZE_MODE_INTERMITTENT:
         return False
-    return float(nt_last_tick_age_s) >= threshold
+    try:
+        age = float(nt_last_tick_age_s)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if math.isnan(age):
+        return False
+    return age >= threshold
 
 
 def retain_unconfirmed_suspects(

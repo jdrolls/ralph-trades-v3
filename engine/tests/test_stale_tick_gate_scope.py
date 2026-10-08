@@ -71,6 +71,21 @@ def test_sustained_freeze_threshold_zero_or_bad_input_disables():
     assert is_sustained_freeze(None, FREEZE_MODE_FROZEN, 900.0) is False
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), "nan", "garbage", None])
+def test_non_finite_threshold_fails_toward_gating_not_disabled(bad):
+    """#2140 review: nan/inf thresholds silently disabled the widening."""
+    assert is_sustained_freeze(20697.0, FREEZE_MODE_FROZEN, bad) is True
+    # ...and fall back to the 900s default, not to "block everything".
+    assert is_sustained_freeze(300.0, FREEZE_MODE_FROZEN, bad) is False
+
+
+def test_non_finite_age_never_raises():
+    assert is_sustained_freeze(float("nan"), FREEZE_MODE_FROZEN, 900.0) is False
+    assert is_sustained_freeze("garbage", FREEZE_MODE_FROZEN, 900.0) is False
+    assert is_sustained_freeze(float("inf"), FREEZE_MODE_FROZEN, 900.0) is True
+    assert is_sustained_freeze(float("inf"), FREEZE_MODE_INTERMITTENT, 900.0) is False
+
+
 def test_retain_keeps_previous_suspect_while_its_nt_clock_is_still_stale():
     kept = retain_unconfirmed_suspects(
         now_utc=NOW,
@@ -271,6 +286,30 @@ def test_config_default_and_env_override(monkeypatch):
     s = Settings()
     assert s.ralph_stale_tick_entry_gate_roots == "*"
     assert s.ralph_stale_tick_entry_gate_sustained_freeze_seconds == 0.0
+
+
+@pytest.mark.parametrize("raw", ["nan", "inf", "-inf", "NaN", "garbage"])
+def test_non_finite_env_threshold_becomes_default_not_disable(monkeypatch, raw):
+    from src.config import Settings
+
+    monkeypatch.setenv("RALPH_STALE_TICK_ENTRY_GATE_SUSTAINED_FREEZE_SECONDS", raw)
+    assert Settings().ralph_stale_tick_entry_gate_sustained_freeze_seconds == 900.0
+
+
+def test_non_finite_threshold_on_settings_still_blocks_frozen_ng(ex_mod):
+    for bad in (float("nan"), float("inf")):
+        ex = _gate_executor(ex_mod, "NG 11-26", age_s=20697, mode=FREEZE_MODE_FROZEN)
+        with mock.patch(
+            "src.config.get_settings",
+            return_value=_gate_settings(ralph_stale_tick_entry_gate_sustained_freeze_seconds=bad),
+        ):
+            assert ex._stale_tick_entry_block(_strategy(1315, "NG.v.0")) == "stale_tick_suspect", bad
+
+
+def test_nan_age_on_gate_does_not_crash_and_stays_observe_only(ex_mod):
+    ex = _gate_executor(ex_mod, "NG 11-26", age_s=float("nan"), mode=FREEZE_MODE_FROZEN)
+    with mock.patch("src.config.get_settings", return_value=_gate_settings()):
+        assert ex._stale_tick_entry_block(_strategy(1315, "NG.v.0")) is None
 
 
 # --- slip-through, driven through the real _check_stale_ticks seam ----------

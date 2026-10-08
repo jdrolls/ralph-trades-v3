@@ -569,6 +569,24 @@ class Settings(BaseSettings):
         ),
     )
 
+    @field_validator("ralph_stale_tick_entry_gate_sustained_freeze_seconds", mode="before")
+    @classmethod
+    def _sustained_freeze_seconds_fail_toward_gating(cls, value):
+        """#2140 review: nan/inf/garbage must not silently DISABLE the widening
+        (nan >= x is False; inf never trips). Following the #2112 precedent, a bad
+        env value never stops Settings construction (that would keep the executor
+        from starting); it becomes the 900s default — fail toward gating. A
+        FINITE value <= 0 is the documented explicit disable and passes through."""
+        import math
+
+        if isinstance(value, bool):
+            return 900.0
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return 900.0
+        return parsed if math.isfinite(parsed) else 900.0
+
     @field_validator("ralph_ibkr_bar_final_grace_seconds", mode="before")
     @classmethod
     def _grace_seconds_fail_safe(cls, value):
