@@ -168,13 +168,22 @@ def test_repair_lane_reselects_uncertain_rows_for_durable_re_evaluation():
 def test_repair_lane_cannot_be_starved_by_unpersistable_or_unlinked_rows():
     # Prod 2026-10-08: 28 Discarded + 2 Filled + 37 older Uncertain rows filled
     # the 20-row oldest-first repair batch, so newly linked rejections were
-    # never re-evaluated. Unwritable statuses are excluded and linked rows lead.
+    # never re-evaluated. Unwritable statuses are excluded; linked and unlinked
+    # rows each get a reserved, per-pass-rotated share of the budget.
     sql = finality._INTENTS_SQL
-    repair = sql[sql.index("repair AS ("):sql.index("SELECT id, live_order_id", sql.index("repair AS ("))]
-    assert "status IN ('Sent', 'Pending', 'PartiallyFilled', 'Uncertain', 'Filled', 'Rejected')" in repair
-    assert "Discarded" not in repair.split("ORDER BY")[0].replace("e.g. Discarded", "")
-    order = repair.split("ORDER BY", 1)[1]
-    assert order.index("native_order_id") < order.index("status IN ('Filled', 'Rejected')") < order.index("created_at ASC")
+    repairable = sql[sql.index("repairable AS ("):sql.index("repair_linked AS (")]
+    assert "status IN ('Sent', 'Pending', 'PartiallyFilled', 'Uncertain', 'Filled', 'Rejected')" in repairable
+    assert "date_trunc('minute', NOW())" in repairable
+    assert "WHERE durably_linked" in sql and "WHERE NOT durably_linked" in sql
+    assert sql.count("ORDER BY rotation_key, id") == 2
+
+
+def test_repair_budget_reserves_both_sub_lanes_and_sums_to_the_repair_budget(monkeypatch):
+    for budget in (1, 2, 19, 20, 21):
+        monkeypatch.setattr(finality, "UNCERTAIN_REPAIR_BATCH_SIZE", budget)
+        fresh, linked, unlinked = finality._intents_sql_params()
+        assert fresh == finality.FRESH_INTENT_BATCH_SIZE
+        assert linked + unlinked == budget and linked >= unlinked >= budget // 2
 
 
 # ---------------------------------------------------------------------------
