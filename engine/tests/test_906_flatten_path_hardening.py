@@ -197,7 +197,7 @@ class _PendingHarness:
     def _try_nt_entry_only_recovery(self, pending):
         return False
 
-    def _release_native_rejected_entry(self, pending):
+    async def _release_native_rejected_entry(self, pending):
         # #2113: no durable native rejection in these fixtures.
         return False
 

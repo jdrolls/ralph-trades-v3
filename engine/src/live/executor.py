@@ -19832,7 +19832,7 @@ class StrategyExecutor:
             )
             return False
 
-    def _release_native_rejected_entry(self, pending: dict) -> bool:
+    async def _release_native_rejected_entry(self, pending: dict) -> bool:
         """#2113: release an entry quarantine once native NT rejection is durable.
 
         Mirrors the synchronous CrossTrade ``Rejected`` path (``_clear_orphan_state``)
@@ -19926,10 +19926,32 @@ class StrategyExecutor:
             )
             return False
 
+        # Strict CrossTrade working-order read for the seat account. A durable
+        # native rejection proves THIS order cannot fill; it does not prove the
+        # account has no other resting/working order that could. Any order on the
+        # account, or any degraded/failed read, keeps the quarantine.
+        try:
+            working_orders = await self.ct_trader.get_orders(account, raise_on_degraded=True)
+        except Exception as exc:  # noqa: BLE001 — a failed read never releases quarantine
+            log.warning(
+                "native_rejection_release_refused: reason=orders_read_failed strategy_id=%d "
+                "live_order_id=%s native_order_id=%s error_type=%s",
+                strategy.id, order_db_id, native_order_id, type(exc).__name__,
+            )
+            return False
+        if not isinstance(working_orders, list) or working_orders:
+            log.warning(
+                "native_rejection_release_refused: reason=working_orders strategy_id=%d "
+                "live_order_id=%s native_order_id=%s count=%s",
+                strategy.id, order_db_id, native_order_id,
+                len(working_orders) if isinstance(working_orders, list) else "unreadable",
+            )
+            return False
+
         self._clear_orphan_state(strategy)
         if getattr(strategy, "orphan_quarantined_at", None) is not None:
             log.warning(
-                "native_rejection_quarantine_release_deferred: strategy_id=%d live_order_id=%s "
+                "native_rejection_quarantine_release_deferred:strategy_id=%d live_order_id=%s "
                 "native_order_id=%s — clear not confirmed; quarantine retained",
                 strategy.id, order_db_id, native_order_id,
             )
@@ -20495,7 +20517,7 @@ class StrategyExecutor:
                         "live_order_id=%s — native position timestamped; exit proof follows",
                         strategy.id, pending.get("order_db_id"),
                     )
-                elif not post_session_ct_pos and self._release_native_rejected_entry(pending):
+                elif not post_session_ct_pos and await self._release_native_rejected_entry(pending):
                     # #2113: broker flat and the accepted entry is durably,
                     # natively Rejected with zero fill evidence.
                     resolved.append(pending)
@@ -20734,7 +20756,7 @@ class StrategyExecutor:
                             if recovered_entry_only:
                                 self._consecutive_failures[strategy.id] = 0
                                 resolved.append(pending)
-                            elif late_pos is None and self._release_native_rejected_entry(pending):
+                            elif late_pos is None and await self._release_native_rejected_entry(pending):
                                 # #2113: durable native NT rejection with zero
                                 # fill evidence on a broker-flat seat — the same
                                 # terminal outcome as a synchronous CT Rejected.

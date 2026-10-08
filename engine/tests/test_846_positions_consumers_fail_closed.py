@@ -156,7 +156,7 @@ class _PendingHarness:
         self._entry_only_calls += 1
         return False
 
-    def _release_native_rejected_entry(self, pending):
+    async def _release_native_rejected_entry(self, pending):
         # #2113: no durable native rejection in these fixtures.
         return False
 

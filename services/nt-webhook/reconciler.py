@@ -1429,7 +1429,7 @@ def _notify_orphan_alert(
 #
 # Identity follows the #1646 native contract (docs/CAMPAIGN_CAPACITY_PROBE.md,
 # "Native contract and identity boundary"): CrossTrade's marker is not retained
-# in NT, so identity = seat + exact contract + exactly ONE new native
+# in NT, so identity = exclusive seat + exact contract + exactly ONE new native
 # order whose first lifecycle event (Initialized/Submitted) lies inside the
 # recorded HTTP dispatch interval [intent.created_at (written pre-dispatch),
 # transport_accepted_at + 2s]. Any other native order first seen in that
@@ -1442,9 +1442,8 @@ def _notify_orphan_alert(
 # entry-compatible action, Market type, empty OCO, a Rejected lifecycle with no
 # fill lifecycle and no nt_executions, no execution on the account/root around
 # the interval, no other source order on the account/root, no open/overlapping
-# ledger position, the account mapped to the intent's own strategy (co-tenants
-# on a shared seat are covered by account-wide reverse uniqueness, not a static
-# veto), and the native order owned by exactly one dispatch interval. It
+# ledger position, the account mapped to exactly one enabled strategy (the
+# intent's), and the native order owned by exactly one dispatch interval. It
 # never overwrites an existing native_order_id. A native order that filled is
 # left entirely to the fill reconciler above.
 # ---------------------------------------------------------------------------
@@ -1510,11 +1509,25 @@ SELECT ei.id::text AS intent_id
          FROM execution_transport_attempts eta
         WHERE eta.execution_intent_id = ei.id AND eta.transport_state = 'accepted'
   ) acc ON TRUE
+  JOIN live_orders lo ON lo.id = ei.live_order_id
  WHERE LOWER(BTRIM(ei.source_account)) = LOWER(BTRIM(%(account)s))
    AND ei.created_at <= %(first_seen)s
-   AND ei.created_at >= %(first_seen)s - make_interval(hours => 1)
-   AND (acc.accepted_at IS NULL
-        OR acc.accepted_at + make_interval(secs => %(grace_seconds)s) >= %(first_seen)s)
+   AND (
+       -- Accepted dispatch: its interval end is known, so a bounded lookback
+       -- is exact.
+       (acc.accepted_at IS NOT NULL
+        AND ei.created_at >= %(first_seen)s - make_interval(hours => 1)
+        AND acc.accepted_at + make_interval(secs => %(grace_seconds)s) >= %(first_seen)s)
+       OR
+       -- Open-ended dispatch (no accepted attempt recorded: timed out,
+       -- unknown, or never persisted) whose outcome is not terminal: it may
+       -- have created a native order at any later time. Included regardless
+       -- of age; the 7-day bound only keeps the scan index-friendly.
+       (acc.accepted_at IS NULL
+        AND ei.created_at >= %(first_seen)s - make_interval(days => 7)
+        AND ei.finality_state NOT IN ('filled', 'rejected')
+        AND lo.status NOT IN ('Rejected', 'Failed'))
+   )
 """
 
 NATIVE_REJECTION_SEAT_GUARD_SQL = """
@@ -1548,13 +1561,15 @@ SELECT
   (SELECT COUNT(*) FROM execution_intents other
     WHERE other.native_order_id = %(native_order_id)s
       AND other.id <> %(intent_id)s::uuid) AS other_owners,
-  -- Seat ownership (#1646): the intent's own strategy must map to this
-  -- broker account (same resolution as repair_flat_native_positions.py).
-  -- Co-tenant strategies on a shared seat are NOT a static veto: every Ralph
-  -- order is dispatched through a pre-dispatch execution_intents row, so a
-  -- co-tenant's order is caught account-wide by reverse uniqueness
-  -- (NATIVE_REJECTION_INTENT_COMPETITORS_SQL), the any-other-order-in-interval
-  -- ambiguity rule, and other_source_orders above. Prod has 9 shared seats.
+  -- Seat exclusivity (#1646): the broker account must map to exactly one
+  -- enabled strategy, and it must be this intent's. Same account resolution
+  -- as engine/scripts/repair_flat_native_positions.py.
+  (SELECT COUNT(*) FROM live_strategies ls
+     JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+    WHERE ls.is_enabled
+      AND ls.id <> %(strategy_id)s
+      AND LOWER(BTRIM(COALESCE(NULLIF(BTRIM(sa.broker_account_name), ''), sa.name)))
+          = LOWER(BTRIM(%(account)s))) AS other_seat_strategies,
   (SELECT COUNT(*) FROM live_strategies ls
      JOIN sim_accounts sa ON sa.id = ls.sim_account_id
     WHERE ls.id = %(strategy_id)s
@@ -1823,7 +1838,7 @@ def link_native_entry_rejections(cur, now=None):
             blockers = {
                 key: int(guard[key] or 0) for key in (
                     "native_executions", "window_executions", "other_source_orders",
-                    "seat_positions", "other_owners",
+                    "seat_positions", "other_owners", "other_seat_strategies",
                 ) if int(guard[key] or 0)
             }
             if int(guard["own_seat_mapping"] or 0) != 1:

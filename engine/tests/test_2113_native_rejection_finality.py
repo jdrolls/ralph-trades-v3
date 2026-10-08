@@ -424,9 +424,12 @@ def pg():
 
 def _seed_intent(pg, *, order_id=25410, created=CREATED, action="Sell", quantity=1,
                  native_order_id=None, finality_state="uncertain", status="Uncertain",
-                 strategy_id=60, contract="ZF 12-26", account=ACCOUNT, accepted=None):
+                 strategy_id=60, contract="ZF 12-26", account=ACCOUNT, accepted=None,
+                 accepted_attempt=True):
     intent_id = str(uuid.uuid4())
     accepted = accepted or created + (ACCEPTED - CREATED)
+    transport_state = "accepted" if accepted_attempt else "unknown"
+    accepted = accepted if accepted_attempt else None
     with pg.cursor() as cur:
         cur.execute(
             "INSERT INTO live_orders VALUES (%s,%s,%s,'ZF.v.0',%s,%s,%s,%s,%s)",
@@ -441,7 +444,7 @@ def _seed_intent(pg, *, order_id=25410, created=CREATED, action="Sell", quantity
         cur.execute(
             "INSERT INTO execution_transport_attempts "
             "(execution_intent_id, transport_state, transport_accepted_at) "
-            "VALUES (%s::uuid, 'accepted', %s)", (intent_id, accepted),
+            "VALUES (%s::uuid, %s, %s)", (intent_id, transport_state, accepted),
         )
     pg.commit()
     return intent_id
@@ -610,10 +613,20 @@ def test_pg_second_non_oco_order_of_any_shape_in_interval_is_ambiguous(pg):
     assert _native_id_for(pg, intent_id) is None
 
 
-def test_pg_shared_seat_with_idle_cotenant_is_linked(pg):
-    """Prod has shared seats; an idle co-tenant is not a static veto."""
+def test_pg_shared_seat_is_not_linked(pg):
     with pg.cursor() as cur:
         cur.execute("UPDATE live_strategies SET sim_account_id = 1 WHERE id = 61")
+    pg.commit()
+    intent_id = _seed_intent(pg)
+    _seed_native(pg, ZF_LIFECYCLE)
+    stats = _link(pg)
+    assert stats["linked"] == 0 and stats["refused"] == 1
+    assert _native_id_for(pg, intent_id) is None
+
+
+def test_pg_disabled_second_strategy_keeps_seat_exclusive(pg):
+    with pg.cursor() as cur:
+        cur.execute("UPDATE live_strategies SET sim_account_id = 1, is_enabled = FALSE WHERE id = 61")
     pg.commit()
     intent_id = _seed_intent(pg)
     _seed_native(pg, ZF_LIFECYCLE)
@@ -622,7 +635,7 @@ def test_pg_shared_seat_with_idle_cotenant_is_linked(pg):
 
 
 def test_pg_shared_seat_cotenant_dispatch_overlapping_is_not_linked(pg):
-    """A co-tenant intent whose dispatch interval covers the native order blocks."""
+    """A co-tenant whose dispatch covers the native order: refused (exclusivity + reverse uniqueness)."""
     with pg.cursor() as cur:
         cur.execute("UPDATE live_strategies SET sim_account_id = 1 WHERE id = 61")
     pg.commit()
@@ -633,6 +646,28 @@ def test_pg_shared_seat_cotenant_dispatch_overlapping_is_not_linked(pg):
     assert _link(pg)["linked"] == 0
     assert _native_id_for(pg, intent_id) is None
     assert _native_id_for(pg, other_id) is None
+
+
+def test_pg_unaccepted_competitor_intent_two_hours_earlier_blocks_link(pg):
+    """An open-ended (never-accepted, non-terminal) dispatch may have created the
+    native order at any later time; age alone must not drop it from reverse
+    uniqueness (Sol round 2)."""
+    _seed_intent(pg, order_id=25300, created=CREATED - timedelta(hours=2),
+                 accepted_attempt=False, finality_state="pending", status="Sent")
+    intent_id = _seed_intent(pg)
+    _seed_native(pg, ZF_LIFECYCLE)
+    stats = _link(pg)
+    assert stats["linked"] == 0 and stats["ambiguous"] == 1
+    assert _native_id_for(pg, intent_id) is None
+
+
+def test_pg_synchronously_rejected_unaccepted_intent_does_not_block(pg):
+    _seed_intent(pg, order_id=25300, created=CREATED - timedelta(hours=2),
+                 accepted_attempt=False, finality_state="pending", status="Rejected")
+    intent_id = _seed_intent(pg)
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link(pg)["linked"] == 1
+    assert _native_id_for(pg, intent_id) == NATIVE_ID
 
 
 def test_pg_linked_rejection_drives_finality_to_rejected(pg):
@@ -720,10 +755,26 @@ def _evidence(**changes):
     return _Row(**values)
 
 
+class _OrdersCT:
+    """Strict CrossTrade /orders read for the seat account."""
+
+    def __init__(self, orders=None, error=None):
+        self.orders = [] if orders is None else orders
+        self.error = error
+        self.calls = []
+
+    async def get_orders(self, account_name=None, raise_on_degraded=False):
+        self.calls.append((account_name, raise_on_degraded))
+        if self.error is not None:
+            raise self.error
+        return list(self.orders)
+
+
 class _ReleaseHarness:
     broker = "crosstrade"
 
-    def __init__(self):
+    def __init__(self, orders=None, orders_error=None):
+        self.ct_trader = _OrdersCT(orders, orders_error)
         self.cleared = []
         self._consecutive_failures = {}
         self._failure_pause_until = {}
@@ -742,13 +793,46 @@ def _pending(strategy, order_db_id=25410):
     }
 
 
-def _release(monkeypatch, db, strategy=None):
-    harness = _ReleaseHarness()
+def _release(monkeypatch, db, strategy=None, **harness_kwargs):
+    harness = _ReleaseHarness(**harness_kwargs)
     strategy = strategy or _Strategy()
     monkeypatch.setattr(ex_mod, "get_db", lambda: db)
     method = ex_mod.StrategyExecutor._release_native_rejected_entry.__get__(harness, type(harness))
     pending = _pending(strategy)
-    return method(pending), harness, strategy, pending
+    return asyncio.run(method(pending)), harness, strategy, pending
+
+
+def test_release_requires_strict_zero_working_orders_read(monkeypatch):
+    released, harness, _, _ = _release(monkeypatch, _ScriptedDB([[_rejected_identity()], [_evidence()]]))
+    assert released is True
+    assert harness.ct_trader.calls == [(ACCOUNT, True)]
+
+
+def test_working_order_on_seat_account_keeps_quarantine(monkeypatch, caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        released, harness, strategy, pending = _release(
+            monkeypatch, _ScriptedDB([[_rejected_identity()], [_evidence()]]),
+            orders=[{"account": ACCOUNT, "instrument": "ZF DEC26", "state": "Working"}],
+        )
+    assert released is False and harness.cleared == []
+    assert strategy.orphan_quarantined_at is not None
+    assert "_native_rejection_released" not in pending
+    assert "native_rejection_release_refused: reason=working_orders" in caplog.text
+
+
+def test_failed_or_degraded_orders_read_keeps_quarantine(monkeypatch, caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        released, harness, strategy, _ = _release(
+            monkeypatch, _ScriptedDB([[_rejected_identity()], [_evidence()]]),
+            orders_error=RuntimeError("degraded /orders body"),
+        )
+    assert released is False and harness.cleared == []
+    assert strategy.orphan_quarantined_at is not None
+    assert "native_rejection_release_refused: reason=orders_read_failed" in caplog.text
 
 
 def test_native_proven_rejection_releases_quarantine(monkeypatch, caplog):
@@ -774,7 +858,7 @@ def test_native_rejection_release_counts_toward_three_strike_failure_pause(monke
     method = ex_mod.StrategyExecutor._release_native_rejected_entry.__get__(harness, type(harness))
     for attempt in range(1, 4):
         strategy = _Strategy()
-        assert method(_pending(strategy)) is True
+        assert asyncio.run(method(_pending(strategy))) is True
         assert harness._consecutive_failures[60] == attempt
         if attempt < 3:
             assert 60 not in harness._failure_pause_until
@@ -837,7 +921,7 @@ def test_deferred_clear_does_not_report_release(monkeypatch):
     harness = _DeferHarness()
     method = ex_mod.StrategyExecutor._release_native_rejected_entry.__get__(harness, type(harness))
     pending = _pending(strategy)
-    assert method(pending) is False
+    assert asyncio.run(method(pending)) is False
     assert "_native_rejection_released" not in pending
 
 
@@ -878,7 +962,7 @@ class _LoopHarness:
     def _try_nt_entry_only_recovery(self, pending):
         return False
 
-    def _release_native_rejected_entry(self, pending):
+    async def _release_native_rejected_entry(self, pending):
         self.release_calls += 1
         return self._released
 
