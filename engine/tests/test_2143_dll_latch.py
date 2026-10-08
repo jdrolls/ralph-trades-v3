@@ -14,6 +14,7 @@ import asyncio
 import inspect
 import logging
 import threading
+import time
 from contextlib import contextmanager
 from datetime import date, datetime
 from types import SimpleNamespace
@@ -60,15 +61,25 @@ class _LatchDB:
         self.fail_inserts = False
         self.fail_reads = False
         self.insert_gate: threading.Event | None = None  # set => inserts hang until released
+        self.stamped: list[int] = []
+        self.stamp_delay = 0.0
+        self.insert_calls = 0
 
 
 def _install_db(ex, db: _LatchDB):
-    def _insert(sid, day, source, detail):
+    def _insert(rows):
+        db.insert_calls += 1
         if db.insert_gate is not None:
             db.insert_gate.wait(5)
         if db.fail_inserts:
             raise RuntimeError("insert failed")
-        db.latches.add((sid, day))
+        for sid, day, _src, _det in rows:
+            db.latches.add((sid, day))
+
+    def _stamp(stamps):
+        if db.stamp_delay:
+            time.sleep(db.stamp_delay)
+        db.stamped.extend(sid for sid, _f in stamps)
 
     def _query(today):
         if db.fail_reads:
@@ -77,8 +88,9 @@ def _install_db(ex, db: _LatchDB):
         ledger = ex_mod._daily_loss_latched_strategy_ids(db.ledger, {})
         return table, ledger
 
-    ex._insert_daily_loss_latch_row = _insert
+    ex._insert_daily_loss_latch_rows = _insert
     ex._query_daily_loss_latches = _query
+    ex._stamp_dll_close_reasons = _stamp
 
 
 def _executor(strategies, db: _LatchDB | None = None):
@@ -105,15 +117,28 @@ def _executor(strategies, db: _LatchDB | None = None):
     ex._flatten_with_verify = _fake_flatten
     ex._close_position = _fake_close
     ex._flatten_booking_price = lambda s, px: (px, None)
-    ex._stamp_position_close_reason = lambda s, reason, pos_id=None: ex.stamps.append((s.id, reason))
+    def _no_inline_stamp(*a, **k):
+        raise AssertionError("the DLL flatten must not stamp inline")
+
+    ex._stamp_position_close_reason = _no_inline_stamp
     ex.md_feed = SimpleNamespace(get_bars=lambda *a, **k: pd.DataFrame({"Close": [3.26]}))
     return ex
 
 
 async def _drain(ex):
-    tasks = list(getattr(ex, "_daily_loss_latch_tasks", set()))
-    if tasks:
+    for _ in range(20):  # flushes may respawn themselves for late-queued work
+        tasks = list(getattr(ex, "_daily_loss_latch_tasks", set()))
+        if not tasks:
+            return
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _hydrate(ex, day):
+    async def _go():
+        ok = await ex._hydrate_daily_loss_latches(day)
+        await _drain(ex)
+        return ok
+    return asyncio.run(_go())
 
 
 def _flatten_and_drain(ex):
@@ -141,7 +166,7 @@ def test_replay_2026_10_08_flatten_then_reentry_is_blocked(caplog):
     with caplog.at_level(logging.WARNING, logger=ex_mod.log.name):
         _flatten_and_drain(ex)
     assert ex.flatten_calls == [1315]
-    assert (1315, ex_mod._CLOSE_REASON_DLL_FLATTEN) in ex.stamps
+    assert ex.db.stamped == [1315]  # secondary stamp, off the urgent path
     assert (1315, _today_et()) in ex.db.latches  # durable row written
     assert s.current_position == 0 and s.daily_pnl == -10.0
     assert _msgs(caplog, "daily_loss_latch_set: strategy_id=1315")
@@ -208,7 +233,7 @@ def test_can_trade_dll_branch_sets_latch_in_run_loop():
     tail = src[call:call + 4000]
     assert 'if reason == "daily_loss_limit":' in tail
     assert 'self._set_daily_loss_latch(strategy, "can_trade")' in tail
-    assert "self._hydrate_daily_loss_latches(last_daily_reset)" in src
+    assert "await self._hydrate_daily_loss_latches(last_daily_reset)" in src
     assert "self._daily_loss_latch_maintenance_loop()" in src
 
 
@@ -234,7 +259,7 @@ def test_next_day_clears_and_stale_latch_never_blocks():
     # Yesterday's durable row never hydrates today.
     ex.db.latches.add((1315, TODAY))
     ex2 = _executor([s], db=ex.db)
-    assert ex2._hydrate_daily_loss_latches(TOMORROW) is True
+    assert _hydrate(ex2, TOMORROW) is True
     assert not ex2._daily_loss_latched(s, today=TOMORROW)
 
 
@@ -262,7 +287,7 @@ def test_restart_rehydrates_latch_from_table():
     s2 = _strategy(current_position=0, daily_pnl=-10.0, unrealized_pnl=0.0)
     ex2 = _executor([s2], db)
     assert not ex2._daily_loss_latched(s2)
-    assert ex2._hydrate_daily_loss_latches(_today_et()) is True
+    assert _hydrate(ex2, _today_et()) is True
     assert ex2._daily_loss_latch_blocks_entry(s2, "signal")
 
 
@@ -273,7 +298,7 @@ def test_restart_rehydrates_from_ledger_and_backfills_table():
     ex = _executor([s], db)
 
     async def _go():
-        assert ex._hydrate_daily_loss_latches(_today_et()) is True
+        assert await ex._hydrate_daily_loss_latches(_today_et()) is True
         await _drain(ex)
     asyncio.run(_go())
     assert ex._daily_loss_latched(s)
@@ -287,7 +312,7 @@ def test_sol1_unloaded_seat_latch_survives_hydration_and_reload():
     db.latches.add((777, _today_et()))  # seat latched earlier today, now disabled
     loaded = _strategy(1315, current_position=0)
     ex = _executor([loaded], db)
-    assert ex._hydrate_daily_loss_latches(_today_et()) is True
+    assert _hydrate(ex, _today_et()) is True
     # Re-enabled later today: _reload_strategies rebuilds LiveStrategy objects.
     reloaded = _strategy(777, current_position=0)
     ex.strategies = [loaded, reloaded]
@@ -302,7 +327,7 @@ def test_sol2_protective_insert_during_unknown_gate_does_not_clear_it():
     db.fail_reads = True
     a, b = _strategy(1315), _strategy(1400, current_position=0, unrealized_pnl=0.0)
     ex = _executor([a, b], db)
-    assert ex._hydrate_daily_loss_latches(_today_et()) is False
+    assert _hydrate(ex, _today_et()) is False
     assert ex._daily_loss_latched(b)  # fleet gate
     _flatten_and_drain(ex)            # protective latch + successful insert for a
     assert (1315, _today_et()) in db.latches
@@ -335,10 +360,10 @@ def test_sol3_crash_after_latch_before_booking_restart_still_latched():
         asyncio.run(ex._run_protective_dll_flatten())
     except SystemExit:
         pass
-    assert ex.stamps == []
+    assert ex.db.stamped == []
     assert (1315, _today_et()) in db.latches
     ex2 = _executor([_strategy(current_position=0)], db)
-    assert ex2._hydrate_daily_loss_latches(_today_et()) is True
+    assert _hydrate(ex2, _today_et()) is True
     assert ex2._daily_loss_latched(ex2.strategies[0])
 
 
@@ -424,3 +449,131 @@ def test_maintenance_loop_yields_even_with_stubbed_sleep(monkeypatch):
         return None
 
     asyncio.run(_go())
+
+
+# ---- Sol round-3 regressions: isolation + bounded transactions ----
+
+def test_sol_r3_blocked_insert_does_not_starve_default_executor():
+    db = _LatchDB()
+    db.insert_gate = threading.Event()  # the latch insert wedges
+    s = _strategy()
+    ex = _executor([s], db)
+
+    async def _go():
+        await ex._run_protective_dll_flatten()
+        await asyncio.sleep(0.05)  # let the wedged insert occupy its thread
+        # Unrelated money-path to_thread work still runs promptly.
+        starved = False
+        try:
+            await asyncio.wait_for(asyncio.to_thread(lambda: 42), timeout=1.0)
+        except asyncio.TimeoutError:
+            starved = True
+        # Retries while the attempt is still running are single-flight skips.
+        await ex._daily_loss_latch_maintenance_once()
+        await ex._daily_loss_latch_maintenance_once()
+        calls_while_wedged = db.insert_calls
+        db.insert_gate.set()
+        await _drain(ex)
+        return starved, calls_while_wedged
+
+    starved, calls = asyncio.run(_go())
+    assert starved is False
+    assert calls == 1
+    pool = ex._daily_loss_latch_pool
+    assert pool._max_workers == 1
+    assert pool._thread_name_prefix == "dll-latch"
+    ex._daily_loss_latch_pool.shutdown(wait=False)
+
+
+def test_sol_r3_slow_stamp_does_not_delay_second_seats_flatten():
+    db = _LatchDB()
+    db.stamp_delay = 0.15
+    a, b = _strategy(1315), _strategy(1326, unrealized_pnl=-1240.0, daily_loss_limit=1000.0)
+    ex = _executor([a, b], db)
+    flatten_times = []
+
+    async def _flatten(strategy, instrument, *aa, **kw):
+        flatten_times.append(time.monotonic())
+        ex.flatten_calls.append(strategy.id)
+        return True
+
+    ex._flatten_with_verify = _flatten
+
+    async def _go():
+        t0 = time.monotonic()
+        await ex._run_protective_dll_flatten()
+        elapsed = time.monotonic() - t0
+        await _drain(ex)
+        return elapsed
+
+    elapsed = asyncio.run(_go())
+    assert ex.flatten_calls == [1315, 1326]
+    assert flatten_times[1] - flatten_times[0] < 0.1
+    assert elapsed < 0.1
+    assert sorted(db.stamped) == [1315, 1326]  # stamps still land, later
+
+
+class _RecordingSession:
+    def __init__(self):
+        self.sql: list[str] = []
+        self.params: list = []
+
+    def execute(self, stmt, params=None):
+        self.sql.append(str(stmt))
+        self.params.append(params)
+        return SimpleNamespace(fetchall=lambda: [])
+
+
+def test_latch_db_ops_run_in_bounded_transactions(monkeypatch):
+    calls = []
+    session = _RecordingSession()
+
+    @contextmanager
+    def _bounded(statement_timeout=None, lock_timeout=None):
+        calls.append((statement_timeout, lock_timeout))
+        yield session
+
+    def _unbounded(*a, **k):
+        raise AssertionError("latch DB work must use get_db_bounded")
+
+    monkeypatch.setattr(ex_mod, "get_db_bounded", _bounded)
+    monkeypatch.setattr(ex_mod, "get_db", _unbounded)
+    ex = ex_mod.StrategyExecutor.__new__(ex_mod.StrategyExecutor)
+    ex._insert_daily_loss_latch_rows([(1315, TODAY, "protective_flatten", {}), (1326, TODAY, "can_trade", {})])
+    ex._query_daily_loss_latches(TODAY)
+    ex._stamp_dll_close_reasons([(1315, datetime(2026, 10, 8, 16, 18))])
+    assert calls == [("5s", "2s")] * 3
+    inserts = [q for q in session.sql if "INSERT INTO live_daily_loss_latches" in q]
+    assert len(inserts) == 1  # one batched statement for both rows
+    assert "ON CONFLICT (strategy_id, trade_date) DO NOTHING" in inserts[0]
+
+
+def test_get_db_bounded_issues_set_local_timeouts(monkeypatch):
+    """The bound itself: SET LOCAL (set_config(..., true)) statement + lock timeouts."""
+    from src.database import connection as conn
+
+    session = _RecordingSession()
+
+    @contextmanager
+    def _fake_get_db():
+        yield session
+
+    monkeypatch.setattr(conn, "get_db", _fake_get_db)
+    with conn.get_db_bounded(
+        statement_timeout=ex_mod.PRE_SEND_STATEMENT_TIMEOUT,
+        lock_timeout=ex_mod.PRE_SEND_LOCK_TIMEOUT,
+    ):
+        pass
+    joined = " ".join(session.sql)
+    assert "set_config('lock_timeout'" in joined and "set_config('statement_timeout'" in joined
+    assert {"lock_timeout": "2s"} in session.params
+    assert {"statement_timeout": "5s"} in session.params
+
+
+def test_no_latch_db_work_on_default_executor():
+    src = inspect.getsource(ex_mod.StrategyExecutor)
+    start = src.index("# ── #2143: per-strategy")
+    end = src.index("async def _run_protective_dll_flatten")
+    block = src[start:end]
+    assert "asyncio.to_thread(" not in block
+    assert "run_in_executor(None" not in block

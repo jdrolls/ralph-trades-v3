@@ -213,6 +213,7 @@ def _one_tick_executor(check_fills, *, clock=None) -> StrategyExecutor:
     executor.md_feed = SimpleNamespace(set_instruments=MagicMock(), connect=AsyncMock())
     executor._hydrate_recovery_tasks_on_startup = MagicMock()
     executor._hydrate_eval_settlement_tasks_on_startup = MagicMock()
+    executor._hydrate_daily_loss_latches = AsyncMock(return_value=True)
     executor._validate_follower_accounts_against_broker = AsyncMock()
     executor._reconcile_positions = AsyncMock()
 
