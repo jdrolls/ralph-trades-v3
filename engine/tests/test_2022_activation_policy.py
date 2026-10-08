@@ -430,6 +430,7 @@ async def _run_one_signal_loop_tick(
     executor.md_feed = SimpleNamespace(set_instruments=Mock(), connect=AsyncMock())
     executor._hydrate_recovery_tasks_on_startup = Mock()
     executor._hydrate_eval_settlement_tasks_on_startup = Mock()
+    executor._hydrate_daily_loss_latches = Mock(return_value=True)
     executor._validate_follower_accounts_against_broker = AsyncMock()
     executor._reconcile_positions = AsyncMock()
     executor._warmup_position_state = AsyncMock()

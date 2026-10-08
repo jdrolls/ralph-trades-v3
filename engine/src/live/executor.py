@@ -226,6 +226,32 @@ def _unrealized_dll_breached(
     return (daily_pnl + unrealized_pnl) <= -daily_loss_limit
 
 
+def _daily_loss_latched_strategy_ids(
+    closed_rows,
+    daily_loss_limits: dict[int, Optional[float]],
+) -> set[int]:
+    """#2143: strategies whose DLL latch must be re-armed from today's ledger.
+
+    ``closed_rows`` are today's closed ``live_positions`` rows (attributes
+    ``live_strategy_id``, ``realized_pnl``, ``close_reason``) ordered by
+    ``closed_at``. A strategy is latched when (a) any close today carries the
+    protective-DLL-flatten attribution, or (b) its running realized P&L
+    crossed ``-daily_loss_limit`` at any point today (a later win cannot
+    un-latch it — entries were already blocked when it crossed).
+    """
+    latched: set[int] = set()
+    running: dict[int, float] = {}
+    for row in closed_rows:
+        sid = int(row.live_strategy_id)
+        if (getattr(row, "close_reason", None) or "") == _CLOSE_REASON_DLL_FLATTEN:
+            latched.add(sid)
+        running[sid] = running.get(sid, 0.0) + float(row.realized_pnl or 0.0)
+        limit = daily_loss_limits.get(sid)
+        if limit is not None and limit > 0 and running[sid] <= -limit:
+            latched.add(sid)
+    return latched
+
+
 def _coerce_max_entries_per_day(parameters: Optional[dict]) -> int:
     """Hydrate LiveStrategy.max_entries_per_day without changing legacy default."""
     try:
@@ -1105,6 +1131,11 @@ _CLOSE_REASON_NAKED_BRACKET = "naked_bracket_remediation"
 #     async via the #752 OrderUpdate webhook) and the open entry was flattened.
 _CLOSE_REASON_SL_OVERLAP = "sl_overlap_flatten"
 _CLOSE_REASON_SL_REJECT = "sl_reject_flatten"
+
+# #2143: protective unrealized-DLL flatten attribution. Also the durable half of
+# the per-trading-day DLL latch: startup hydration re-derives the latch from any
+# position closed today with this reason (see _hydrate_daily_loss_latches).
+_CLOSE_REASON_DLL_FLATTEN = "daily_loss_limit_flatten"
 
 # #1854: bounded windows for the post-dispatch safety tasks. The overlap
 # flatten-after-fill waits this long for the entry fill to appear in
@@ -6397,6 +6428,10 @@ class StrategyExecutor:
         # A next-bar signal can wait across ticks after the signal loop checked
         # risk. Recheck the configured seat DLL at the actual dispatch boundary;
         # crossing it while pending must not send a broker order.
+        # #2143: this is the single broker-entry chokepoint (signal_close and
+        # deferred next_bar_open); a DLL latched today refuses it outright.
+        if self._daily_loss_latch_blocks_entry(strategy, f"dispatch:{mode}"):
+            return
         if _unrealized_dll_breached(
             getattr(strategy, "daily_pnl", 0.0),
             getattr(strategy, "unrealized_pnl", 0.0),
@@ -6410,6 +6445,7 @@ class StrategyExecutor:
                 -strategy.daily_loss_limit,
                 mode,
             )
+            self._set_daily_loss_latch(strategy, f"dispatch:{mode}")
             return
         # Deferred dispatch still samples Apex intraday telemetry at the broker
         # chokepoint, but telemetry is diagnostic only.  It cannot resize or veto
@@ -14164,6 +14200,161 @@ class StrategyExecutor:
             or getattr(strategy, "orphan_quarantined_at", None) is not None
         )
 
+    # ── #2143: per-strategy, per-trading-day daily-loss-limit latch ──────────
+    # The DLL threshold checks are stateless: a protective flatten booked at a
+    # frozen NT price can leave realized P&L under the limit, so the very next
+    # signal passed. The latch lives on the executor (not LiveStrategy) so a
+    # hot reload — which rebuilds every LiveStrategy — cannot drop it. It is
+    # keyed by the ET trade date used by the existing daily reset, so a stale
+    # latch from a prior day never blocks today. Durability across restart is
+    # the position ledger: hydration re-derives it at startup from today's
+    # closes (no new column). Entry-only: no exit/flatten/bracket/orphan path
+    # consults it.
+
+    def _set_daily_loss_latch(
+        self, strategy, source: str, today: Optional[date] = None,
+    ) -> None:
+        """Latch new entries off for ``strategy`` for the trade date. Never raises."""
+        try:
+            day = today or datetime.now(ET).date()
+            latches = self.__dict__.get("_daily_loss_latches")
+            if latches is None:
+                latches = {}
+                self._daily_loss_latches = latches
+            if latches.get(strategy.id) == day:
+                return
+            latches[strategy.id] = day
+        except Exception as e:  # noqa: BLE001 — latch code must never break the loop
+            # Cannot record the latch: fail toward blocking entries for the day.
+            try:
+                self._daily_loss_latch_unknown_day = today or datetime.now(ET).date()
+            except Exception:  # noqa: BLE001
+                pass
+            log.error(
+                "daily_loss_latch_set_failed: strategy_id=%s source=%s error=%s "
+                "— entries blocked fail-closed",
+                getattr(strategy, "id", None), source, e,
+            )
+            return
+        try:
+            log.warning(
+                "daily_loss_latch_set: strategy_id=%d trade_date=%s source=%s "
+                "daily_pnl=%s unrealized=%s limit=%s — new entries blocked until "
+                "the daily reset",
+                strategy.id, day, source,
+                getattr(strategy, "daily_pnl", None),
+                getattr(strategy, "unrealized_pnl", None),
+                getattr(strategy, "daily_loss_limit", None),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _daily_loss_latched(self, strategy, today: Optional[date] = None) -> bool:
+        """True when new entries are latched off. Fails closed (True) on error."""
+        try:
+            day = today or datetime.now(ET).date()
+            if getattr(self, "_daily_loss_latch_unknown_day", None) == day:
+                self._retry_daily_loss_latch_hydration(day)
+                if getattr(self, "_daily_loss_latch_unknown_day", None) == day:
+                    return True
+            latches = self.__dict__.get("_daily_loss_latches") or {}
+            return latches.get(strategy.id) == day
+        except Exception as e:  # noqa: BLE001
+            log.error(
+                "daily_loss_latch_read_failed: strategy_id=%s error=%s "
+                "— entry blocked fail-closed",
+                getattr(strategy, "id", None), e,
+            )
+            return True
+
+    def _daily_loss_latch_blocks_entry(
+        self, strategy, source: str, today: Optional[date] = None,
+    ) -> bool:
+        """Entry-path gate: log ``entry_blocked reason=daily_loss_latched`` (throttled)."""
+        if not self._daily_loss_latched(strategy, today=today):
+            return False
+        try:
+            ledger = self.__dict__.get("_daily_loss_latch_block_log")
+            if ledger is None:
+                ledger = {}
+                self._daily_loss_latch_block_log = ledger
+            now = _time_mod.monotonic()
+            key = (strategy.id, source)
+            if now - ledger.get(key, float("-inf")) >= 300.0:
+                ledger[key] = now
+                log.warning(
+                    "entry_blocked: strategy_id=%d reason=daily_loss_latched source=%s",
+                    strategy.id, source,
+                )
+        except Exception:  # noqa: BLE001 — logging must not unblock or raise
+            pass
+        return True
+
+    def _clear_stale_daily_loss_latches(self, today: date) -> None:
+        """Daily-reset boundary: drop latches from prior trade dates. Never raises."""
+        try:
+            latches = self.__dict__.get("_daily_loss_latches") or {}
+            for sid, day in list(latches.items()):
+                if day != today:
+                    latches.pop(sid, None)
+                    log.info(
+                        "daily_loss_latch_cleared: strategy_id=%d trade_date=%s new_trade_date=%s",
+                        sid, day, today,
+                    )
+            unknown = getattr(self, "_daily_loss_latch_unknown_day", None)
+            if unknown is not None and unknown != today:
+                self._daily_loss_latch_unknown_day = None
+        except Exception as e:  # noqa: BLE001
+            log.error("daily_loss_latch_clear_failed: error=%s", e)
+
+    def _hydrate_daily_loss_latches(self, today: date) -> bool:
+        """Startup: re-arm today's latches from the position ledger.
+
+        On a read failure, every seat is entry-blocked (fail closed) until a
+        later throttled retry succeeds; exits are unaffected.
+        """
+        try:
+            from sqlalchemy import text
+
+            day_start_utc, next_day_start_utc = _et_day_utc_bounds(today)
+            with get_db() as db:
+                rows = db.execute(
+                    text("""
+                        SELECT live_strategy_id, realized_pnl, close_reason
+                        FROM live_positions
+                        WHERE closed_at IS NOT NULL
+                          AND closed_at >= :day_start_utc
+                          AND closed_at < :next_day_start_utc
+                        ORDER BY live_strategy_id, closed_at, id
+                    """),
+                    {"day_start_utc": day_start_utc, "next_day_start_utc": next_day_start_utc},
+                ).fetchall()
+            limits = {s.id: s.daily_loss_limit for s in self.strategies}
+            latched = _daily_loss_latched_strategy_ids(rows, limits)
+        except Exception as e:  # noqa: BLE001
+            self._daily_loss_latch_unknown_day = today
+            self._daily_loss_latch_retry_at = _time_mod.monotonic() + 60.0
+            log.error(
+                "daily_loss_latch_hydration_failed: trade_date=%s error=%s — all "
+                "new entries blocked fail-closed until the ledger is readable",
+                today, e,
+            )
+            return False
+        self._daily_loss_latch_unknown_day = None
+        for strategy in self.strategies:
+            if strategy.id in latched:
+                self._set_daily_loss_latch(strategy, "startup_ledger", today=today)
+        log.info(
+            "daily_loss_latch_hydrated: trade_date=%s latched=%s",
+            today, sorted(latched),
+        )
+        return True
+
+    def _retry_daily_loss_latch_hydration(self, today: date) -> None:
+        if _time_mod.monotonic() < getattr(self, "_daily_loss_latch_retry_at", 0.0):
+            return
+        self._hydrate_daily_loss_latches(today)
+
     async def _run_protective_dll_flatten(self) -> None:
         """Per-tick V4.1.14 DLL protective flatten (extracted from run() for #1639)."""
         # V4.1.14: Mid-session force-flatten when unrealized + realized P&L
@@ -14181,6 +14372,9 @@ class StrategyExecutor:
                 )
                 and _s.id not in self._flatten_pending
             ):
+                # #2143: the breach latches new entries off for the trade date
+                # whether or not the flatten below can be sent.
+                self._set_daily_loss_latch(_s, "protective_flatten")
                 # #1639: a latched seat's flatten is deterministically refused
                 # (no send). Skip instead of re-firing + re-paging every tick.
                 _latch_skip = self._skip_latched_per_tick_flatten(
@@ -14230,6 +14424,11 @@ class StrategyExecutor:
                         _flatten_ok = True
 
                     if _flatten_ok:
+                        # #2143: durable DLL attribution on the still-open row
+                        # (first-writer-wins beats the generic "flatten" stamp
+                        # in _close_position). Startup hydration reads it to
+                        # re-arm the latch after a restart. Best-effort.
+                        self._stamp_position_close_reason(_s, _CLOSE_REASON_DLL_FLATTEN)
                         _bars = self.md_feed.get_bars(_s.instrument_id, limit=1)
                         _exit = float(_bars.iloc[-1]["Close"]) if not _bars.empty else 0.0
                         _exit, _verified_exit = self._flatten_booking_price(_s, _exit)
@@ -17444,6 +17643,10 @@ class StrategyExecutor:
             strategy._last_evaluated_bar_time = None
             if closed_by_strategy.get(strategy.id, 0):
                 strategy.last_trade_date = today
+        # #2143: the trade-date rollover is the ONLY boundary that clears a
+        # daily-loss latch (latches are also date-keyed, so a missed clear
+        # still cannot block the new day).
+        self._clear_stale_daily_loss_latches(today)
 
     def _save_strategy_state(self, strategy: LiveStrategy) -> None:
         """Persist strategy runtime state to database."""
@@ -24251,6 +24454,11 @@ class StrategyExecutor:
         # same session_date does NOT create duplicates.
         self._write_session_events(last_daily_reset)
 
+        # #2143: re-arm today's daily-loss latches from the position ledger so
+        # a mid-day restart cannot re-open entries after a DLL hit. A read
+        # failure blocks entries fail-closed (exits unaffected) and retries.
+        self._hydrate_daily_loss_latches(last_daily_reset)
+
         # V4.1.7: Log startup aggregate P&L as observation, not an entry gate.
         _startup_pnl = sum(s.daily_pnl for s in self.strategies)
         _startup_limit = self.risk.global_limits.global_daily_loss_limit
@@ -24685,6 +24893,16 @@ class StrategyExecutor:
                                 # Missing telemetry stays visible to RiskManager.
                                 _snapshot_stale = True
 
+                    # #2143: a DLL latched today blocks every new entry even
+                    # when the stateless threshold below would pass again
+                    # (flatten booked under the limit). Entry-only:
+                    # generate_signal never emits for an open position, and
+                    # protective/bracket/session exits run on other paths.
+                    if self._daily_loss_latch_blocks_entry(strategy, "signal"):
+                        _dbg_risk_blocked += 1
+                        _dbg_risk_reasons[strategy.id] = "daily_loss_latched"
+                        continue
+
                     can_trade, reason = self.risk.can_trade(
                         strategy_id=strategy.id,
                         current_position=strategy.current_position,
@@ -24709,6 +24927,9 @@ class StrategyExecutor:
                     if not can_trade:
                         _dbg_risk_blocked += 1
                         _dbg_risk_reasons[strategy.id] = reason
+                        if reason == "daily_loss_limit":
+                            # #2143: the DLL branch tripped — latch for the day.
+                            self._set_daily_loss_latch(strategy, "can_trade")
                         # #624 legacy writer: consume a historical cliff stamp if
                         # present. Under #2022 the risk manager never auto-disables
                         # or stamps maxDD cliffs, so configured DLL/position/operator
