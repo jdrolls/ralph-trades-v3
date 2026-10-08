@@ -165,6 +165,34 @@ def test_repair_lane_reselects_uncertain_rows_for_durable_re_evaluation():
     assert "ei.native_order_id" in sql
 
 
+def test_repair_lane_cannot_be_starved_by_unpersistable_or_unlinked_rows():
+    # Prod 2026-10-08: 28 Discarded + 2 Filled + 37 older Uncertain rows filled
+    # the 20-row oldest-first repair batch, so newly linked rejections were
+    # never re-evaluated. Unwritable statuses are excluded; linked and unlinked
+    # rows each get a reserved, per-pass-rotated share of the budget.
+    sql = finality._INTENTS_SQL
+    repairable = sql[sql.index("repairable AS ("):sql.index("repair_linked AS (")]
+    assert "status IN ('Sent', 'Pending', 'PartiallyFilled', 'Uncertain', 'Filled', 'Rejected')" in repairable
+    assert "date_trunc('minute', NOW())" in repairable
+    assert "WHERE durably_linked" in sql and "WHERE NOT durably_linked" in sql
+    assert sql.count("ORDER BY rotation_key, id") == 2
+
+
+def test_repair_budget_reserves_both_sub_lanes_and_sums_to_the_repair_budget(monkeypatch):
+    for budget in (2, 19, 20, 21):
+        monkeypatch.setattr(finality, "UNCERTAIN_REPAIR_BATCH_SIZE", budget)
+        fresh, linked, unlinked = finality._intents_sql_params()
+        assert fresh == finality.FRESH_INTENT_BATCH_SIZE
+        assert linked + unlinked == budget and linked >= unlinked >= 1
+
+
+def test_single_slot_repair_budget_alternates_between_sub_lanes(monkeypatch):
+    monkeypatch.setattr(finality, "UNCERTAIN_REPAIR_BATCH_SIZE", 1)
+    base = datetime(2026, 10, 8, 18, 0, tzinfo=timezone.utc)
+    served = {finality._intents_sql_params(base + timedelta(minutes=m))[1:] for m in range(2)}
+    assert served == {(1, 0), (0, 1)}
+
+
 # ---------------------------------------------------------------------------
 # A. reconciler linker — pure admission rules
 # ---------------------------------------------------------------------------

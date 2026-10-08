@@ -478,6 +478,22 @@ def outcomes_for(intents: Iterable[Intent], evidence: Iterable[Evidence], *, now
 
 # Queries intentionally select persisted evidence only.  No REST or broker lookup
 # belongs in this worker.
+def _intents_sql_params(now: datetime | None = None) -> tuple[int, int, int]:
+    """(fresh, linked repair, unlinked repair) budgets.
+
+    Each sub-lane is reserved half the repair budget. A budget of 1 cannot be
+    split, so the single slot alternates between sub-lanes by minute parity;
+    neither sub-lane is ever starved for more than one pass.
+    """
+    budget = UNCERTAIN_REPAIR_BATCH_SIZE
+    if budget < 2:
+        minute = int((now or datetime.now(timezone.utc)).timestamp() // 60)
+        linked = budget if minute % 2 == 0 else 0
+    else:
+        linked = (budget + 1) // 2
+    return FRESH_INTENT_BATCH_SIZE, linked, budget - linked
+
+
 _INTENTS_SQL = """
 WITH accepted_intents AS (
     SELECT ei.id::text, ei.live_order_id, ei.source_account, ei.canonical_contract,
@@ -499,12 +515,41 @@ WITH accepted_intents AS (
        AND finality_state IN ('pending', 'partial')
      ORDER BY created_at DESC, id DESC
      LIMIT %s
-), repair AS (
-    SELECT *, 1 AS repair_lane
+), repairable AS (
+    -- #2113: the repair lane must not starve. Only live statuses that
+    -- _persist_outcome can ever write (eligible + matching terminal) are
+    -- admitted, so permanently unpersistable rows (e.g. Discarded) cannot pin
+    -- the bounded batch.
+    SELECT *, (NULLIF(BTRIM(native_order_id), '') IS NOT NULL) AS durably_linked,
+           -- Stateless fair rotation: the reconciler runs about once a minute,
+           -- so a per-minute hash re-orders each tier every pass and no fixed
+           -- subset of non-terminalizing rows can monopolize the budget.
+           md5(id || to_char(date_trunc('minute', NOW()), 'YYYYMMDDHH24MI')) AS rotation_key
       FROM accepted_intents
-     WHERE status = 'Uncertain' OR finality_state IN ('uncertain', 'ambiguous')
-     ORDER BY created_at ASC, id ASC
+     WHERE (status = 'Uncertain' OR finality_state IN ('uncertain', 'ambiguous'))
+       AND status IN ('Sent', 'Pending', 'PartiallyFilled', 'Uncertain', 'Filled', 'Rejected')
+), repair_linked AS (
+    -- Rows with a durable native_order_id can actually terminalize, so they
+    -- get a reserved half of the repair budget...
+    SELECT * FROM repairable WHERE durably_linked
+     ORDER BY rotation_key, id
      LIMIT %s
+), repair_unlinked AS (
+    -- ...and unlinked rows (which may still terminalize by decision
+    -- fingerprint) always keep the other half.
+    SELECT * FROM repairable WHERE NOT durably_linked
+     ORDER BY rotation_key, id
+     LIMIT %s
+), repair AS (
+    SELECT id, live_order_id, source_account, canonical_contract, requested_action,
+           requested_quantity, created_at, status, finality_state, decision_fingerprint,
+           native_order_id, enabled_alert_seat, 1 AS repair_lane
+      FROM repair_linked
+    UNION ALL
+    SELECT id, live_order_id, source_account, canonical_contract, requested_action,
+           requested_quantity, created_at, status, finality_state, decision_fingerprint,
+           native_order_id, enabled_alert_seat, 1 AS repair_lane
+      FROM repair_unlinked
 )
 SELECT id, live_order_id, source_account, canonical_contract, requested_action,
        requested_quantity, created_at, status, decision_fingerprint, native_order_id,
@@ -742,7 +787,7 @@ def reconcile_entry_finality(now: datetime | None = None) -> dict[str, int]:
     alerts: list[tuple[Outcome, Intent]] = []
     with psycopg2.connect(DB_DSN) as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            cur.execute(_INTENTS_SQL, (FRESH_INTENT_BATCH_SIZE, UNCERTAIN_REPAIR_BATCH_SIZE))
+            cur.execute(_INTENTS_SQL, _intents_sql_params())
             intents = [_as_intent(row) for row in cur.fetchall()]
             evidence_by_id: dict[str, Evidence] = {}
             overflowed: set[str] = set()
