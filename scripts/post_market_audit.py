@@ -1469,6 +1469,126 @@ def hydrate_permissible_stop_evidence(session_factory, target_date, log_info):
             db.close()
 
 
+def _parse_enabled_flag(value):
+    """Parse a jsonb ``is_enabled`` text value; None means unknown."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered == "true":
+            return True
+        if lowered == "false":
+            return False
+    return None
+
+
+def session_enabled_from_history(
+    strategy_ids, current_enabled, transitions, window_start, window_end,
+) -> set[int]:
+    """Return the strategy IDs enabled at ANY instant in [window_start, window_end).
+
+    #2103 — Category I and AUDIT_CAT_F_COUNT must cover only seats that were
+    enabled during the session. ``transitions`` are ``live_strategies_audit``
+    rows that changed ``is_enabled`` (or INSERT/DELETE), as tuples
+    ``(row_id, operation, before_is_enabled, after_is_enabled, changed_at)``
+    with ``changed_at`` naive UTC. The opening state comes from the last
+    transition before the window, else the before-state of the first later
+    transition, else ``current_enabled``. Any unknown state is fail-safe
+    enabled, so findings are never silently dropped on ambiguous history.
+    """
+    window_start, window_end = _ts_naive(window_start), _ts_naive(window_end)
+    by_sid = defaultdict(list)
+    for row_id, operation, before, after, changed_at in transitions:
+        op = str(operation or "").upper()
+        before_flag = False if op == "INSERT" else _parse_enabled_flag(before)
+        after_flag = False if op == "DELETE" else _parse_enabled_flag(after)
+        by_sid[int(row_id)].append((_ts_naive(changed_at), before_flag, after_flag))
+
+    enabled: set[int] = set()
+    for sid in {int(s) for s in strategy_ids}:
+        rows = sorted(by_sid.get(sid, []), key=lambda row: row[0])
+        prior = [row for row in rows if row[0] < window_start]
+        later = [row for row in rows if row[0] >= window_start]
+        if prior:
+            opening = prior[-1][2]
+        elif later:
+            opening = later[0][1]
+        else:
+            opening = current_enabled.get(sid)
+        in_window = [row for row in later if row[0] < window_end]
+        if opening is None or opening or any(
+            row[2] is None or row[2] for row in in_window
+        ):
+            enabled.add(sid)
+    return enabled
+
+
+def load_session_enabled_strategy_ids(db, strategy_ids, target_date) -> set[int]:
+    """Read enablement history for the MT civil day of ``target_date``.
+
+    ``changed_at`` is a server-local (UTC on Dora postgres) naive timestamp,
+    compared against naive-UTC bounds exactly like the operator-disable
+    hydrator above. Raises on query failure; callers own the fail-safe.
+    """
+    ids = sorted({int(s) for s in strategy_ids})
+    if not ids:
+        return set()
+    start = MT.localize(datetime.combine(target_date, dtime.min)).astimezone(pytz.utc)
+    end = MT.localize(
+        datetime.combine(target_date + timedelta(days=1), dtime.min)
+    ).astimezone(pytz.utc)
+    current_rows = db.execute(text("""
+        SELECT id, is_enabled FROM live_strategies WHERE id = ANY(:ids)
+    """), {"ids": ids}).fetchall()
+    transitions = db.execute(text("""
+        SELECT row_id, operation,
+               before_state->>'is_enabled' AS before_enabled,
+               after_state->>'is_enabled' AS after_enabled,
+               changed_at
+        FROM live_strategies_audit
+        WHERE row_id = ANY(:ids)
+          AND (operation IN ('INSERT', 'DELETE')
+               OR (operation = 'UPDATE'
+                   AND (before_state->>'is_enabled')
+                       IS DISTINCT FROM (after_state->>'is_enabled')))
+        ORDER BY row_id, changed_at, id
+    """), {"ids": ids}).fetchall()
+    current = {int(sid): _parse_enabled_flag(flag) for sid, flag in current_rows}
+    return session_enabled_from_history(
+        ids, current, transitions,
+        start.replace(tzinfo=None), end.replace(tzinfo=None),
+    )
+
+
+def resolve_disabled_all_session_ids(
+    session_factory, strats, target_date, active_strategy_ids,
+) -> tuple[set[int], str | None]:
+    """Return (seats disabled for the whole session, fail-safe note or None).
+
+    Seats with same-day live positions/orders are never treated as disabled:
+    live activity contradicts the history, so those stay alerting. On any
+    read failure, every seat is treated as enabled and a note is returned.
+    """
+    sids = {int(s[0]) for s in strats}
+    db = None
+    try:
+        db = session_factory()
+        enabled = load_session_enabled_strategy_ids(db, sids, target_date)
+    except Exception as exc:  # noqa: BLE001 — fail-safe toward alerting
+        return set(), (
+            f"session-enablement history unavailable ({exc}) — treating every "
+            "audited seat as enabled; Category I stays fail-loud"
+        )
+    finally:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:  # noqa: BLE001
+                pass
+    active = {int(s) for s in active_strategy_ids}
+    return {sid for sid in sids if sid not in enabled and sid not in active}, None
+
+
 def load_candidate_decision_evidence(
     db, target_date: date, linked_fingerprints=None,
 ) -> tuple[dict[int, list[dict]], str | None]:
@@ -8310,6 +8430,72 @@ def extract_bench_fidelity_observations(
     return observations
 
 
+def extract_inactive_finding_observations(
+    categories: MutableMapping[str, list[dict]],
+    bench_strategy_ids: set[int],
+    disabled_all_session_ids: set[int],
+) -> tuple[list[dict], list[dict]]:
+    """#2103 — remove bench and disabled-all-session rows from FINDING_CATS.
+
+    The classifier can assign I_SUPPRESSION_DIVERGENCE to bench seats and to
+    seats that were disabled for the whole session (BT > live with no stop).
+    Neither is an execution-fidelity finding, so neither may count toward
+    AUDIT_CAT_F_COUNT or issue filing. Rows are preserved with their original
+    category as (bench_observations, disabled_observations); a seat that is
+    both bench and disabled is reported as bench.
+    """
+    bench_ids = set(bench_strategy_ids or ())
+    disabled_ids = set(disabled_all_session_ids or ())
+    bench_obs: list[dict] = []
+    disabled_obs: list[dict] = []
+    if not bench_ids and not disabled_ids:
+        return bench_obs, disabled_obs
+    for category, rows in list((categories or {}).items()):
+        if category not in FINDING_CATS:
+            continue
+        retained = []
+        for row in rows or []:
+            try:
+                strategy_id = _canonical_strategy_id(row.get("id"))
+            except (AttributeError, TypeError, ValueError):
+                retained.append(row)
+                continue
+            if strategy_id in bench_ids:
+                target = bench_obs
+            elif strategy_id in disabled_ids:
+                target = disabled_obs
+            else:
+                retained.append(row)
+                continue
+            observation = dict(row)
+            observation["original_category"] = category
+            target.append(observation)
+        categories[category] = retained
+    return bench_obs, disabled_obs
+
+
+def format_cat_f_count_lines(
+    findings_count: int, bench_observations, disabled_observations,
+) -> list[str]:
+    """Machine-readable Category F/I count lines (#1155, #2103).
+
+    ``AUDIT_CAT_F_COUNT`` stays the only verdict-bearing line, in its exact
+    ``^AUDIT_CAT_F_COUNT=[0-9]+$`` shape. Bench and disabled-all-session
+    counts are informational and counted as distinct strategies.
+    """
+    def _distinct(observations):
+        return len({
+            row.get("id") for row in observations or []
+            if row.get("original_category") in FINDING_CATS
+        })
+
+    return [
+        f"AUDIT_CAT_F_COUNT={int(findings_count)}",
+        f"AUDIT_CAT_F_BENCH_COUNT={_distinct(bench_observations)}",
+        f"AUDIT_CAT_F_DISABLED_COUNT={_distinct(disabled_observations)}",
+    ]
+
+
 def partition_bench_nt_findings(
     nt_findings: list[dict], bench_strategy_ids: set[int]
 ) -> tuple[list[dict], list[dict]]:
@@ -8571,6 +8757,7 @@ def compute_signal_parity(
     bt_entry_map: dict | None = None,
     source_degradation_by_strategy: dict[int, str] | None = None,
     halt_interval_evidence_by_strategy: dict[int, dict] | None = None,
+    disabled_all_session_ids: set | None = None,
 ) -> list[dict]:
     """Per-strategy signal-emission parity (issue #312).
 
@@ -8656,6 +8843,9 @@ def compute_signal_parity(
     for s in strats:
         sid = int(s[0])
         is_bench = sid in bench_strategy_ids
+        # #2103 — seats disabled for the whole session stay visible but never
+        # raise Category I / HARD (see render_signal_parity).
+        disabled_all_session = sid in (disabled_all_session_ids or set())
 
         emitted = int(emit_counts.get(sid, 0))
         executed = len(pos_map.get(sid, []))
@@ -8931,6 +9121,7 @@ def compute_signal_parity(
         records.append({
             "strategy_id": sid,
             "is_bench": is_bench,
+            "disabled_all_session": disabled_all_session,
             "signals_emitted_today": emitted,
             "signals_executed_today": executed,
             "backtest_signals_today": backtest,
@@ -8998,10 +9189,32 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
     lines: list[str] = []
     findings: list[dict] = []
 
-    non_bench = [r for r in records if not r["is_bench"]]
+    # #2103 — a seat disabled for the whole session cannot have suppressed
+    # anything; it is reported informationally and never reaches Category I.
+    disabled_all_session = [
+        r for r in records
+        if not r["is_bench"] and r.get("disabled_all_session")
+    ]
+    non_bench = [
+        r for r in records
+        if not r["is_bench"] and not r.get("disabled_all_session")
+    ]
     bench = [r for r in records if r["is_bench"]]
 
     lines.append("\nSIGNAL-EMISSION PARITY (issue #312)")
+    disabled_with_gap = [
+        r for r in disabled_all_session
+        if r["emitted_but_not_executed"] > 0 or r["expected_but_not_emitted"] > 0
+    ]
+    if disabled_with_gap:
+        lines.append(
+            f"  ℹ Disabled all session (informational, no Category I/HARD — #2103): "
+            + ", ".join(
+                f"id={r['strategy_id']}(emit_gap={r['emitted_but_not_executed']},"
+                f"expect_gap={r['expected_but_not_emitted']})"
+                for r in sorted(disabled_with_gap, key=lambda x: x["strategy_id"])
+            )
+        )
     if not non_bench:
         lines.append("  (no non-bench strategies enabled — nothing to compare)")
         return lines, findings
@@ -9685,6 +9898,8 @@ def write_signal_parity_jsonl(
             {
                 "strategy_id": r["strategy_id"],
                 "is_bench": r["is_bench"],
+                # #2103 — additive: seat was disabled for the whole session.
+                "disabled_all_session": bool(r.get("disabled_all_session", False)),
                 "matched": r["matched"],
                 "emitted_but_not_executed": r["emitted_but_not_executed"],
                 "expected_but_not_emitted": r["expected_but_not_emitted"],
@@ -10500,6 +10715,17 @@ def main() -> int:
     finally:
         db_risk_evidence.close()
 
+    # #2103 — seats disabled for the WHOLE session (per live_strategies_audit
+    # history + current is_enabled) never raise Category I / HARD and never
+    # count toward AUDIT_CAT_F_COUNT. Same-day live positions/orders override
+    # the history; a read failure treats every seat as enabled (fail-loud).
+    disabled_all_session_ids, enablement_note = resolve_disabled_all_session_ids(
+        SyncSessionLocal,
+        strats,
+        target_date,
+        active_strategy_ids=set(pos_map) | {int(o[0]) for o in orders},
+    )
+
     if args.run_backtests:
         print(f"\n⏳ Running backtest signal generation for {len(strats)} strategies...")
         print("   (source reconciliation is reused per instrument/session; use without "
@@ -10507,6 +10733,14 @@ def main() -> int:
 
     print(f"\nSESSION SUMMARY")
     print(f"  Strategies audited (enabled or disabled during session): {len(strats)}")
+    if enablement_note:
+        print(f"  ⚠ {enablement_note}")
+    else:
+        print(
+            "  Strategies disabled for the whole session (informational, no Category I/F): "
+            f"{len(disabled_all_session_ids)}"
+            + (f" {sorted(disabled_all_session_ids)}" if disabled_all_session_ids else "")
+        )
     print(f"  Strategies with trades: {len([s for s in strats if pos_map.get(s[0])])}")
     print(f"  Total live trades: {sum(len(v) for v in pos_map.values())}")
     print(f"  Total live P&L: ${sum(t['pnl'] for v in pos_map.values() for t in v):,.2f}")
@@ -11079,6 +11313,7 @@ def main() -> int:
         bt_entry_map=bt_entry_map,
         source_degradation_by_strategy=source_degradation_by_strategy,
         halt_interval_evidence_by_strategy=halt_interval_evidence_by_strategy,
+        disabled_all_session_ids=disabled_all_session_ids,
     )
     parity_lines, parity_findings = render_signal_parity(parity_records)
     for line in parity_lines:
@@ -11183,6 +11418,16 @@ def main() -> int:
             "non-bench roster (no fidelity-checked strategies today)."
         )
 
+    # #2103 — bench and disabled-all-session rows (e.g. classifier BT>live
+    # I_SUPPRESSION_DIVERGENCE on a seat that never ran) are observations,
+    # not findings. Pull them before the roster/rollup/issue-filing lanes.
+    bench_finding_observations, disabled_finding_observations = (
+        extract_inactive_finding_observations(
+            categories, bench_strategy_ids, disabled_all_session_ids
+        )
+    )
+    bench_fidelity_observations.extend(bench_finding_observations)
+
     # Summary
     for cat in CATEGORY_ROSTER:
         count = len(categories.get(cat, []))
@@ -11214,6 +11459,20 @@ def main() -> int:
                 f"{item.get('account', '?')})"
             )
 
+    if disabled_finding_observations:
+        print(
+            "\n  ℹ DISABLED-ALL-SESSION OBSERVATIONS (NON-ALERTING, #2103): "
+            f"{len({item['id'] for item in disabled_finding_observations})} strategies "
+            "(excluded from Category F/I count and issue filing)"
+        )
+        for item in disabled_finding_observations:
+            print(
+                "    disabled observation: "
+                f"{item['original_category']} Strategy {item['id']} "
+                f"({item.get('type', '?')} on {item.get('instr', '?')}, "
+                f"{item.get('account', '?')})"
+            )
+
     # Acceptable-variance rollup (issue #761 Workstream B): fold benign feed-drift
     # and live safety-gate categories into ONE matched/acceptable-variance subtotal
     # so the report visibly treats them as PASS — never as a finding or "unmatched".
@@ -11239,7 +11498,14 @@ def main() -> int:
     # rows), which is the false-recurrence signature this issue kept reopening on. Emit the
     # rollup's OWN count so consumers key on classification, never on prose. Machine-readable
     # contract: exactly one line, `AUDIT_CAT_F_COUNT=<int>`, at column 0.
-    print(f"\nAUDIT_CAT_F_COUNT={rollup['findings']}")
+    # #2103: only enabled, non-bench F/I rows count; bench and disabled-all-session
+    # counts follow on their own informational lines (never verdict-bearing).
+    cat_f_lines = format_cat_f_count_lines(
+        rollup["findings"], bench_fidelity_observations, disabled_finding_observations
+    )
+    print(f"\n{cat_f_lines[0]}")
+    for line in cat_f_lines[1:]:
+        print(line)
 
     audit_degradation = compute_audit_degradation(
         categories,
