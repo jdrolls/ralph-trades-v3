@@ -129,7 +129,10 @@ class FakePool:
             conn.close()
 
 
-def _start(pool=None, max_handlers=4, execution_reserved=2, read_timeout=0.4):
+def _start(pool=None, max_handlers=4, execution_reserved=2, read_timeout=0.4, accept_wait=0.0):
+    # accept_wait=0.0 pins these #1696 budget tests to immediate accept-time
+    # shedding; #2097's bounded accept backpressure is covered in
+    # test_2097_nt_fill_drops.py.
     pool = FakePool() if pool is None else pool
     server = _server.BoundedWebhookServer(
         ("127.0.0.1", 0),
@@ -137,6 +140,7 @@ def _start(pool=None, max_handlers=4, execution_reserved=2, read_timeout=0.4):
         max_handlers=max_handlers,
         execution_reserved=execution_reserved,
         read_timeout=read_timeout,
+        accept_wait=accept_wait,
         pool=pool,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
