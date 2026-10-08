@@ -2432,6 +2432,11 @@ class StrategyExecutor:
         # #571's alert guard does) would let a single-probe blip block a live
         # entry — the safety property #1437's body assumed was already in force.
         self._stale_tick_suspect_contract_counts: dict[str, int] = {}
+        # #2140: per-contract NT tick age (seconds, as of the last evaluation) and
+        # #1537 mode. The gate widens past ralph_stale_tick_entry_gate_roots only
+        # for a SUSTAINED freeze, which it judges from these.
+        self._stale_tick_suspect_contract_ages: dict[str, float] = {}
+        self._stale_tick_suspect_contract_modes: dict[str, str] = {}
         # #1437: when the last COMPLETED detector evaluation ran. The armed gate
         # refuses to act on a verdict older than _STALE_TICK_EVAL_MAX_AGE_S.
         self._stale_tick_last_eval_utc: Optional[datetime] = None
@@ -4364,6 +4369,8 @@ class StrategyExecutor:
         self._stale_tick_suspect_contracts = set()
         self._stale_tick_suspect_counts = {}
         self._stale_tick_suspect_contract_counts = {}
+        self._stale_tick_suspect_contract_ages = {}
+        self._stale_tick_suspect_contract_modes = {}
         self._stale_tick_last_eval_utc = None
 
     def _canonical_feed_gate_decision_for_read(self):
@@ -4914,9 +4921,13 @@ class StrategyExecutor:
              (``_STALE_TICK_EVAL_MAX_AGE_S``). If ``_check_stale_ticks`` stopped
              running, the last verdict expires instead of gating forever.
           5. The contract's root is in ``ralph_stale_tick_entry_gate_roots``
-             (default ``GC,MGC``). An out-of-scope root stays observe-only and
-             logs ``stale_tick_entry_gate_would_block`` — the per-ENTRY would-be
-             block rate #1437 asks for, which a per-probe alarm count cannot give.
+             (default ``GC,MGC``) OR (#2140) its NT clock is a SUSTAINED freeze:
+             last tick at least ``ralph_stale_tick_entry_gate_sustained_freeze_seconds``
+             old (default 900s) and mode not ``intermittent``. Any other
+             out-of-scope suspect stays observe-only and logs
+             ``stale_tick_entry_gate_would_block`` — the per-ENTRY would-be block
+             rate #1437 asked for. That rate (2026-09-28→10-08) split cleanly into
+             <=600s thin-contract gaps and >3,600s fleet-wide NT freezes.
 
         Exits and flattens are never gated: this is called only from the entry
         path, which ``generate_signal`` already restricts to flat seats.
@@ -4984,18 +4995,42 @@ class StrategyExecutor:
         fleet_wide = (not scope_tokens) or ("*" in scope_tokens)
         root = normalize_root(contract)
         instrument = strategy.live_instrument_id or strategy.instrument_id
+        age_s = (getattr(self, "_stale_tick_suspect_contract_ages", None) or {}).get(contract)
+        mode = (getattr(self, "_stale_tick_suspect_contract_modes", None) or {}).get(contract, "unknown")
+        age_txt = "unknown" if age_s is None else "%.0fs" % age_s
         if not fleet_wide and root not in scope:
+            # (5b) #2140 — a SUSTAINED freeze gates every root. The 2026-10-08 NG/ZB
+            # copier-source entries filled at a 5h-frozen price and the copier
+            # pushed wrong absolute brackets onto prop followers. Short
+            # thin-contract gaps (the #1437 worry) stay observe-only below.
+            from src.live.stale_tick_detector import is_sustained_freeze
+            try:
+                sustained_s = float(getattr(
+                    settings, "ralph_stale_tick_entry_gate_sustained_freeze_seconds", 900.0,
+                ))
+            except (TypeError, ValueError):
+                sustained_s = 900.0
+            if is_sustained_freeze(age_s, mode, sustained_s):
+                log.warning(
+                    "stale_tick_entry_gate_block: strategy_id=%d instrument=%s nt_contract=%s "
+                    "root=%s probes=%d nt_last_tick_age=%s mode=%s — sustained_freeze "
+                    "(>= %.0fs) outside gate scope %s",
+                    strategy.id, instrument, contract, root, probes_seen, age_txt, mode,
+                    sustained_s, sorted(scope),
+                )
+                return "stale_tick_suspect"
             log.warning(
                 "stale_tick_entry_gate_would_block: strategy_id=%d instrument=%s nt_contract=%s "
-                "root=%s probes=%d — observe-only (root outside gate scope %s); entry ALLOWED",
-                strategy.id, instrument, contract, root, probes_seen, sorted(scope),
+                "root=%s probes=%d nt_last_tick_age=%s mode=%s — observe-only (root outside "
+                "gate scope %s, not a sustained freeze); entry ALLOWED",
+                strategy.id, instrument, contract, root, probes_seen, age_txt, mode, sorted(scope),
             )
             return None
 
         log.warning(
             "stale_tick_entry_gate_block: strategy_id=%d instrument=%s nt_contract=%s probes=%d "
-            "— stale_tick_suspect active",
-            strategy.id, instrument, contract, probes_seen,
+            "nt_last_tick_age=%s mode=%s — stale_tick_suspect active",
+            strategy.id, instrument, contract, probes_seen, age_txt, mode,
         )
         return "stale_tick_suspect"
 
@@ -11834,8 +11869,14 @@ class StrategyExecutor:
             return
 
         # 3) Pure detection.
+        from src.live.stale_tick_detector import (
+            canonical_nt_contract,
+            retain_unconfirmed_suspects,
+        )
+
+        eval_now = datetime.now(timezone.utc)
         findings = detect_stale_ticks(
-            now_utc=datetime.now(timezone.utc),
+            now_utc=eval_now,
             ibkr_last_bar_utc=ibkr_last_bar_utc,
             nt_last_tick_utc=nt_last_tick_utc,
             nt_stale_threshold_s=nt_threshold,
@@ -11843,12 +11884,36 @@ class StrategyExecutor:
             instrument_nt_contracts=instrument_nt_contracts,
             nt_heartbeat_windows=nt_heartbeat_windows,
         )
-        if not findings:
+        # #2140 slip-through: a probe whose IBKR reference was merely UNPROVEN
+        # (the in-progress 1m bar is aged by its open time, so every probe in the
+        # first seconds of a minute sees not-yet-printed instruments as >60s old)
+        # is not evidence of recovery. Keep a previously confirmed suspect while
+        # its own NT heartbeat is still stale; a fresh NT tick or a missing
+        # heartbeat still clears it. Persistence is neither advanced nor reset.
+        confirmed_contracts = {f.nt_contract for f in findings if f.nt_contract}
+        carried = retain_unconfirmed_suspects(
+            now_utc=eval_now,
+            previous_contracts=set(getattr(self, "_stale_tick_suspect_contracts", set()) or set()),
+            confirmed_contracts=confirmed_contracts,
+            tracked_contracts={
+                c for c in (canonical_nt_contract(v) for v in instrument_nt_contracts.values()) if c
+            },
+            nt_last_tick_utc=nt_last_tick_utc,
+            nt_stale_threshold_s=nt_threshold,
+        )
+        if not findings and not carried:
             # Clear any prior suspect set — the feed recovered. This IS a completed
             # evaluation, so re-stamp the freshness clock the armed gate reads.
             self._clear_stale_tick_suspects()
-            self._stale_tick_last_eval_utc = datetime.now(timezone.utc)
+            self._stale_tick_last_eval_utc = eval_now
             return
+        prev_modes = dict(getattr(self, "_stale_tick_suspect_contract_modes", {}) or {})
+        for contract, age in sorted(carried.items()):
+            log.info(
+                "stale_tick_suspect_retained: nt_contract=%s nt_last_tick_age=%.0fs mode=%s "
+                "— IBKR reference unproven this probe; NT clock still stale",
+                contract, age, prev_modes.get(contract, "unknown"),
+            )
 
         # Expose suspect roots/contracts for the default-OFF #904 entry gate.
         # Contracts are authoritative when available; roots stay useful in logs.
@@ -11859,9 +11924,24 @@ class StrategyExecutor:
                 findings_by_root[f.root] = f
         current_roots = set(findings_by_root)
         self._stale_tick_suspect_roots = current_roots
-        self._stale_tick_suspect_contracts = {
-            f.nt_contract for f in findings if f.nt_contract
-        }
+        self._stale_tick_suspect_contracts = confirmed_contracts | set(carried)
+        # #2140: age + mode per suspect contract for the sustained-freeze rule.
+        # Several seats can map to one contract; keep the OLDEST age, matching
+        # findings_by_root. A carried contract refreshes its age from this probe's
+        # heartbeat and keeps its last confirmed mode.
+        contract_ages: dict[str, float] = {}
+        contract_modes: dict[str, str] = {}
+        for f in findings:
+            if not f.nt_contract:
+                continue
+            if f.nt_contract not in contract_ages or f.nt_last_tick_age_s > contract_ages[f.nt_contract]:
+                contract_ages[f.nt_contract] = float(f.nt_last_tick_age_s)
+                contract_modes[f.nt_contract] = f.mode
+        for contract, age in carried.items():
+            contract_ages[contract] = float(age)
+            contract_modes[contract] = prev_modes.get(contract, "unknown")
+        self._stale_tick_suspect_contract_ages = contract_ages
+        self._stale_tick_suspect_contract_modes = contract_modes
 
         if not hasattr(self, "_stale_tick_suspect_counts"):
             self._stale_tick_suspect_counts = {}
@@ -11876,13 +11956,15 @@ class StrategyExecutor:
         # #1437: the ARMED entry gate blocks per CONTRACT, so persistence is
         # counted per contract as well. A contract that clears (fresh tick, or a
         # roll onto a live month) resets to zero, exactly like the root counter.
+        # #2140: a contract merely CARRIED across an inconclusive probe keeps its
+        # count unchanged — that probe neither confirmed nor refuted the freeze.
         if not hasattr(self, "_stale_tick_suspect_contract_counts"):
             self._stale_tick_suspect_contract_counts = {}
         current_contracts = set(self._stale_tick_suspect_contracts)
         for contract in list(self._stale_tick_suspect_contract_counts):
             if contract not in current_contracts:
                 self._stale_tick_suspect_contract_counts.pop(contract, None)
-        for contract in current_contracts:
+        for contract in confirmed_contracts:
             self._stale_tick_suspect_contract_counts[contract] = (
                 self._stale_tick_suspect_contract_counts.get(contract, 0) + 1
             )

@@ -145,7 +145,7 @@ class Settings(BaseSettings):
     )
     ralph_stale_tick_entry_gate_enabled: bool = Field(
         default=True,
-        description="#904/#1437: ARMED entry gate; skip new entries whose traded NT contract is a PERSISTED stale_tick_suspect and whose root is in ralph_stale_tick_entry_gate_roots. Missing heartbeat / unresolved contract remains UNKNOWN and never gates; exits and flattens are never gated (the gate is only reachable from the flat-position entry path).",
+        description="#904/#1437/#2140: ARMED entry gate; skip new entries whose traded NT contract is a PERSISTED stale_tick_suspect and whose root is in ralph_stale_tick_entry_gate_roots OR whose NT clock is a sustained freeze (ralph_stale_tick_entry_gate_sustained_freeze_seconds). Missing heartbeat / unresolved contract remains UNKNOWN and never gates; exits and flattens are never gated (the gate is only reachable from the flat-position entry path).",
     )
     ralph_stale_tick_entry_gate_roots: str = Field(
         default="GC,MGC",
@@ -155,7 +155,23 @@ class Settings(BaseSettings):
             "most of RTH on 5 of 12 sessions (max age 4h02m) — the incident class that blew the Tradeify "
             "account — while every other root's suspect minutes collapse to two anomalous all-fleet days. "
             "Out-of-scope roots stay observe-only and log stale_tick_entry_gate_would_block on each entry "
-            "they WOULD have blocked, so widening the scope is decided on a per-entry rate, not a per-probe one."
+            "they WOULD have blocked, so widening the scope is decided on a per-entry rate, not a per-probe one. "
+            "#2140: an out-of-scope root IS gated once its suspect's NT clock is a sustained freeze — see "
+            "ralph_stale_tick_entry_gate_sustained_freeze_seconds."
+        ),
+    )
+    ralph_stale_tick_entry_gate_sustained_freeze_seconds: float = Field(
+        default=900.0,
+        description=(
+            "#2140: the ARMED entry gate blocks ANY root (not just ralph_stale_tick_entry_gate_roots) when "
+            "the persisted suspect's NT last tick is at least this old and its mode is not 'intermittent'. "
+            "Per-entry evidence 2026-09-28→10-08 (ralph-live journal): every out-of-scope "
+            "stale_tick_entry_gate_would_block was either <=600s old (thin-contract gaps — the #1437 false-block "
+            "worry, which stays observe-only) or >3,600s old (the NT feed frozen fleet-wide; 2026-10-08 NG/ZB "
+            "copier sources filled at a 5h-frozen price and the Apex Copier copied wrong absolute brackets to "
+            "the prop followers). 900s sits in that empty band and matches the longest isolated thin-contract "
+            "overnight gaps seen (NG/QM/ZB ~15-21 min). Age, not mode, is the signal: a real freeze flips to "
+            "mode=unknown mid-run and a healthy thin contract reads mode=frozen at 63s. <=0 disables (metals-only)."
         ),
     )
     ralph_stale_tick_persistence_probes: int = Field(

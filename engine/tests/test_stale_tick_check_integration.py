@@ -413,7 +413,7 @@ def test_entry_gate_cannot_reach_an_exit_or_a_flatten():
     ]
     assert len(call_sites) == 1, f"expected exactly one gate call site, found {len(call_sites)}"
     site = call_sites[0]
-    window = "\n".join(lines[max(0, site - 6):site + 20])
+    window = "\n".join(lines[max(0, site - 20):site + 20])
     assert "await self.generate_signal(strategy)" in window
     assert "to_dispatch.append" in window
 
