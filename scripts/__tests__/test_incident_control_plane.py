@@ -127,6 +127,11 @@ def test_control_plane_has_no_buzz_or_owner_pause_surface():
     ("resume", False, "host_resumed"),
     ("Resume\n", True, "host_kill_switch_invalid"),
     ("unexpected\n", True, "host_kill_switch_invalid"),
+    (" resume ", True, "host_kill_switch_invalid"),
+    ("\tresume\t", True, "host_kill_switch_invalid"),
+    ("\n\nresume\n\n", True, "host_kill_switch_invalid"),
+    ("resume\r\n", True, "host_kill_switch_invalid"),
+    ("resume\n\n", True, "host_kill_switch_invalid"),
     (None, True, "host_kill_switch_unavailable"),
     ("x" * 65, True, "host_kill_switch_unavailable"),
 ))

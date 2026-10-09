@@ -176,12 +176,14 @@ def load_control_plane_config(environ: Mapping[str, str] | None = None) -> Contr
 def _host_pause(path: str) -> tuple[bool, str]:
     """Fail closed for model remediation when local switch state is missing."""
     try:
-        value = _read_private_file(path, maximum=64).strip()
+        value = _read_private_file(path, maximum=64)
     except ControlPlaneConfigurationError:
         return True, "host_kill_switch_unavailable"
-    if value == "resume":
+    # Exact match only: this file is the sole pause source (#2121), so no
+    # whitespace normalisation beyond one optional trailing newline.
+    if value in ("resume", "resume\n"):
         return False, "host_resumed"
-    if value == "pause":
+    if value in ("pause", "pause\n"):
         return True, "host_paused"
     return True, "host_kill_switch_invalid"
 
