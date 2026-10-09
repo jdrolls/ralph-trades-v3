@@ -15,7 +15,9 @@
 //     detect a FROZEN NT feed BEFORE a stale fill is booked.
 //   - Discovers the instruments Ralph actually trades from ExecutionUpdate and
 //     OrderUpdate (config-free — an instrument appears the moment its first order
-//     is placed), plus any FullNames listed in SEED_INSTRUMENTS.
+//     is placed), plus each SEED_ROOTS root's current front contract (resolved
+//     via NT's rollover table at startup and every heartbeat) and the
+//     FALLBACK_FRONT_CONTRACTS list.
 //   - For each discovered instrument, subscribes to Level-1 market data and tracks
 //     the timestamp of the most recent tick (last_tick_utc = the TICK'S OWN feed
 //     time, not arrival time — a feed that replays a stale tick has a frozen tick
@@ -71,7 +73,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ── Configuration ──────────────────────────────────────────────────────
         // Bump ADDON_VERSION on every recompile so the deploy step can visually
         // confirm the new DLL loaded (look for the version string in NT Output).
-        private const string ADDON_VERSION = "v2026-10-08-issue2115-feed-self-heal-r6";
+        private const string ADDON_VERSION = "v2026-10-09-heartbeat-front-seeds";
         private const string AUTH_TOKEN_ENV = "RALPH_NT_WEBHOOK_TOKEN";
         private const bool FEED_SELF_HEAL_ENABLED = true;
         private const string FEED_SELF_HEAL_ENV = "RALPH_NT_FEED_SELF_HEAL";
@@ -105,28 +107,39 @@ namespace NinjaTrader.NinjaScript.AddOns
         private static readonly HashSet<string> FEED_SELF_HEAL_PROVIDERS =
             new HashSet<string>(new string[] { "IBKR" }, StringComparer.OrdinalIgnoreCase);
 
-        // Restart-safe early-subscribe list of instrument FullNames. This preserves
-        // liveness coverage after a clean NT restart, before a new order event can
-        // rediscover the account's active instruments.
-        private static readonly string[] SEED_INSTRUMENTS = new string[]
+        // Restart-safe early-subscribe coverage (#2115, #1977). After a clean NT
+        // restart nothing else hooks a contract until an order/position exists,
+        // and the executor's stale-tick + fleet-freeze gates then block the very
+        // entries that would discover it. So every traded ROOT is resolved to its
+        // CURRENT front contract through NT's rollover table at startup and on
+        // every heartbeat tick (TrySubscribeInstrument dedups by FullName), which
+        // makes each roll self-healing. A hardcoded seed list went stale and left
+        // only GC/MGC hooked (2026-10-08: tracked=16 scheduled=2).
+        private static readonly string[] SEED_ROOTS = new string[]
         {
-            "ES SEP26",
-            "GC DEC26",
-            "HG SEP26",
-            "M2K SEP26",
-            "MCL SEP26",
-            "MGC DEC26",
-            "MNQ SEP26",
-            "MYM SEP26",
-            "NG SEP26",
-            "NQ SEP26",
-            "PL OCT26",
-            "RTY SEP26",
-            "SI SEP26",
-            "UB SEP26",
-            "YM SEP26",
-            "ZB SEP26",
+            "CL", "ES", "GC", "HG", "M2K", "MCL", "MES", "MGC", "MNQ", "MYM", "NG",
+            "NQ", "PL", "QM", "RTY", "SI", "UB", "YM", "ZB", "ZF", "ZS",
         };
+
+        // Static fallback: the contracts the executor trades as of 2026-10-09, in
+        // NT FullName form "ROOT MM-YY". Also used to obtain each root's
+        // MasterInstrument for front resolution. Hooked too, so a resolver failure
+        // cannot recreate the 2026-10-08 state; a fallback whose contract month has
+        // already passed is skipped at runtime (never seed an expired contract).
+        private static readonly string[] FALLBACK_FRONT_CONTRACTS = new string[]
+        {
+            "CL 11-26", "ES 12-26", "GC 12-26", "HG 12-26", "M2K 12-26",
+            "MCL 11-26", "MES 12-26", "MGC 12-26", "MNQ 12-26", "MYM 12-26",
+            "NG 11-26", "NQ 12-26", "PL 01-27", "QM 11-26", "RTY 12-26",
+            "SI 12-26", "UB 12-26", "YM 12-26", "ZB 12-26", "ZF 12-26",
+            "ZS 11-26",
+        };
+
+        // Per-root failure keys already logged, so a persistent resolver failure
+        // logs once per (root, reason) instead of every 15 seconds.
+        private readonly HashSet<string> _seedFailuresLogged =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly object _seedLock = new object();
 
         private HttpClient _http;
         private bool _configured;
@@ -303,9 +316,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                         DiscoverExistingAccountInstruments(acct);
                     }
                 }
-                // Early-subscribe any seed instruments.
-                foreach (string full in SEED_INSTRUMENTS)
-                    TrySubscribeInstrumentByName(full);
+                // Early-subscribe every traded root's current front contract.
+                EnsureFrontContractSeeds();
                 Log($"Active — subscribed to {_subscribed.Count} account(s), {_mdSubscribed.Count} market-data instrument(s)");
             }
             else if (State == State.Terminated)
@@ -434,6 +446,88 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         // ── Market-data subscription + tick tracking ──────────────────────────
 
+        // Resolve and hook each root's front contract. Per-root failures are
+        // logged once and never stop the remaining roots.
+        //
+        // NT8 APIs relied on:
+        //   Instrument.GetInstrument("ROOT MM-YY")      -> Instrument (null if unknown)
+        //   instrument.MasterInstrument                  -> the root's MasterInstrument
+        //   MasterInstrument.GetNextExpiry(DateTime.Now) -> contract-month DateTime of
+        //       the current front per NT's rollover table (same call the self-heal
+        //       uses to decide which contract is the active front)
+        // The front FullName is then built as "ROOT MM-YY" from that DateTime.
+        private void EnsureFrontContractSeeds()
+        {
+            DateTime now = DateTime.Now;
+            DateTime currentMonth = new DateTime(now.Year, now.Month, 1);
+            for (int i = 0; i < SEED_ROOTS.Length; i++)
+            {
+                string root = SEED_ROOTS[i];
+                string fallbackName = FindFallbackContract(root);
+                try
+                {
+                    Instrument fallback = fallbackName == null ? null : Instrument.GetInstrument(fallbackName);
+                    if (fallback == null || fallback.MasterInstrument == null)
+                    {
+                        LogSeedFailureOnce(root, "fallback_unresolved", $"MD_SEED_UNRESOLVED root={root} instrument={fallbackName}");
+                        continue;
+                    }
+
+                    string frontName = null;
+                    try
+                    {
+                        DateTime frontExpiry = fallback.MasterInstrument.GetNextExpiry(now);
+                        if (frontExpiry != DateTime.MinValue && frontExpiry >= currentMonth)
+                            frontName = root + " " + frontExpiry.ToString("MM-yy", CultureInfo.InvariantCulture);
+                        else
+                            LogSeedFailureOnce(root, "no_front_expiry", $"MD_FRONT_RESOLVE_FAILED root={root} err=no_next_expiry");
+                    }
+                    catch (Exception ex)
+                    {
+                        LogSeedFailureOnce(root, "front_exception", $"MD_FRONT_RESOLVE_FAILED root={root} err={ex.Message}");
+                    }
+
+                    if (frontName != null)
+                    {
+                        Instrument front = Instrument.GetInstrument(frontName);
+                        if (front != null)
+                            TrySubscribeInstrument(front);
+                        else
+                            LogSeedFailureOnce(root, "front_unresolved:" + frontName, $"MD_FRONT_UNRESOLVED root={root} instrument={frontName}");
+                    }
+
+                    // Never seed an expired contract: hook the static fallback only
+                    // while its contract month has not passed.
+                    if (fallback.Expiry >= currentMonth)
+                        TrySubscribeInstrument(fallback);
+                    else
+                        LogSeedFailureOnce(root, "fallback_expired", $"MD_SEED_SKIPPED_EXPIRED root={root} instrument={fallbackName}");
+                }
+                catch (Exception ex)
+                {
+                    LogSeedFailureOnce(root, "seed_exception", $"MD_SEED_FAILED root={root} err={ex.Message}");
+                }
+            }
+        }
+
+        private static string FindFallbackContract(string root)
+        {
+            string prefix = root + " ";
+            foreach (string name in FALLBACK_FRONT_CONTRACTS)
+                if (name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    return name;
+            return null;
+        }
+
+        private void LogSeedFailureOnce(string root, string reason, string message)
+        {
+            bool first;
+            lock (_seedLock)
+                first = _seedFailuresLogged.Add(root + "|" + reason);
+            if (first)
+                Log(message);
+        }
+
         private void TrySubscribeInstrumentByName(string fullName)
         {
             if (string.IsNullOrWhiteSpace(fullName)) return;
@@ -556,6 +650,15 @@ namespace NinjaTrader.NinjaScript.AddOns
                 {
                     NinjaTrader.Core.Globals.MainThreadDispatcher.InvokeAsync(() =>
                     {
+                        // Re-resolve front contracts every heartbeat tick on NT's
+                        // main thread, independent of the self-heal kill switch.
+                        try
+                        {
+                            if (_configured && !_isTerminating)
+                                EnsureFrontContractSeeds();
+                        }
+                        catch (Exception ex) { Log($"MD_FRONT_SEED_TICK_FAILED err={ex.Message}"); }
+
                         try { EvaluateFeedSelfHeal(); }
                         catch (Exception ex)
                         {

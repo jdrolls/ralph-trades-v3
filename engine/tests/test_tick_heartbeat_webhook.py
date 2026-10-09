@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -84,23 +85,17 @@ def test_restart_safe_subscriptions_coexist_with_provider_owner_attribution():
     # seeds and per-account order/position snapshots. These checks live next to
     # provider-owner attribution so a future attribution-only replacement cannot
     # silently remove the liveness protections.
-    expected_seeds = (
-        "ES SEP26", "GC DEC26", "HG SEP26", "M2K SEP26",
-        "MCL SEP26", "MGC DEC26", "MNQ SEP26", "MYM SEP26",
-        "NG SEP26", "NQ SEP26", "PL OCT26", "RTY SEP26",
-        "SI SEP26", "UB SEP26", "YM SEP26", "ZB SEP26",
-    )
-    seed_start = _CS.index("private static readonly string[] SEED_INSTRUMENTS")
-    seed_end = _CS.index("private HttpClient", seed_start)
-    seeds = _CS[seed_start:seed_end]
-    actual_seeds = tuple(
-        line.strip().strip('",')
-        for line in seeds.splitlines()
-        if line.strip().startswith('"')
-    )
-    assert actual_seeds == expected_seeds
-    for retired_seed in ("GC AUG26", "MGC AUG26", "MES SEP26"):
-        assert retired_seed not in actual_seeds
+    # 2026-10-09: the hardcoded SEP26 seed list went stale (expired contracts,
+    # only GC/MGC hooked). Seeds are now root-resolved front contracts plus a
+    # static fallback list; scripts/__tests__/test_nt_heartbeat_front_seeds.py
+    # pins the full contract.
+    assert "private static readonly string[] SEED_INSTRUMENTS" not in _CS
+    seed_start = _CS.index("private static readonly string[] FALLBACK_FRONT_CONTRACTS")
+    seed_end = _CS.index("};", seed_start)
+    actual_seeds = re.findall(r'"([A-Z0-9]+ \d\d-\d\d)"', _CS[seed_start:seed_end])
+    for retired_seed in ("GC AUG26", "MGC AUG26", "MES SEP26", "ES SEP26", "PL OCT26"):
+        assert retired_seed not in _CS[seed_start:seed_end]
+    assert "ES 12-26" in actual_seeds and "GC 12-26" in actual_seeds
 
     active_start = _CS.index("else if (State == State.Active)")
     active_end = _CS.index("else if (State == State.Terminated)", active_start)
@@ -225,7 +220,7 @@ def test_resolve_provider_logs_all_failure_cases():
 
 def test_addon_version_bumped():
     # Must be bumped for the #2115 feed self-heal (round 6) deployment.
-    assert 'private const string ADDON_VERSION = "v2026-10-08-issue2115-feed-self-heal-r6";' in _CS
+    assert 'private const string ADDON_VERSION = "v2026-10-09-heartbeat-front-seeds";' in _CS
 
 
 def test_addon_writes_atomic_non_secret_runtime_configuration_receipt():
