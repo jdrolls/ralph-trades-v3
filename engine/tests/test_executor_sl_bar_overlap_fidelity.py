@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -30,6 +31,22 @@ def _make_strategy_for_overlap(action_quantity: int = 2) -> SimpleNamespace:
         last_trade_date=None,
         entries_today=0,
         _last_entry_bar_time=None,
+        # Fields read by the dispatch chokepoint (#553 real-account flag and
+        # the Apex intraday-eval telemetry predicate). Bench-seat defaults,
+        # mirroring the LiveStrategy dataclass defaults.
+        has_real_prop_account=False,
+        real_firm=None,
+        real_account_status=None,
+        real_apex_trail_type=None,
+        daily_pnl=0.0,
+        unrealized_pnl=0.0,
+        daily_loss_limit=None,
+        # #1943/#2134 dispatch-boundary state (bench seat, no live quarantine).
+        role="bench",
+        authorization_revision=0,
+        configuration_fingerprint="",
+        orphan_quarantined_at=None,
+        current_execution_intent_id=None,
     )
 
 
@@ -56,10 +73,30 @@ def _make_executor_for_overlap() -> StrategyExecutor:
     )
     ex._check_firm_news_lockout = MagicMock(return_value=None)
     ex._save_strategy_state = MagicMock(return_value=None)
-    ex._record_order = MagicMock(return_value=0)
+    ex._record_order = MagicMock(return_value=1)
     ex._fast_poll_after_send = AsyncMock(return_value=None)
     ex._record_news_suppression = MagicMock(return_value=None)
     ex._notify_trade = AsyncMock(return_value=None)
+    # #2134 dispatch chokepoint: a registered, fresh dispatcher lease and the
+    # durable pre-send writes (unconfirmed-entry quarantine claim + dispatch
+    # reservation) are DB-backed; stub them as succeeding so the test reaches
+    # the broker boundary it actually asserts on. The gates themselves are
+    # covered by tests/test_2134_dispatch_reservations.py.
+    ex._dispatcher_registered = True
+    ex._dispatcher_lease_ok_at = time.monotonic()
+    ex._quarantine_unconfirmed_entry = MagicMock(return_value=True)
+    ex._unwind_unconfirmed_entry_quarantine = MagicMock(return_value=None)
+    ex._reserve_entry_dispatch = MagicMock(return_value=True)
+    ex._shadow_execution_ledger = MagicMock(side_effect=RuntimeError("no ledger in unit test"))
+    # Post-send background watchers (#1854/#2020/#2122) — not under test here.
+    ex._sl_overlap_flatten_pending = set()
+    ex._sl_overlap_tasks = set()
+    ex._sl_overlap_flatten_after_fill = AsyncMock(return_value=None)
+    ex._copy_entry_reject_watchers = set()
+    ex._watch_async_copy_entry_reject = AsyncMock(return_value=None)
+    ex._spawn_copy_follower_watchers = MagicMock(return_value=None)
+    ex._async_sl_reject_watchers = set()
+    ex._watch_async_sl_reject = AsyncMock(return_value=None)
     return ex
 
 
