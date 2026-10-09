@@ -1134,13 +1134,22 @@ class TickOutcome:
     flatten: bool = False
 
 
-async def live_tick(ex, strategy, now_utc: datetime) -> TickOutcome:
-    """The per-strategy section of ``StrategyExecutor.run`` in production order."""
+async def live_tick(ex, strategy, now_utc: datetime, reconcile: Optional[Callable] = None) -> TickOutcome:
+    """The per-tick section of ``StrategyExecutor.run`` in production order.
+
+    run(): ``_check_fills`` (the replay's fill pass, before this) → session-
+    flatten snapshot → periodic ``_reconcile_positions`` (``reconcile``, real
+    reconciler replays only) → second snapshot of NEW candidates →
+    ``_process_pending_next_bar_entries`` → per-strategy gates → dispatch.
+    """
     from zoneinfo import ZoneInfo as _ZI
 
     out = TickOutcome()
-    # Session-flatten snapshot (run(): before reconcile and before the loop).
-    if strategy.id in ex._snapshot_session_flatten_candidates():
+    preclose = ex._snapshot_session_flatten_candidates()
+    if reconcile is not None:
+        await reconcile()
+    later = ex._snapshot_session_flatten_candidates() - preclose
+    if strategy.id in preclose or strategy.id in later:
         out.flatten = True
     await ex._process_pending_next_bar_entries()
     now_et = now_utc.astimezone(_ZI("America/New_York"))
@@ -1320,7 +1329,8 @@ class LiveReplay:
             await self.restart()
         self.clock.set(label + DECISION_LAG)
         self.ex._dispatcher_lease_ok_at = _time_mod.monotonic()
-        outcome = await live_tick(self.ex, self.strategy, self.clock.aware())
+        outcome = await live_tick(self.ex, self.strategy, self.clock.aware(),
+                                  reconcile=self._maybe_reconcile if self.real_reconcile else None)
         if outcome.flatten and self.broker.position is not None:
             # Production flattens via _flatten_session_snapshot → closeposition.
             # The fake broker models it as a market close at the next bar open.
@@ -1396,15 +1406,22 @@ class LiveReplay:
             if late:
                 self.technical.append({"kind": "late_ack_booked", "at": label, "seq": seq,
                                        "decision_entry_bar": order.sent_at.floor("min"), "entry_bar": nf["bar"]})
-        session_active = bool(s.session and s.session.is_active())
-        if session_active and (self._last_reconcile is None
-                               or label - self._last_reconcile >= pd.Timedelta(minutes=5)):
-            self._last_reconcile = label
-            await self.ex._reconcile_positions()
         # run() sleeps between passes, so tasks the pass scheduled (pages via
         # asyncio.ensure_future) execute before the next one.
         for _ in range(3):
             await asyncio.sleep(0)
+
+    async def _maybe_reconcile(self) -> None:
+        """run()'s 300 s ``_reconcile_positions``: AFTER the first session-flatten
+        snapshot, BEFORE the second one (live_tick calls this in that slot)."""
+        label = self.clock.now.floor("min") - pd.Timedelta(minutes=1)
+        if not any(st.session and st.session.is_active() for st in self.ex.strategies):
+            return
+        if self._last_reconcile is None or label - self._last_reconcile >= pd.Timedelta(minutes=5):
+            self._last_reconcile = label
+            await self.ex._reconcile_positions()
+            for _ in range(3):
+                await asyncio.sleep(0)
 
     async def _book(self, fill: dict, label: pd.Timestamp) -> None:
         s = self.strategy

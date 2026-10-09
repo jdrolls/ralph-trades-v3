@@ -138,26 +138,93 @@ def test_real_ib_async_is_not_shadowed_when_installed():
         assert not getattr(sys.modules["ib_async"], "__parity_stub__", False)
 
 
-def test_real_reconcile_replay_follows_run_fill_check_order():
-    """real_reconcile replays call the fill check, then the 300 s reconcile, before
-    the strategy loop — pin that run() still does the same."""
+# Per-tick calls whose ORDER decides behaviour (fills → flatten snapshot →
+# reconcile → new-candidate snapshot → next-bar entries → signal → dispatch).
+PER_TICK_CALLS = ("_check_fills", "_snapshot_session_flatten_candidates", "_reconcile_positions",
+                  "_process_pending_next_bar_entries", "generate_signal", "_dispatch_collected")
+
+
+def run_per_tick_sequence() -> list[str]:
+    """The complete ordered sequence of PER_TICK_CALLS inside run()'s loop body."""
+    import re
+
     from src.live.executor import StrategyExecutor
-    from tests.parity import harness
 
     run_src = inspect.getsource(StrategyExecutor.run)
-    loop = run_src.find("while self.running:")
-    assert loop != -1
-    _assert_in_order(run_src[loop:], [
-        "await self._check_fills()",
-        "_preclose_flatten_attempted = self._snapshot_session_flatten_candidates()",
-        "await self._reconcile_positions()",
-        "trade_signal = await self.generate_signal(strategy)",
-    ], "StrategyExecutor.run (fill/reconcile order)")
-    assert "await self._check_fills_crosstrade()" in inspect.getsource(StrategyExecutor._check_fills)
-    _assert_in_order(inspect.getsource(harness.LiveReplay._real_fill_pass), [
-        "await self.ex._check_fills_crosstrade()",
-        "await self.ex._reconcile_positions()",
-    ], "harness.LiveReplay._real_fill_pass")
+    body = run_src[run_src.index("while self.running:"):]
+    return [m.group(1) for m in re.finditer(r"self\.(%s)\(" % "|".join(PER_TICK_CALLS), body)]
+
+
+def test_run_per_tick_sequence_is_the_one_the_replay_models():
+    assert run_per_tick_sequence() == [
+        "_check_fills", "_snapshot_session_flatten_candidates", "_reconcile_positions",
+        "_snapshot_session_flatten_candidates", "_process_pending_next_bar_entries",
+        "generate_signal", "_dispatch_collected",
+    ], "run() per-tick order changed; re-audit LiveReplay.step / live_tick"
+
+
+async def _traced_real_replay(monkeypatch):
+    import pandas as pd
+
+    from src.live.executor import StrategyExecutor
+    from tests.parity.cases import replay_live
+    from tests.parity.test_broker_adverse_1901 import _mr_case
+
+    trace: list[tuple[str, object]] = []
+    # The replay calls _check_fills_crosstrade (run()'s _check_fills throttles on
+    # wall time and then routes to it for CrossTrade).
+    traced = {name: name for name in PER_TICK_CALLS if name != "_check_fills"}
+    traced["_check_fills_crosstrade"] = "_check_fills"
+    for attr, name in traced.items():
+        real = getattr(StrategyExecutor, attr)
+        if inspect.iscoroutinefunction(real):
+            async def wrapper(self, *a, __real=real, __name=name, **k):
+                trace.append((__name, None))
+                return await __real(self, *a, **k)
+        else:
+            def wrapper(self, *a, __real=real, __name=name, **k):
+                trace.append((__name, None))
+                return __real(self, *a, **k)
+        monkeypatch.setattr(StrategyExecutor, attr, wrapper)
+    await replay_live(_mr_case(), monkeypatch, real_reconcile=True, end_label=pd.Timestamp("2026-10-06 13:00"))
+    ticks, cur = [], None
+    for name, _ in trace:
+        if name == "_check_fills":
+            cur = [name]
+            ticks.append(cur)
+        elif cur is not None:
+            cur.append(name)
+    return ticks
+
+
+@pytest.mark.asyncio
+async def test_real_reconcile_replay_matches_the_complete_run_sequence(monkeypatch):
+    """Every replayed tick is run()'s sequence with only the conditional calls
+    (reconcile when due; signal/dispatch when the gates pass) left out — never
+    reordered — and fully-loaded ticks reproduce it exactly."""
+    prod = run_per_tick_sequence()
+    ticks = await _traced_real_replay(monkeypatch)
+    assert len(ticks) > 50
+    optional = {"_reconcile_positions", "generate_signal", "_dispatch_collected"}
+    for seq in ticks:
+        # run()'s sequence minus exactly the optional calls this tick did not make.
+        expected = [c for c in prod if c not in optional or c in seq]
+        assert seq == expected, f"replayed tick order {seq} != run() order {expected}"
+    assert any(seq == prod for seq in ticks), "no tick exercised the complete run() sequence"
+
+
+@pytest.mark.asyncio
+async def test_sol_r2_probe_reconcile_runs_between_the_flatten_snapshots(monkeypatch):
+    """Sol r2: the replay used to reconcile BEFORE the session-flatten snapshot;
+    run() takes the snapshot first (reconcile must not delay a close deadline) and
+    a second, new-candidates-only snapshot after it."""
+    ticks = await _traced_real_replay(monkeypatch)
+    reconciled = [seq for seq in ticks if "_reconcile_positions" in seq]
+    assert reconciled
+    for seq in reconciled:
+        r = seq.index("_reconcile_positions")
+        assert seq[:r] == ["_check_fills", "_snapshot_session_flatten_candidates"], seq
+        assert seq[r + 1] == "_snapshot_session_flatten_candidates", seq
 
 
 # Production decision logic the real_reconcile replay must run UNSTUBBED. Only
