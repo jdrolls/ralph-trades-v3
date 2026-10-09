@@ -314,9 +314,16 @@ Sol review probes replayed against a copy of the repo:
 - round 2: `_transient_retry_price_guard_ok` changed from SL/2 to SL×2; `quantity / 0` in a `_send_order_now` log argument; a property read in a log argument;
 - round 3: `_sl_reject_emergency_flatten` returning immediately; the faithful bypass flipped to `if False:`; the DLL condition removed from `RiskManager.can_trade`;
 - round 4: `CrossTradeClient.get_positions` returning `[]`; `_strict_read_rows` returning `[]`; `orderQty=99` injected in `TradovateClient.post`; `_record_order` returning `None`. Plus an unmapped or waived helper change caught by the backstop alone;
-- round 5: `Settings.ralph_live_backtest_faithful` annotation changed from `bool` to `str`. Under that annotation the input `"false"` is truthy, so faithful mode would turn on.
+- round 5: `Settings.ralph_live_backtest_faithful` annotation changed from `bool` to `str`. Under that annotation the input `"false"` is truthy, so faithful mode would turn on;
+- round 6: `# coding: unicode_escape` prepended to `executor.py`. Also a BOM, a latin-1 cookie, and a BOM with a conflicting cookie in `crosstrade/client.py`; all fail with `unsupported_source_encoding`. An explicit utf-8 cookie passes.
 
 ### Normalization
+
+**Source decoding.** Every guarded file is read as raw **bytes** and parsed with `compile(..., flags=ast.PyCF_ONLY_AST)`, so Python's own PEP 263 / BOM encoding detection applies exactly as it does in the interpreter.
+
+Execution-path files must be plain UTF-8: no byte-order mark, and no coding cookie other than utf-8/utf8. A file that breaks this rule, has an invalid declaration, or does not compile makes `check` fail first with `unsupported_source_encoding` or `unparseable_source`, before anything is attributed. `record` refuses it too.
+
+The detected encoding is also part of each file-level hash.
 
 The guard drops only:
 
