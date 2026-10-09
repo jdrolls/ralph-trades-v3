@@ -1321,33 +1321,41 @@ def load_frozen_reference(strats, session_factory=None) -> tuple[list, dict[int,
 
 def render_frozen_reference_lines(info: Mapping[int, Mapping]) -> list[str]:
     """Report section + additive ``AUDIT_FROZEN_REFERENCE_SUMMARY=`` marker.
-    Not verdict-bearing: AUDIT_VERDICT / AUDIT_CAT_F_COUNT are untouched."""
-    counts = Counter(item["reference_source"] for item in info.values())
-    drifted = {sid: item for sid, item in info.items() if item.get("drift")}
-    lines = ["\nFROZEN EXECUTION REFERENCE (#1901) — reference = seat's first persisted contract"]
+    Not verdict-bearing: AUDIT_VERDICT / AUDIT_CAT_F_COUNT are untouched.
+
+    Every DB-derived token (parameter keys/values, contract ids) is JSON-encoded
+    and every line is single-line sanitized, so a crafted parameter key can
+    never inject a second machine marker such as ``AUDIT_VERDICT=``.
+    """
+    def enc(value) -> str:
+        return json.dumps(value, default=str, ensure_ascii=True, sort_keys=True)
+
+    counts = Counter(str(item["reference_source"]) for item in info.values())
+    drifted = {int(sid): item for sid, item in info.items() if item.get("drift")}
+    lines = ["FROZEN EXECUTION REFERENCE (#1901) — reference = seat's first persisted contract"]
     for source, count in sorted(counts.items()):
-        lines.append(f"  reference_source={source}: {count} strategies")
+        lines.append(f"  reference_source={source}: {int(count)} strategies")
     for sid in sorted(info):
         item = info[sid]
         if item["reference_source"] != REFERENCE_SOURCE_FIRST_CONTRACT and not item.get("drift"):
-            lines.append(f"  Strategy {sid}: reference_source={item['reference_source']}")
+            lines.append(f"  Strategy {int(sid)}: reference_source={item['reference_source']}")
     for sid in sorted(drifted):
         item = drifted[sid]
         changes = "; ".join(
-            f"{c['key']}: first={json.dumps(c['first'], default=str)} "
-            f"current={json.dumps(c['current'], default=str)}"
+            f"key={enc(c['key'])}: first={enc(c['first'])} current={enc(c['current'])}"
             for c in item["drift"]["changes"])
         lines.append(
-            f"  ⚠ {FROZEN_CONTRACT_DRIFT} Strategy {sid} kind={item['drift']['kind']} "
+            f"  ⚠ {FROZEN_CONTRACT_DRIFT} Strategy {sid} kind={enc(item['drift']['kind'])} "
             f"reference_source={item['reference_source']} "
-            f"first_contract_id={item.get('first_contract_id')} — {changes}")
+            f"first_contract_id={enc(item.get('first_contract_id'))} — {changes}")
     if not drifted:
         lines.append(f"  ✓ no {FROZEN_CONTRACT_DRIFT}")
-    lines.append("AUDIT_FROZEN_REFERENCE_SUMMARY=" + json.dumps({
+    safe = [""] + [_sanitize_line_text(line, limit=4000) for line in lines]
+    safe.append("AUDIT_FROZEN_REFERENCE_SUMMARY=" + json.dumps({
         "reference_sources": dict(sorted(counts.items())),
         FROZEN_CONTRACT_DRIFT: sorted(drifted),
-    }, separators=(",", ":"), sort_keys=True))
-    return lines
+    }, separators=(",", ":"), sort_keys=True, ensure_ascii=True))
+    return safe
 
 
 def print_frozen_reference(info: Mapping[int, Mapping]) -> None:

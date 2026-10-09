@@ -87,4 +87,4 @@ def test_refresh_of_current_params_does_not_replace_the_audit_reference():
         assert info[77]["reference_source"] == pma.REFERENCE_SOURCE_FIRST_CONTRACT
         assert {c["key"] for c in info[77]["drift"]["changes"]} == {"sl_ticks", "tp_ticks"}
     text = "\n".join(pma.render_frozen_reference_lines(info))
-    assert "frozen_contract_drift Strategy 77 kind=parameters" in text
+    assert 'frozen_contract_drift Strategy 77 kind="parameters"' in text

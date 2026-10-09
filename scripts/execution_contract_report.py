@@ -8,7 +8,9 @@ reports executable drift separately from cost-only and link-only drift.
     execution_contract_report.py [--strategy-id N ...] [--all] [--json]
 
 Exit codes:
-  0 = every seat evaluated: match, cost_only_drift or link_only_drift
+  0 = every seat evaluated: match, cost_only_drift, provenance_only_drift
+      (only the trigger-permitted research/provenance columns best_session,
+      session_selected_window, refined_run_id changed) or link_only_drift
   1 = executable drift, or a seat without any recorded contract
   2 = could not evaluate: query/runtime error, or any seat whose status is
       indeterminate (current_unavailable, or any status this report does not
@@ -91,7 +93,7 @@ def main(argv=None) -> int:
     return exit_code(rows)
 
 
-EVALUATED_OK = frozenset({"match", "cost_only_drift", "link_only_drift"})
+EVALUATED_OK = frozenset({"match", "cost_only_drift", "provenance_only_drift", "link_only_drift"})
 DRIFT = frozenset({"executable_drift", "no_contract"})
 
 

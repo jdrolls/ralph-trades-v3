@@ -75,7 +75,7 @@
       "engine/src/live/canonical_feed_gate.py": "sha256:d41f9b1a7ee22f3503a2083217d48cab6f731cb08fa8744adf598684d2c495de",
       "engine/src/live/clear_orphan.py": "sha256:d609da319ae2009f100c514dcc63c3412de5ab0c2b3df87df5b2c0f9aca1ec4d",
       "engine/src/live/copy_episode.py": "sha256:320517b346551e14281834d2cacaa5b9741f540d5056c8b2ed74ee1135e7e00c",
-      "engine/src/live/execution_contract.py": "sha256:35c4eb79fc0d9846ad2519d39d0f07a3e23d8c1f620e6ba857d3dd3cdee34afa",
+      "engine/src/live/execution_contract.py": "sha256:7c555e8c8ce099106b59d248d2122f033020a5c333fea04c7e26f7b1fc991895",
       "engine/src/live/execution_ledger.py": "sha256:b0f9a15bc588289a5bc660d336119d0a9b73c2c918d99629416716c677095528",
       "engine/src/live/executor.py": "sha256:9aaba7f9514b96f0dd2e4e3ecab0378adb6d560962ccb8b22b1ced451f62b704",
       "engine/src/live/feature_router.py": "sha256:dbd9af58eeb1518e095ca5ecd5429e3b0230b0ee1c155539efb26dfeb4dd9885",
@@ -121,6 +121,12 @@
         "file": "engine/src/live/execution_contract.py",
         "status": "changed",
         "reason": "#1901 GAP-1: execution_contract.py adds read-only first-contract loader and log-only frozen_contract_executable_drift check in the off-loop evidence recorder; no order/fill/bracket/sizing/timing effect"
+      },
+      {
+        "date": "2026-10-09",
+        "file": "engine/src/live/execution_contract.py",
+        "status": "changed",
+        "reason": "#1901 GAP-1 fixup: classify_drift reports provenance_only_drift for best_session/session_selected_window/refined_run_id changes; report classification only, no order/fill/bracket/sizing/timing effect"
       }
     ],
     "hash_rule": "sha256 over {detected source encoding, normalized AST}; source is parsed from raw bytes with compile(..., PyCF_ONLY_AST) so PEP 263 / BOM detection matches the interpreter; files must be plain UTF-8 (no BOM, no non-UTF-8 coding cookie) or check fails with unsupported_source_encoding."

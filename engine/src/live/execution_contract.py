@@ -596,13 +596,28 @@ def diff_contracts(reference: Mapping[str, Any], candidate: Mapping[str, Any]) -
     return result
 
 
+# Executable-section paths read from winners columns that the #1901 frozen-
+# winner trigger deliberately leaves writable (research re-rank by
+# session_grid_score, refinement provenance link). The executor never loads
+# them, so a change confined to them is provenance, not executable drift.
+PERMITTED_PROVENANCE_PATHS = frozenset({
+    "session.best_session",
+    "session.session_selected_window",
+    "strategy.source.refined_run_id",
+})
+
+
 def classify_drift(diff: Optional[Mapping[str, list]]) -> str:
     if diff is None:
         return "no_contract"
-    if diff.get("executable") or diff.get("schema"):
+    executable = diff.get("executable") or []
+    provenance = [c for c in executable if c.get("path") in PERMITTED_PROVENANCE_PATHS]
+    if diff.get("schema") or len(provenance) != len(executable):
         return "executable_drift"
     if diff.get("cost_model"):
         return "cost_only_drift"
+    if provenance:
+        return "provenance_only_drift"
     if diff.get("links"):
         return "link_only_drift"
     return "match"

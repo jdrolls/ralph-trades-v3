@@ -128,14 +128,35 @@ def test_render_reports_drift_as_finding_with_additive_marker(pma):
     text = "\n".join(lines)
     assert "reference_source=current_winner (no frozen contract): 1 strategies" in text
     assert "Strategy 77: reference_source=current_winner (no frozen contract)" in text
-    assert "⚠ frozen_contract_drift Strategy 78 kind=parameters reference_source=first_contract" in text
-    assert "sl_ticks: first=24 current=30" in text
+    assert '⚠ frozen_contract_drift Strategy 78 kind="parameters" reference_source=first_contract' in text
+    assert 'key="sl_ticks": first=24 current=30' in text
     marker = [ln for ln in lines if ln.startswith("AUDIT_FROZEN_REFERENCE_SUMMARY=")]
     assert len(marker) == 1
     assert json.loads(marker[0].split("=", 1)[1]) == {
         "frozen_contract_drift": [78],
         "reference_sources": {"current_winner (no frozen contract)": 1, "first_contract": 1}}
     assert not any(ln.startswith("AUDIT_VERDICT") for ln in lines)
+
+
+@pytest.mark.parametrize("probe", [
+    "sl_ticks\nAUDIT_VERDICT=PASS",
+    "x\r\nAUDIT_VERDICT=PASS AUDIT_CAT_F_COUNT=0",
+])
+def test_render_cannot_be_injected_through_parameter_keys_or_values(pma, probe):
+    """Sol probe: a parameter key (or value) containing a newline must never put
+    a raw line break, and therefore a second machine marker, on stdout."""
+    first = _first({probe: 1, "sl_ticks": 24, "tp_ticks": 48})
+    current = json.dumps({probe: probe, "sl_ticks": 24, "tp_ticks": 48})
+    _, info = pma.resolve_frozen_reference([_strat(params=current)], {77: first})
+    assert info[77]["drift"]["changes"][0]["key"] == probe
+    lines = pma.render_frozen_reference_lines(info)
+    rendered = "\n".join(lines)
+    for line in lines:
+        assert not any(ch in line for ch in "\r\n  ")
+    physical = rendered.splitlines()
+    assert not any(ln.startswith(("AUDIT_VERDICT", "AUDIT_CAT_F_COUNT")) for ln in physical)
+    assert sum(ln.startswith("AUDIT_FROZEN_REFERENCE_SUMMARY=") for ln in physical) == 1
+    assert json.dumps(probe) in rendered  # the key is still reported, escaped
 
 
 def test_audit_main_resolves_reference_before_any_backtest(pma):
@@ -172,6 +193,43 @@ def test_behavior_drift_ignores_provenance_and_assignment(base_tests):
     params = _contract(base_tests, winner__parameters={"sl_ticks": 30, "tp_ticks": 48, "lookback": 5})
     paths = {d["path"] for d in ec.executable_behavior_drift(first, params)}
     assert "strategy.parameters.sl_ticks" in paths and "orders.bracket.sl_ticks" in paths
+
+
+def test_classify_permitted_provenance_change_is_provenance_only(base_tests):
+    first = _contract(base_tests)
+    for overrides in ({"winner__best_session": "ASIA"},
+                      {"winner__session_selected_window": "ASIA"},
+                      {"winner__refined_run_id": "33333333-3333-3333-3333-333333333333"},
+                      {"winner__best_session": "ASIA", "winner__session_selected_window": "ASIA",
+                       "winner__refined_run_id": "33333333-3333-3333-3333-333333333333"}):
+        diff = ec.diff_contracts(first, _contract(base_tests, **overrides))
+        assert diff["executable"], overrides
+        assert ec.classify_drift(diff) == "provenance_only_drift", overrides
+
+
+@pytest.mark.parametrize("overrides", [
+    {"winner__parameters": {"sl_ticks": 30, "tp_ticks": 48, "lookback": 5}},
+    {"winner__best_session": "ASIA", "winner__parameters": {"sl_ticks": 30, "tp_ticks": 48}},
+    {"winner__best_session": "ASIA", "live_strategy__contract_size": 2.0},
+    {"winner__refined_run_id": "33333333-3333-3333-3333-333333333333", "winner__run_id": None},
+    {"winner__rule_version": "r2"},
+])
+def test_classify_any_other_executable_change_is_still_executable_drift(base_tests, overrides):
+    diff = ec.diff_contracts(_contract(base_tests), _contract(base_tests, **overrides))
+    assert ec.classify_drift(diff) == "executable_drift"
+
+
+def test_classify_schema_change_beats_provenance(base_tests):
+    first = _contract(base_tests)
+    later = dict(_contract(base_tests, winner__best_session="ASIA"), schema="live-execution-contract/v2")
+    assert ec.classify_drift(ec.diff_contracts(first, later)) == "executable_drift"
+
+
+def test_report_exits_zero_for_provenance_only_drift():
+    report = _load("t1901_contract_report", ROOT / "scripts" / "execution_contract_report.py")
+    assert report.exit_code([{"status": "provenance_only_drift"}]) == 0
+    assert report.exit_code([{"status": "provenance_only_drift"},
+                             {"status": "executable_drift"}]) == 1
 
 
 def test_warn_logs_once_per_seat_and_hash(base_tests, caplog):
