@@ -532,16 +532,18 @@ class FakeDB:
                 raise st.hydration_error
             rows = []
             if st.last_closed_at is not None and st.last_closed_at >= params["since"]:
-                rows = [_Row(live_strategy_id=st.seat_id, quantity=st.last_position_qty,
-                             opened_at=st.last_opened_at, closed_at=st.last_closed_at)]
+                rows = [_Row(live_strategy_id=st.seat_id, id=st.last_position_id,
+                             opened_at=st.last_opened_at, closed_at=st.last_closed_at,
+                             stop_order_id=st.last_stop_order_id, take_profit_order_id=st.last_tp_order_id)]
             return SimpleNamespace(fetchall=lambda: rows)
         if "FROM nt_executions" in sql:
-            st = self.store
-            rows = []
-            if (st.last_exit_fill_at is not None and params["start_t"] <= st.last_exit_fill_at <= params["end_t"]
-                    and params["side"] == ("Short" if st.last_position_qty > 0 else "Long")):
-                rows = [_Row(price=st.last_exit_fill_price, quantity=abs(st.last_position_qty),
-                             nt_time=st.last_exit_fill_at, instrument=params["instr_like"].rstrip("%") + " 12-26")]
+            rows = [
+                _Row(order_id=e["order_id"], matched_position_id=e.get("matched_position_id"), nt_time=e["nt_time"])
+                for e in self.store.executions
+                if e["account"].strip().lower() == params["account"]
+                and params["start_t"] <= e["nt_time"] <= params["end_t"]
+                and (e.get("matched_position_id") == params["pid"] or e["order_id"] in params["bracket_ids"])
+            ]
             return SimpleNamespace(fetchall=lambda: rows)
         if sql.startswith("UPDATE live_strategies SET daily_pnl"):
             return SimpleNamespace(rowcount=1)
@@ -572,9 +574,11 @@ class SeatStore:
     # Latest closed live_positions row + its closing nt_executions fill (#2173).
     last_closed_at: Optional[datetime] = None      # booking instant (never the exit time)
     last_opened_at: Optional[datetime] = None
-    last_position_qty: int = 0
-    last_exit_fill_at: Optional[datetime] = None   # NT execution time of the exit fill
-    last_exit_fill_price: float = 0.0
+    last_position_id: int = 0
+    last_stop_order_id: Optional[str] = None
+    last_tp_order_id: Optional[str] = None
+    # nt_executions rows: {account, order_id, matched_position_id, nt_time}
+    executions: list = field(default_factory=list)
     hydration_error: Optional[Exception] = None    # adverse: ledger read fails
     hydration_delay_s: float = 0.0                 # adverse: slow ledger read
 
@@ -955,11 +959,19 @@ class LiveReplay:
             fill_at = (label + pd.Timedelta(seconds=30)).to_pydatetime()
             attested = fill["reason"] in ("SL", "TP")
             s._last_exit_at = fill_at if attested else None
-            self.store.last_closed_at = booked
-            self.store.last_opened_at = self._open.entry_bar.to_pydatetime()
-            self.store.last_position_qty = (1 if self._open.side == "Long" else -1) * int(self._open.quantity or 1)
-            self.store.last_exit_fill_at = fill_at if attested else None
-            self.store.last_exit_fill_price = float(fill["price"])
+            seq = fill["seq"]
+            st = self.store
+            st.last_position_id = 10_000 + seq
+            st.last_opened_at = self._open.entry_bar.to_pydatetime()
+            st.last_closed_at = booked
+            st.last_stop_order_id, st.last_tp_order_id = f"SL-{seq}", f"TP-{seq}"
+            acct = s.broker_account_name
+            st.executions.append({"account": acct, "order_id": f"E-{seq}", "matched_position_id": st.last_position_id,
+                                  "nt_time": self._open.entry_bar.to_pydatetime() + timedelta(seconds=1)})
+            exit_oid = {"SL": f"SL-{seq}", "TP": f"TP-{seq}"}.get(fill["reason"], f"FLAT-{seq}")
+            # Verified flattens are not linked to the position in nt_executions.
+            st.executions.append({"account": acct, "order_id": exit_oid,
+                                  "matched_position_id": None, "nt_time": fill_at})
             s.daily_pnl += pnl
             s.total_pnl += pnl
             if fill["reason"] == "FLATTEN":

@@ -236,36 +236,23 @@ def test_sol_probe_booking_after_the_boundary_does_not_suppress_the_next_bar():
     assert f(sig, booked, scan_offset_minutes=0) is False       # what a booking-time key would do
 
 
-@pytest.mark.asyncio
-async def test_close_position_keys_the_marker_on_the_attested_fill_not_booking(monkeypatch):
-    """Close-path wiring (fill 14:11:40, booking clock 14:12:01).
-
-    ``_close_position`` itself is DB-bound; its sink plumbing is asserted on the
-    source and the resolver→sink→guard contract is exercised behaviourally. The
-    end-to-end path is covered by the replay (``test_restart_on_the_exit_bar``).
-    """
+def test_in_memory_attestation_requires_the_positions_own_bracket_order():
+    """The booking path stamps a fill time only for executions of this position's bracket."""
     ex_mod = _ex_mod()
-    clock = H.ReplayClock(pd.Timestamp("2026-10-06 14:12:01"))
-    H.install_clock(monkeypatch, clock)
-    ex = ex_mod.StrategyExecutor.__new__(ex_mod.StrategyExecutor)
-    s = _strategy(_last_exit_at=None)
-
-    def _resolve(strategy, passed, qty, *, opened_at=None, entry_price=None, fill_time_sink=None):
-        if fill_time_sink is not None:
-            fill_time_sink.append(datetime(2026, 10, 6, 14, 11, 40))
-        return (passed, "broker")
-
-    ex._resolve_exit_fill_price = _resolve
+    t = datetime(2026, 10, 6, 14, 9, 40)
+    rows = [SimpleNamespace(price=100.0, quantity=1, nt_time=t, order_id="SL-1")]
+    ev = ex_mod._exit_fill_evidence(rows)
+    assert ex_mod._durable_exit_fill_time(ev, ("SL-1", "TP-1")) == t
+    # accepted by price heuristics but not this position's bracket order → unattested
+    assert ex_mod._durable_exit_fill_time(ev, ("SL-2", "TP-2")) is None
+    assert ex_mod._durable_exit_fill_time(ev, (None, None)) is None            # brackets never captured
+    mixed = ex_mod._exit_fill_evidence(rows + [SimpleNamespace(price=1, quantity=1, nt_time=t, order_id="X")])
+    assert ex_mod._durable_exit_fill_time(mixed, ("SL-1", "TP-1")) is None     # two orders
+    blank = ex_mod._exit_fill_evidence([SimpleNamespace(price=1, quantity=1, nt_time=t, order_id="")])
+    assert ex_mod._durable_exit_fill_time(blank, ("SL-1", "")) is None
     src = inspect.getsource(ex_mod.StrategyExecutor._close_position)
-    # Behavioural proof of the sink wiring without the DB: the close path passes a
-    # sink to _resolve_exit_fill_price and stamps the marker from it.
-    assert "fill_time_sink=exit_fill_times" in src
-    assert "strategy._last_exit_at = _attested_exit" in src
-    sink: list = []
-    ex._resolve_exit_fill_price(s, 100.0, 1, fill_time_sink=sink)
-    assert sink == [datetime(2026, 10, 6, 14, 11, 40)]
-    assert ex_mod._signal_scan_bar_after_exit(
-        pd.Timestamp("2026-10-06 14:12"), sink[0], scan_offset_minutes=0) is True
+    assert "fill_time_sink=exit_fill_times" in src and "_durable_exit_fill_time(" in src
+    assert "stop_order_id, take_profit_order_id" in src
 
 
 def test_attested_time_comes_from_the_composed_exit_rows():
@@ -276,29 +263,92 @@ def test_attested_time_comes_from_the_composed_exit_rows():
     assert ex_mod._attested_exit_fill_time([SimpleNamespace(nt_time=None)]) is None
 
 
+ACCT = "SimRalph-Parity"
+OPENED = datetime(2026, 10, 6, 14, 5)
+EXIT = datetime(2026, 10, 6, 14, 9, 40)
+BOOKED = datetime(2026, 10, 6, 14, 12, 1)
+
+
+def _ledger(executions, **kw):
+    base = dict(last_opened_at=OPENED, last_closed_at=BOOKED, last_position_id=501,
+                last_stop_order_id="SL-1", last_tp_order_id="TP-1", executions=executions)
+    base.update(kw)
+    return _store(**base)
+
+
+def _ex(order_id, ts, *, account=ACCT, pid=None):
+    return {"account": account, "order_id": order_id, "matched_position_id": pid, "nt_time": ts}
+
+
 @pytest.mark.asyncio
-async def test_restart_hydrates_the_attested_exit_fill_time(monkeypatch):
-    store = _store(last_opened_at=datetime(2026, 10, 6, 14, 5), last_position_qty=1,
-                   last_exit_fill_at=datetime(2026, 10, 6, 14, 11, 40), last_exit_fill_price=20010.0,
-                   last_closed_at=datetime(2026, 10, 6, 14, 12, 1))
-    s = await _loaded(monkeypatch, store)
-    assert s._last_exit_at == datetime(2026, 10, 6, 14, 11, 40)   # the fill, not closed_at
+async def test_restart_hydrates_the_durably_linked_bracket_exit(monkeypatch):
+    s = await _loaded(monkeypatch, _ledger([_ex("E-1", OPENED, pid=501), _ex("SL-1", EXIT)]))
+    assert s._last_exit_at == EXIT   # the linked fill, not closed_at
+
+
+@pytest.mark.asyncio
+async def test_sol_r2_unrelated_later_fill_never_arms(monkeypatch):
+    """Sol #2176 r2: exit 14:09:40 (booked 14:12:01) + unrelated 14:12:20 closing fill."""
+    s = await _loaded(monkeypatch, _ledger([
+        _ex("E-1", OPENED, pid=501), _ex("SL-1", EXIT), _ex("X-99", datetime(2026, 10, 6, 14, 12, 20)),
+    ]))
+    assert s._last_exit_at == EXIT
+    assert _ex_mod()._signal_scan_bar_after_exit(pd.Timestamp("2026-10-06 14:12"), s._last_exit_at,
+                                                 scan_offset_minutes=0) is True
+    # The same unrelated fill with the real exit NOT linked → no guard at all.
+    s2 = await _loaded(monkeypatch, _ledger([
+        _ex("E-1", OPENED, pid=501), _ex("X-99", datetime(2026, 10, 6, 14, 12, 20)),
+    ]))
+    assert s2._last_exit_at is None
+
+
+@pytest.mark.asyncio
+async def test_recycled_order_id_in_other_account_or_earlier_lifetime_is_ignored(monkeypatch):
+    s = await _loaded(monkeypatch, _ledger([
+        _ex("E-1", OPENED, pid=501),
+        _ex("SL-1", datetime(2026, 10, 6, 14, 11, 0), account="OtherAccount"),   # other account
+        _ex("SL-1", datetime(2026, 10, 6, 13, 30, 0)),                            # earlier lifetime
+    ]))
+    assert s._last_exit_at is None
+    s2 = await _loaded(monkeypatch, _ledger([
+        _ex("E-1", OPENED, pid=501), _ex("SL-1", EXIT),
+        _ex("SL-1", datetime(2026, 10, 6, 14, 11, 0), account="OtherAccount"),
+        _ex("SL-1", datetime(2026, 10, 6, 13, 30, 0)),
+    ]))
+    assert s2._last_exit_at == EXIT
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_links_fail_open(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="src.live.executor")
+    both = await _loaded(monkeypatch, _ledger([_ex("SL-1", EXIT), _ex("TP-1", datetime(2026, 10, 6, 14, 10))]))
+    assert both._last_exit_at is None
+    three = await _loaded(monkeypatch, _ledger(
+        [_ex("E-1", OPENED, pid=501), _ex("F-1", EXIT, pid=501), _ex("F-2", datetime(2026, 10, 6, 14, 11), pid=501)],
+        last_stop_order_id=None, last_tp_order_id=None))
+    assert three._last_exit_at is None
+    assert "exit_fill_time_unattested" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_reconciler_linked_exit_without_brackets(monkeypatch):
+    s = await _loaded(monkeypatch, _ledger(
+        [_ex("E-1", OPENED, pid=501), _ex("F-1", EXIT, pid=501)], last_stop_order_id=None, last_tp_order_id=None))
+    assert s._last_exit_at == EXIT
 
 
 @pytest.mark.asyncio
 async def test_restart_with_only_closed_at_fails_open(monkeypatch):
-    """No attested closing fill in nt_executions → no guard (closed_at is never a proxy)."""
-    store = _store(last_opened_at=datetime(2026, 10, 6, 14, 5), last_position_qty=1,
-                   last_exit_fill_at=None, last_closed_at=datetime(2026, 10, 6, 14, 12, 1))
-    s = await _loaded(monkeypatch, store)
+    """No durably linked exit execution → no guard (closed_at is never a proxy)."""
+    s = await _loaded(monkeypatch, _ledger([_ex("E-1", OPENED, pid=501)]))
     assert s._last_exit_at is None
 
 
 @pytest.mark.asyncio
 async def test_restart_ignores_exits_older_than_the_signal_horizon(monkeypatch):
-    store = _store(last_opened_at=datetime(2026, 10, 3, 13, 50), last_position_qty=1,
-                   last_exit_fill_at=datetime(2026, 10, 3, 13, 59), last_closed_at=datetime(2026, 10, 3, 14, 0))
-    s = await _loaded(monkeypatch, store)
+    old_exit = datetime(2026, 10, 3, 13, 59)
+    s = await _loaded(monkeypatch, _ledger([_ex("SL-1", old_exit)], last_opened_at=datetime(2026, 10, 3, 13, 50),
+                                           last_closed_at=datetime(2026, 10, 3, 14, 0)))
     assert s._last_exit_at is None
 
 
@@ -319,8 +369,7 @@ async def test_slow_hydration_never_stalls_the_event_loop(monkeypatch, caplog):
 
     ex_mod = _ex_mod()
     monkeypatch.setattr(ex_mod, "LAST_EXIT_HYDRATION_TIMEOUT_S", 0.5)
-    store = _store(hydration_delay_s=1.5, last_opened_at=datetime(2026, 10, 6, 14, 5), last_position_qty=1,
-                   last_exit_fill_at=datetime(2026, 10, 6, 14, 11, 40), last_closed_at=datetime(2026, 10, 6, 14, 12, 1))
+    store = _ledger([_ex("SL-1", EXIT)], hydration_delay_s=1.5)
     beats: list = []
 
     async def heartbeat():
@@ -350,4 +399,6 @@ def test_reload_and_load_maintain_the_marker():
     hyd = inspect.getsource(ex_mod.StrategyExecutor._hydrate_last_exits)
     assert "run_in_executor" in hyd and "wait_for" in hyd and "except Exception" in hyd
     q = inspect.getsource(ex_mod._query_attested_exit_fill_times)
-    assert "nt_executions" in q and "_assemble_exit_fill_price" in q
+    assert "nt_executions" in q and "matched_position_id = :pid" in q and "bracket_ids" in q
+    nt_query = q.split("FROM nt_executions")[1].split(".fetchall()")[0]
+    assert "side" not in nt_query and "quantity" not in nt_query   # no heuristic ownership
