@@ -96,6 +96,14 @@ def test_adverse_drift_sign_convention(drift, side, leg, reference, actual, expe
     assert result["dollars"] == pytest.approx(expected_ticks * 12.5 * 2)
 
 
+def test_zero_drift_is_not_negative_zero(drift):
+    import math
+
+    result = drift.adverse_fill_drift("short", "exit", 4998.0, 4998.0, 1, "ES")
+    assert result["ticks"] == 0.0 and math.copysign(1.0, result["ticks"]) == 1.0
+    assert math.copysign(1.0, result["dollars"]) == 1.0
+
+
 def test_adverse_drift_unavailable_is_not_zero(drift):
     missing_ref = drift.adverse_fill_drift("long", "entry", None, 5000.0, 1, "ES")
     assert missing_ref["status"] == "unavailable"

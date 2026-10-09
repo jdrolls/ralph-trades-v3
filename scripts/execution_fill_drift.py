@@ -250,8 +250,9 @@ def adverse_fill_drift(side: Any, leg: str, reference_price: Any, actual_price: 
     within = None
     if tolerance["status"] == "calibrated":
         within = ticks <= tolerance["ticks"]
-    return {"status": "available", "points": points, "ticks": round(ticks, 6),
-            "dollars": round(dollars, 6), "reason": None, "tolerance": tolerance,
+    # ``+ 0.0`` normalizes IEEE negative zero so a zero drift never renders as "-0.00".
+    return {"status": "available", "points": points + 0.0, "ticks": round(ticks, 6) + 0.0,
+            "dollars": round(dollars, 6) + 0.0, "reason": None, "tolerance": tolerance,
             "within_tolerance": within}
 
 
@@ -296,7 +297,11 @@ def resolve_entry_chain(entry_fills: Sequence[Mapping] | None,
     """Follow master entry fills -> live_orders -> live_signal_decisions by id only."""
     fills = list(entry_fills or [])
     if not fills:
-        return _chain("unresolved", "no master entry fill linked by matched_position_id")
+        return _chain(
+            "unresolved",
+            "no master entry fill linked by matched_position_id (entry fills linked only by "
+            "matched_order_id have no durable order->position link; not joined by proximity)",
+        )
     order_ids = sorted({
         int(f["matched_order_id"]) for f in fills
         if f.get("matched_order_id") not in (None, "")
