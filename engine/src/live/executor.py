@@ -687,6 +687,45 @@ def _eval_frame_index(data) -> pd.DatetimeIndex:
     return pd.DatetimeIndex(data.index)
 
 
+def _signal_scan_bar_after_exit(
+    signal_bar_label, last_exit_at, *, scan_offset_minutes: int,
+) -> bool:
+    """#2173: may a signal on this bar become an entry after the last exit?
+
+    Mirrors the backtest kernel exactly (``run_backtest_equity_path_numba`` with
+    ``align_signals_to_1m``). Everything runs on the 1m index:
+
+    * A position exits on 1m bar ``e`` (the bar whose high/low hit the bracket,
+      or the session-close bar); the kernel then sets ``i = e + 1`` and only
+      scans for entries from there. Signals at 1m scan index ``<= e`` — the exit
+      bar itself and every bar the position was open — are never entries.
+    * A signal's 1m scan index is the bar the aligned signal sits on:
+        - native 1m (and multi-timeframe strategies, whose signals are
+          1m-indexed): the signal bar's own label ``t`` (entry at ``t+1``);
+        - single-TF ``base_timeframe != 1m``: the backtest resamples with RIGHT
+          labels, so bucket ``[L, L+tf)`` sits on 1m bar ``L+tf`` (entry at
+          that bar's open with the HTF fix). The live frame is LEFT-labelled,
+          so the scan index is ``label + tf``. A bucket that merely contains
+          the exit bar is therefore still allowed when ``L+tf > e`` — exactly
+          as in the kernel.
+
+    ``last_exit_at`` is the naive-UTC booking instant; the exit bar is its 1m
+    floor. Returns True when the signal is allowed (no recorded exit, or its
+    scan bar is strictly after the exit bar).
+    """
+    if last_exit_at is None:
+        return True
+    exit_ts = pd.Timestamp(last_exit_at)
+    if exit_ts.tzinfo is not None:
+        exit_ts = exit_ts.tz_convert("UTC").tz_localize(None)
+    exit_bar = exit_ts.floor("min")
+    scan = pd.Timestamp(signal_bar_label)
+    if scan.tzinfo is not None:
+        scan = scan.tz_convert("UTC").tz_localize(None)
+    scan = scan + pd.Timedelta(minutes=int(scan_offset_minutes or 0))
+    return bool(scan > exit_bar)
+
+
 def _completed_input_unchanged(eval_index, watermark) -> bool:
     """True iff watermark is not None AND newest eval ts <= watermark (tz-naive UTC).
 
@@ -1979,6 +2018,15 @@ class LiveStrategy:
     # starts fresh; also None on startup/restart, in which case the narrow
     # base_lookback runs to preserve V4.1.7 startup semantics.
     _last_evaluated_bar_time: Optional[datetime] = None
+
+    # #2173 (#1901 D1/D2): naive-UTC instant the seat's last position was booked
+    # closed. The backtest kernel (vectorized.run_backtest_equity_path_numba)
+    # tests exits on 1m bar e and resumes the entry scan at e+1, so a signal
+    # whose scan bar is at/before the exit bar — including every signal that
+    # formed while the position was open — can never become an entry.
+    # generate_signal enforces the same rule. Set by _close_position and
+    # hydrated from live_positions.closed_at in load_strategies (restart-safe).
+    _last_exit_at: Optional[datetime] = None
 
     # V4.1.16: Orphan-quarantine state. Set when a flatten fails after retries —
     # the broker still holds the position but Ralph cannot close it. Cleared
@@ -3575,6 +3623,9 @@ class StrategyExecutor:
             self.strategies.append(strat)
             self._strategy_names[row.strategy_type_id] = row.strategy_name
 
+        # #2173: restart/reload-safe exit-bar marker from the durable ledger.
+        self._hydrate_last_exits()
+
         # Warn about strategies with no effective daily loss limit so operators
         # can catch misconfigured rows at startup rather than silently at runtime.
         zero_limit_ids = [
@@ -3632,6 +3683,66 @@ class StrategyExecutor:
                 await self._notify_exit_attribution_collision(collisions)
             except Exception as e:  # noqa: BLE001 — page failure must not break load/reload
                 log.warning("exit_attribution_collision_page_failed: %s", str(e))
+
+    def _hydrate_last_exits(self) -> None:
+        """#2173: hydrate ``_last_exit_at`` from ``live_positions.closed_at``.
+
+        A process restart or a 60s strategy reload rebuilds every LiveStrategy,
+        which would otherwise forget the last exit and let ``generate_signal``
+        re-enter on the exit bar (the startup lookback still covers it). One
+        bounded statement for all loaded seats, limited to the last day: a
+        signal is never acted on beyond the 30-minute age ceiling, so older
+        exits cannot matter. ``closed_at`` is the same naive-UTC booking instant
+        ``_close_position`` stamps in memory; an in-memory value that is newer
+        (a close booked after this read) is kept.
+
+        Fail-OPEN with a WARNING: if the read fails the seat keeps whatever it
+        had (None after a restart). Failing closed would mean blocking entries
+        the backtest takes on every bar after the exit, i.e. an unmodeled
+        suppression; the residual risk is a single exit-bar re-entry right
+        after a restart that coincides with a DB failure, which stays visible
+        in the log line below and in the post-market audit.
+        """
+        ids = [int(s.id) for s in self.strategies]
+        if not ids:
+            return
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                db.execute(text("SET LOCAL statement_timeout = '2s'"))
+                rows = db.execute(
+                    text("""
+                        SELECT live_strategy_id, MAX(closed_at) AS last_closed_at
+                        FROM live_positions
+                        WHERE live_strategy_id = ANY(:ids)
+                          AND closed_at IS NOT NULL
+                          AND closed_at >= :since
+                        GROUP BY live_strategy_id
+                    """),
+                    {"ids": ids, "since": datetime.utcnow() - timedelta(days=1)},
+                ).fetchall()
+        except Exception as exc:  # noqa: BLE001 — never block load / order path
+            log.warning(
+                "last_exit_hydration_failed: strategies=%d error_type=%s error=%s — "
+                "exit-bar re-entry guard runs on in-memory state only (fail-open, #2173)",
+                len(ids), type(exc).__name__, exc,
+            )
+            return
+        by_id = {}
+        for row in rows:
+            try:
+                ts = pd.Timestamp(row.last_closed_at)
+                if ts.tzinfo is not None:
+                    ts = ts.tz_convert("UTC").tz_localize(None)
+                by_id[int(row.live_strategy_id)] = ts.to_pydatetime()
+            except Exception:  # noqa: BLE001 — skip a malformed row, keep others
+                continue
+        for strategy in self.strategies:
+            hydrated = by_id.get(int(strategy.id))
+            current = getattr(strategy, "_last_exit_at", None)
+            if hydrated is not None and (current is None or hydrated > current):
+                strategy._last_exit_at = hydrated
 
     def _compute_exit_attribution_collisions(self) -> dict[tuple[str, str], list[int]]:
         """#708: group loaded seats by (broker account, base instrument) and return
@@ -4743,6 +4854,15 @@ class StrategyExecutor:
                 )
                 restored_pending.append(pending)
         self._pending_orders = restored_pending
+
+        # #2173: keep the newest exit marker across a reload (hydration covers
+        # booked closes; this covers a close booked after the hydration read).
+        for sid, new_strat in new_strategy_map.items():
+            old_strat = old_strategy_map.get(sid)
+            old_exit = getattr(old_strat, "_last_exit_at", None) if old_strat else None
+            new_exit = getattr(new_strat, "_last_exit_at", None)
+            if old_exit is not None and (new_exit is None or old_exit > new_exit):
+                new_strat._last_exit_at = old_exit
 
         # Restore failure tracking
         for sid, count in saved_failures.items():
@@ -6042,6 +6162,11 @@ class StrategyExecutor:
         except Exception:
             _sig_now_price = None
 
+        # #2173: 1m scan offset of a signal label (see _signal_scan_bar_after_exit).
+        # Multi-timeframe strategies emit 1m-indexed signals; single-TF non-1m
+        # frames are left-labelled live but right-labelled in the backtest.
+        _exit_scan_offset = 0 if isinstance(data, dict) else (tf_mult if base_tf != "1m" else 0)
+
         for i in range(len(recent) - 1, -1, -1):  # Most recent first
             bar_time = recent.index[i]
             # V4.1.42 (issue #271): Tz-strip the bar for comparison so the
@@ -6117,6 +6242,26 @@ class StrategyExecutor:
             bar = recent.iloc[i]
             bars_ago = len(recent) - 1 - i
             if bar.get("entry_long", False) or bar.get("entry_short", False):
+                # #2173 (#1901 D1/D2): the backtest kernel never enters on a
+                # signal whose 1m scan bar is at/before the bar of the last
+                # exit — neither the exit bar's own signal nor any signal that
+                # formed while the position was open (which the watermark,
+                # frozen during the position, would otherwise replay as
+                # "unseen"). Older bars in this newest-first loop are earlier
+                # still, so nothing older can qualify either.
+                if not _signal_scan_bar_after_exit(
+                    bar_time, getattr(strategy, "_last_exit_at", None),
+                    scan_offset_minutes=_exit_scan_offset,
+                ):
+                    log.info(
+                        "signal_exit_bar_skip: strategy_id=%d bar_time=%s "
+                        "last_exit_at=%s scan_offset_min=%d — signal at/before the "
+                        "last exit bar (backtest resumes its entry scan after the "
+                        "exit bar, issue #2173)",
+                        strategy.id, bar_time,
+                        getattr(strategy, "_last_exit_at", None), _exit_scan_offset,
+                    )
+                    break
                 # V4.1.12: Signal-bar deduplication — skip if this bar already
                 # triggered an entry. Prevents re-entering 4x in 90s on tight-SL
                 # strategies (e.g., CL sl_ticks=6 = $0.06 stop, exited in 9s).
@@ -26441,6 +26586,10 @@ class StrategyExecutor:
         strategy.daily_pnl = next_daily_pnl
         strategy.total_pnl = next_total_pnl
         strategy.current_position = 0
+        # #2173: the booked close is the latest possible exit instant (the
+        # bracket fill precedes its booking). generate_signal maps it onto the
+        # 1m exit bar; see _signal_scan_bar_after_exit.
+        strategy._last_exit_at = datetime.utcnow()
         if clear_close_intent:
             strategy.orphan_quarantined_at = None
             strategy.orphan_recovery_suppressed = False

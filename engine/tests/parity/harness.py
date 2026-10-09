@@ -500,6 +500,15 @@ class FakeDB:
             return SimpleNamespace(scalar=lambda: False)
         if "SUM(realized_pnl)" in sql:
             return SimpleNamespace(fetchone=lambda: (self.store.realized_today,))
+        if sql.startswith("SET LOCAL statement_timeout"):
+            return SimpleNamespace(rowcount=0)
+        if "MAX(closed_at) AS last_closed_at" in sql:
+            if self.store.hydration_error is not None:
+                raise self.store.hydration_error
+            rows = []
+            if self.store.last_closed_at is not None and self.store.last_closed_at >= params["since"]:
+                rows = [_Row(live_strategy_id=self.store.seat_id, last_closed_at=self.store.last_closed_at)]
+            return SimpleNamespace(fetchall=lambda: rows)
         if sql.startswith("UPDATE live_strategies SET daily_pnl"):
             return SimpleNamespace(rowcount=1)
         raise AssertionError(f"parity FakeDB: unexpected statement: {sql[:200]}")
@@ -526,6 +535,8 @@ class SeatStore:
     last_signal_time: Optional[datetime] = None
     last_trade_date: Optional[date] = None
     realized_today: float = 0.0
+    last_closed_at: Optional[datetime] = None      # live_positions MAX(closed_at)
+    hydration_error: Optional[Exception] = None    # adverse: ledger read fails
 
     def row(self) -> _Row:
         cfg = instrument_config(self.instrument_id.split(".")[0])
@@ -855,9 +866,25 @@ class LiveReplay:
                 timing=sig.get("entry_timing_mode"),
                 signal_bar=getattr(self, "_last_signal_bar", None),
             )
+            if order.tp_ticks is None and order.sl_ticks is None and s.id in self.ex._sl_overlap_flatten_pending:
+                # #1854: the signal bar already traded through the SL distance, so the
+                # entry went out WITHOUT bracket legs and _sl_overlap_flatten_after_fill
+                # market-flattens on fill. Modeled as an immediate close at the fill.
+                self.ex._sl_overlap_flatten_pending.discard(s.id)
+                self.broker.position = None
+                self.broker.events.append({"kind": "sl_overlap_flatten", "at": label, "seq": order.seq})
+                store_save(self.store, s)
+                self._book({"kind": "exit", "bar": label, "price": fill["price"],
+                            "reason": "SL_OVERLAP_FLATTEN", "side": fill["side"], "qty": fill["qty"],
+                            "seq": order.seq}, label)
+                return
         else:
             pnl = (fill["price"] - self._open.entry_price) * fill["side"] * fill["qty"] * s.point_value
             s.current_position = 0
+            # _close_position's in-memory transition (#2173): booking instant.
+            booked = self.clock.aware().replace(tzinfo=None)
+            s._last_exit_at = booked
+            self.store.last_closed_at = booked
             s.daily_pnl += pnl
             s.total_pnl += pnl
             if fill["reason"] == "FLATTEN":
