@@ -349,3 +349,29 @@ def test_pg_recorder_logs_drift_against_first_contract(pg, base_tests, caplog):
         firsts = ec.load_first_contracts(db, [77, 999])
     assert set(firsts) == {77}
     assert firsts[77]["contract"]["executable"]["sizing"]["declared_contract_size"] == 0.5
+
+
+def test_pg_refresh_does_not_replace_frozen_strategy(pg, base_tests, pma):
+    """End to end: first contract recorded at load -> a refresh that tries to
+    rewrite the live winner's params is rejected -> score-only refresh succeeds
+    -> the audit's reference for the seat is still the first contract."""
+    import psycopg2
+    from sqlalchemy.orm import Session
+
+    conn, engine = pg
+    factory = base_tests._factory(engine)
+    with factory() as db:
+        views = [ec.view_from_inputs(i, order_settings=base_tests.SETTINGS)
+                 for i in ec.load_contract_inputs(db, [77])]
+    assert ec.record_contracts_sync(views, session_factory=factory) == 1
+    with conn.cursor() as cur:
+        with pytest.raises(psycopg2.errors.CheckViolation):
+            cur.execute("UPDATE winners SET parameters = '{\"sl_ticks\": 40, \"tp_ticks\": 80}', "
+                        "fresh_score = 9 WHERE id = %s", (WINNER_ID,))
+        cur.execute("UPDATE winners SET fresh_score = 9 WHERE id = %s", (WINNER_ID,))
+        cur.execute("SELECT parameters, fresh_score FROM winners WHERE id = %s", (WINNER_ID,))
+        assert cur.fetchone() == ({"sl_ticks": 24, "tp_ticks": 48}, 9.0)
+    seat = _strat(params='{"sl_ticks": 24, "tp_ticks": 48}')
+    strats, info = pma.load_frozen_reference([seat], session_factory=lambda: Session(engine))
+    assert info[77]["reference_source"] == "first_contract" and info[77]["drift"] is None
+    assert json.loads(strats[0][3]) == {"sl_ticks": 24, "tp_ticks": 48}
