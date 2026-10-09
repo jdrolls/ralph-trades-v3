@@ -692,11 +692,15 @@ async def test_missing_ledger_row_same_side_smaller_keeps_legacy(monkeypatch):
 async def test_sol_r2_pre_patch_adopted_reversal_is_contained_at_hydration(monkeypatch):
     """Sol r2 MEDIUM: a reversal adopted BEFORE #2186 was persisted, so after a
     restart runtime +1 == broker +1 and the equality fast path never looks. The
-    one-time hydration check compares runtime with the durable ledger (-1) and
-    contains through the same path; nothing is adopted, closed or booked."""
+    one-time hydration prefilter flags it; the debounced, locked verdict
+    against the current broker contains it; nothing is adopted, closed or booked."""
     s = _strategy(position=+1)
     db = _DB(ledger_qty=-1)
     ex = _executor([s], _Trader([_pos(+1)]), db, monkeypatch)
+    await ex._reconcile_positions()
+    await _drain()
+    assert s._ledger_hydration_pending is True
+    _assert_untouched(ex, s, db)              # first observation: held
     await ex._reconcile_positions()
     await _drain()
     assert s.orphan_quarantined_at is not None and s.orphan_recovery_suppressed is True
@@ -704,10 +708,73 @@ async def test_sol_r2_pre_patch_adopted_reversal_is_contained_at_hydration(monke
     assert ex.saved == [] and ex.closes == [] and ex.recoveries == []
     assert ex.suppressed_pages and ex.suppressed_pages[0][0] == s.id
     assert "MainThread" not in db.threads
+    assert s._ledger_hydration_pending is False
     reads = len(db.ledger_reads())
     await ex._reconcile_positions()
     await _drain()
     assert len(db.ledger_reads()) == reads, "hydration check runs once per seat"
+
+
+@pytest.mark.asyncio
+async def test_sol_r3_pre_patch_adopted_oversize_is_contained_at_hydration(monkeypatch):
+    """Sol r3 HIGH driver: ledger 1, broker 2, runtime 2 (an over-size adopted
+    before #2186). The full rule (same-side larger than the ledger) applies at
+    hydration, confirmed against the current broker: contained."""
+    s = _strategy(position=2)
+    db = _DB(ledger_qty=1)
+    ex = _executor([s], _Trader([_pos(+2)]), db, monkeypatch)
+    for _ in range(2):
+        await ex._reconcile_positions()
+        await _drain()
+    # Containment never rewrites runtime: the hydrated value stays, held by the gate.
+    _assert_contained(ex, s, db, 2)
+    assert ex.saved == [] and ex.closes == []
+
+
+@pytest.mark.asyncio
+async def test_sol_r3_hydration_debounce_survives_consistent_fill_polls(monkeypatch):
+    """Between the two reconcile observations the 5 s fill poll sees runtime ==
+    broker; that must not reset the hydration suspect's streak."""
+    s = _strategy(position=2)
+    db = _DB(ledger_qty=1)
+    ex = _executor([s], _Trader([_pos(+2)]), db, monkeypatch)
+    await ex._reconcile_positions()
+    await _drain()
+    for _ in range(3):
+        await ex._check_fills_crosstrade()
+        await _drain()
+    await ex._reconcile_positions()
+    await _drain()
+    _assert_contained(ex, s, db, 2)
+
+
+@pytest.mark.asyncio
+async def test_sol_r3_hydrated_seat_matching_ledger_and_broker_is_untouched(monkeypatch):
+    """Negative: ledger 2, runtime 2, broker 2 — verified, never quarantined."""
+    s = _strategy(position=2)
+    db = _DB(ledger_qty=2)
+    ex = _executor([s], _Trader([_pos(+2)]), db, monkeypatch)
+    for _ in range(3):
+        await ex._reconcile_positions()
+        await _drain()
+    _assert_untouched(ex, s, db)
+    assert not getattr(s, "_ledger_hydration_pending", False)
+    assert s.current_position == 2 and ex.saved == []
+
+
+@pytest.mark.asyncio
+async def test_hydration_suspect_whose_broker_now_matches_ledger_is_released(monkeypatch):
+    """Runtime 2 contradicts ledger 1, but the CURRENT broker is 1: the broker
+    disagreement goes through the normal branch (legacy same-side adoption to
+    the ledger size); never quarantined."""
+    s = _strategy(position=2)
+    db = _DB(ledger_qty=1)
+    ex = _executor([s], _Trader([_pos(+1)]), db, monkeypatch)
+    for _ in range(3):
+        await ex._reconcile_positions()
+        await _drain()
+    _assert_untouched(ex, s, db)
+    assert s.current_position == 1
 
 
 @pytest.mark.asyncio

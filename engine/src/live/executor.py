@@ -25523,8 +25523,10 @@ class StrategyExecutor:
                 )
                 if verdict != "none":
                     continue
-            else:
+            elif not getattr(strategy, "_ledger_hydration_pending", False):
                 # A consistent (or absent) observation breaks any suspected streak.
+                # (A hydration suspect's runtime already equals the broker, so its
+                # streak is owned by the reconcile-side ledger verification.)
                 vars(self).get("_broker_contradiction_obs", {}).pop(int(strategy.id), None)
 
             # Check if position still exists on CrossTrade/NinjaTrader
@@ -27472,7 +27474,7 @@ class StrategyExecutor:
 
     async def _broker_contradiction_verdict(
         self, strategy: LiveStrategy, instrument: str, runtime_qty: int, broker_qty: int,
-        source: str,
+        source: str, *, force_ledger_check: bool = False,
     ) -> str:
         """#2186: classify a broker position against the seat's DURABLE ledger row.
 
@@ -27507,7 +27509,13 @@ class StrategyExecutor:
             runtime, broker = int(runtime_qty), int(broker_qty)
         except (TypeError, ValueError):
             return "none"
-        if broker == 0 or runtime == broker or not self._broker_contradiction_attributable(strategy, instrument):
+        # ``force_ledger_check`` (hydration suspects only) compares the ledger
+        # even when runtime == broker: a pre-#2186 adoption made them equal.
+        if (
+            broker == 0
+            or (runtime == broker and not force_ledger_check)
+            or not self._broker_contradiction_attributable(strategy, instrument)
+        ):
             observations.pop(sid, None)
             contained.pop(sid, None)
             return "none"
@@ -27688,15 +27696,19 @@ class StrategyExecutor:
             )
 
     async def _verify_hydrated_positions_against_ledger(self) -> None:
-        """#2186 (Sol r2 MEDIUM): once per loaded seat object, compare the hydrated
-        runtime position with the durable open ledger row.
+        """#2186 (Sol r2 MEDIUM / r3 HIGH): once per loaded seat object, prefilter
+        the hydrated runtime position against the durable open ledger row.
 
-        A reversal adopted BEFORE #2186 was persisted as ``current_position`` and
-        now equals the broker, so the reconcile equality fast path would never
-        examine it. One bounded, off-loop bulk read covers every unchecked seat;
-        a sign contradiction is contained through the same locked path (epoch
-        re-checked under the seat lock). Read failures leave seats unchecked for
-        the next cycle. Never raises (except cancellation).
+        A reversal OR over-size adopted BEFORE #2186 was persisted as
+        ``current_position`` and now equals the broker, so the reconcile equality
+        fast path would never compare it with the ledger. One bounded, off-loop
+        bulk read covers every unchecked seat. A seat whose runtime contradicts
+        its single open row under the FULL rule (opposite sign, or same-side
+        larger) is flagged ``_ledger_hydration_pending``; ``_reconcile_positions``
+        then routes it through the normal debounced, epoch-checked, locked
+        verdict against the CURRENT broker quantity (``force_ledger_check``).
+        Everything else is marked verified. Read failures leave seats unchecked
+        for the next cycle. Never raises (except cancellation).
         """
         unchecked = [s for s in self.strategies if not getattr(s, "_ledger_hydration_checked", False)]
         if not unchecked:
@@ -27725,26 +27737,19 @@ class StrategyExecutor:
             if StrategyExecutor._seat_position_epoch(s) != epochs[sid]:
                 continue  # changed during the read; re-check next cycle
             rows = by_sid.get(sid, [])
-            runtime = int(s.current_position)
             instrument = s.live_instrument_id or s.instrument_id
             if (
-                len(rows) != 1
-                or (rows[0][1] > 0) == (runtime > 0)
-                or not self._broker_contradiction_attributable(s, instrument)
+                len(rows) == 1
+                and _broker_position_contradicts_ledger(rows[0][1], int(s.current_position))
+                and self._broker_contradiction_attributable(s, instrument)
             ):
-                s._ledger_hydration_checked = True
-                continue
-            lock = StrategyExecutor._orphan_gate_lock_for(self, s)
-            if lock.locked():
-                continue  # retry next cycle
-            async with lock:
-                if StrategyExecutor._seat_position_epoch(s) != epochs[sid]:
-                    continue
-                await self._contain_broker_position_contradiction_locked(
-                    s, instrument, rows[0][1], runtime, "hydration_runtime_vs_ledger",
+                s._ledger_hydration_pending = True
+                log.warning(
+                    "hydration_runtime_contradicts_ledger: strategy_id=%d runtime_qty=%d "
+                    "ledger_qty=%d — verifying against the current broker position (#2186)",
+                    sid, int(s.current_position), rows[0][1],
                 )
             s._ledger_hydration_checked = True
-            await self._page_broker_contradiction(s, instrument, rows[0][1], runtime)
 
     async def _reconcile_positions(self) -> None:
         """Reconcile DB position state with actual NinjaTrader positions.
@@ -27948,6 +27953,25 @@ class StrategyExecutor:
                     "quantity=%d nt_pos=%d",
                     strategy.id, ledger_qty, nt_pos,
                 )
+
+            # #2186 (Sol r3): a hydrated runtime that contradicts the durable
+            # ledger and now EQUALS the broker (pre-#2186 adoption) would pass
+            # the equality fast path below. Verify it against the current broker
+            # through the debounced, locked verdict. A disagreement (db != nt) is
+            # judged by the normal branch further down instead (one observation
+            # per cycle, never double-counted).
+            if getattr(strategy, "_ledger_hydration_pending", False):
+                if db_pos == 0:
+                    strategy._ledger_hydration_pending = False
+                elif db_pos == nt_pos:
+                    hydration_verdict = await self._broker_contradiction_verdict(
+                        strategy, instrument, db_pos, nt_pos, "hydration_runtime_vs_ledger",
+                        force_ledger_check=True,
+                    )
+                    if hydration_verdict != "hold":
+                        strategy._ledger_hydration_pending = False
+                    if hydration_verdict != "none":
+                        continue
 
             if db_pos == nt_pos:
                 if db_pos == 0 and ledger_probe_failed:
