@@ -88,3 +88,44 @@ def assert_parity(bt, result, diffs, *, min_trades: int) -> None:
     assert len(bt) >= min_trades, f"fixture produced only {len(bt)} backtest trades"
     assert len(result.trades) >= min_trades
     assert diffs == [], f"{len(diffs)} live-vs-backtest differences; first 12:\n" + "\n".join(diffs[:12])
+
+
+def two_day_bars(seed: int = 11) -> pd.DataFrame:
+    return week_bars(seed, end="2026-10-07 23:30")
+
+
+def signal_bars(df_1m: pd.DataFrame, strategy_type: str, params: dict) -> set:
+    """Actionable signal labels of a native-1m strategy (the real strategy module)."""
+    from src.strategies import get_strategy
+
+    sig = get_strategy(strategy_type).generate_signals(df_1m, dict(params))
+    mask = sig["entry_long"].astype(bool) | sig["entry_short"].astype(bool)
+    return set(sig.index[mask.to_numpy()])
+
+
+async def replay_live(case: Case, monkeypatch, *, configure=None, restart_after_fills=(), on_step=None):
+    """Like replay(), but lets a test configure the LiveReplay (broker knobs, restarts)."""
+    symbol = case.instrument_id.split(".")[0]
+    cfg = H.instrument_config(symbol)
+    store = H.SeatStore(
+        seat_id=1901, strategy_type=case.strategy_type, instrument_id=case.instrument_id,
+        params=dict(case.params), contract_size=case.contract_size,
+        entry_timing_mode=case.entry_timing_mode,
+        session_start=case.session_start, session_end=case.session_end,
+    )
+    live = H.LiveReplay(monkeypatch, df_1m=case.df_1m, store=store, settings_env=case.settings_env)
+    start = case.df_1m.index[case.warmup_bars - 1]
+    await live.start(start)
+    live.restart_after_fills = set(restart_after_fills)
+    if configure is not None:
+        configure(live)
+    bt_df = H.run_backtest_reference(case.df_1m, strategy_type=case.strategy_type, symbol=symbol,
+                                     params=case.params, session=live.strategy.session, monkeypatch=monkeypatch)
+    bt = [t for t in H.backtest_trades(bt_df, tick_size=cfg["tick_size"]) if t.entry_bar > start + pd.Timedelta(minutes=1)]
+    result = await live.run(start, on_step=on_step)
+    diffs = H.diff_trades(
+        bt, result.trades, tp_ticks=int(case.params["tp_ticks"]), sl_ticks=int(case.params["sl_ticks"]),
+        bt_tick_size=cfg["tick_size"], expected_qty=case.expected_qty,
+        expected_contract_prefix=case.expected_contract_prefix or symbol, expected_timing=case.entry_timing_mode,
+    )
+    return bt, result, diffs, live

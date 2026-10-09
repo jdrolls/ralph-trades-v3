@@ -464,7 +464,8 @@ class FakeNinjaTrader:
             stop = self._round(entry - side * order.sl_ticks * self.tick) if order.sl_ticks else None
             target = self._round(entry + side * order.tp_ticks * self.tick) if order.tp_ticks else None
             self.position = BrokerPosition(order, side, qty, label, entry, stop, target)
-            fills.append({"kind": "entry", "bar": label, "price": entry, "side": side, "qty": qty, "seq": order.seq})
+            fills.append({"kind": "entry", "bar": label, "price": entry, "side": side, "qty": qty, "seq": order.seq,
+                          "stop": stop, "target": target})
         self.pending = still
         pos = self.position
         if pos is not None and (pos.stop is not None or pos.target is not None):
@@ -844,11 +845,30 @@ class LiveReplay:
             # from the DB row; the fill reconciler owns the open ledger row.
             assert self.strategy.current_position != 0
 
+    async def restart(self) -> None:
+        """Process restart at the current decision instant (no in-flight order).
+
+        A fresh StrategyExecutor runs the production startup path the replay can
+        model: ``load_strategies`` (DB row incl. #2173 exit hydration) followed by
+        ``_warmup_position_state``. The broker (and any open position with its
+        resting brackets) and the market-data feed survive, as they do in prod.
+        """
+        assert not self.ex._pending_orders, "restart with an unresolved entry is not modeled"
+        self.ex = build_executor(self.mp, store=self.store, feed=self.feed, broker=self.broker,
+                                 recorder=self.recorder)
+        self.strategy = await load_seat(self.ex, self.mp, self.store)
+        await self.ex._warmup_position_state()
+        self.restarts = getattr(self, "restarts", 0) + 1
+
     async def step(self, label: pd.Timestamp) -> TickOutcome:
         bar = self.df.loc[label]
         for fill in self.broker.process_bar(label, bar):
             self._book(fill, label)
         self.feed.visible_through = label
+        if label in getattr(self, "restart_after_fills", ()):
+            # Restart between the bar's fills being booked and its close decision.
+            self.clock.set(label + DECISION_LAG)
+            await self.restart()
         self.clock.set(label + DECISION_LAG)
         self.ex._dispatcher_lease_ok_at = _time_mod.monotonic()
         outcome = await live_tick(self.ex, self.strategy, self.clock.aware())
@@ -878,11 +898,10 @@ class LiveReplay:
             # The reconciler books the fill and releases the unconfirmed-entry gate.
             self.ex._pending_orders = [p for p in self.ex._pending_orders if p.get("strategy") is not s]
             s.orphan_quarantined_at = None
-            pos = self.broker.position
             self._open = ParityTrade(
                 entry_bar=label, side="Long" if fill["side"] > 0 else "Short",
                 exit_bar=None, exit_reason=None, entry_price=fill["price"], exit_price=None,
-                sl_price=pos.stop if pos else None, tp_price=pos.target if pos else None,
+                sl_price=fill["stop"], tp_price=fill["target"],
                 quantity=fill["qty"], contract=order.instrument, order_type=order.order_type,
                 timing=sig.get("entry_timing_mode"),
                 signal_bar=getattr(self, "_last_signal_bar", None),

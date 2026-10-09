@@ -63,3 +63,12 @@ def _install_ib_async_stub() -> bool:
 
 
 IB_ASYNC_STUBBED = _install_ib_async_stub()
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "divergence_open(id): strict repro of a reported, not-yet-fixed live-vs-backtest "
+        "divergence (#1901). Fails until fixed; scripts/run_parity_suite.sh deselects these "
+        "explicitly and lists them by name.",
+    )

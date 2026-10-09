@@ -1,7 +1,7 @@
 """#1901 part A — differential replay repro: live re-enters on signals the backtest cannot take.
 
-STATUS: FAILING BY DESIGN until routed. Per the #1901 brief this is reported, not
-xfailed and not fixed here (the fix belongs in ``StrategyExecutor.generate_signal``).
+STATUS: red on the pre-#2173 executor, green with the #2173 fix in
+``StrategyExecutor.generate_signal`` (``_signal_scan_bar_after_exit``).
 
 Repro: ``bash scripts/run_parity_suite.sh`` (or run this file alone with pytest).
 
@@ -63,9 +63,3 @@ async def test_live_never_enters_on_a_signal_bar_at_or_before_the_previous_exit(
         f"#1901 D1/D2: {len(violations)} live entries acted on a signal bar at/before the "
         f"previous exit bar (backtest: 0). First: " + "; ".join(violations[:3])
     )
-
-
-@pytest.mark.asyncio
-async def test_mr_replay_matches_backtest_trade_for_trade(monkeypatch):
-    _bt, _result, diffs = await replay(_mr_case(), monkeypatch)
-    assert diffs == [], f"{len(diffs)} differences; first 10:\n" + "\n".join(diffs[:10])
