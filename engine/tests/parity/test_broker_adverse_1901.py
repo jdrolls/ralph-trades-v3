@@ -316,6 +316,9 @@ async def test_D8_oco_over_fill_reversal_is_contained_not_adopted(monkeypatch, c
         f"or the seat is not quarantined (broker net={live.broker.position and live.broker.position.side})"
     )
     assert "broker_position_contradicts_ledger" in caplog.text
+    # Sol r4: the open row carries the durable unresolved-contradiction marker,
+    # so no ordinary strategy exit can be booked against it.
+    assert open_rows[0].close_reason == "unresolved_broker_contradiction"
 
 
 # ---------------------------------------------------------------------------

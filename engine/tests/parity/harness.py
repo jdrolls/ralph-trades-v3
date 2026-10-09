@@ -749,6 +749,13 @@ class FakeDB:
                     or params.get("suppressed")):
                 st.orphan_recovery_suppressed = True
             return SimpleNamespace(rowcount=1)
+        if sql.startswith("UPDATE live_positions SET close_reason = :reason WHERE live_strategy_id = :sid "
+                          "AND closed_at IS NULL"):
+            # #2186: durable unresolved-contradiction marker on the open row(s).
+            rows = [p for p in _open_rows() if p.live_strategy_id == params["sid"]]
+            for p in rows:
+                p.close_reason = params["reason"]
+            return SimpleNamespace(rowcount=len(rows))
         if sql.startswith("DELETE FROM alert_dedup"):
             return SimpleNamespace(rowcount=0)
         if "copy_path_canary_leases" in sql:
