@@ -429,6 +429,8 @@ class FakeNinjaTrader:
         # reversed position; "observed_flat_then_reversed" — the poll sees the
         # flat state after the first leg, the sibling execution arrives later.
         self.oco_double_fill_next: Optional[str] = None
+        # Native NT execution reported with a different identity than the webhook.
+        self.native_corrupt_next: Optional[dict] = None
         self._late_sibling: Optional[BrokerPosition] = None
         assert fill_model.intrabar_order == "stop_first", fill_model.intrabar_order
         assert fill_model.tp_limit_model == "touch", fill_model.tp_limit_model
@@ -553,8 +555,16 @@ class FakeNinjaTrader:
             self.position = BrokerPosition(order, side, qty, label, entry, stop, target)
             # Native execution time: never before the send instant.
             nt_time = (max(label, order.sent_at) + pd.Timedelta(seconds=1)).to_pydatetime()
-            self.native_fills[order.seq] = {"bar": label, "price": entry, "qty": qty, "side": side,
-                                            "nt_time": nt_time, "instrument": order.instrument}
+            nf = {"bar": label, "price": entry, "qty": qty, "side": side, "nt_time": nt_time,
+                  "instrument": order.instrument, "account": order.account}
+            if self.native_corrupt_next:
+                # Adverse: the NT feed reports the execution with a different
+                # identity (account / contract / side / quantity / time).
+                nf.update(self.native_corrupt_next)
+                self.events.append({"kind": "native_identity_corrupted", "at": label, "seq": order.seq,
+                                    "fields": sorted(self.native_corrupt_next)})
+                self.native_corrupt_next = None
+            self.native_fills[order.seq] = nf
             fills.append({"kind": "entry", "bar": label, "price": entry, "side": side, "qty": qty, "seq": order.seq,
                           "stop": stop, "target": target})
         self.pending = still
@@ -655,7 +665,7 @@ class FakeDB:
             pos = st.positions.get(params["pid"])
             row = pos if pos is not None and pos.closed_at is not None else None
             return SimpleNamespace(fetchone=lambda: row)
-        if "FROM nt_executions" in sql:
+        if "FROM nt_executions" in sql and "start_t" in (params or {}):  # #2173 exit attestation
             rows = [
                 _Row(order_id=e["order_id"], matched_position_id=e.get("matched_position_id"),
                      matched_order_id=e.get("matched_order_id"), nt_time=e["nt_time"])
@@ -689,6 +699,20 @@ class FakeDB:
             return rows
         st.unexpected.append(sql[:200])
         raise AssertionError(f"parity FakeDB: unexpected statement: {sql[:200]}")
+
+    def _nt_executions(self) -> list[dict]:
+        """nt_executions entry rows as the NT feed reconciler writes them: one per
+        native fill, linked (matched_order_id) to the live_orders row whose
+        webhook the broker filled."""
+        st, broker = self.store, self.store.native_source
+        if broker is None:
+            return []
+        link = {lo["broker_seq"]: oid for oid, lo in st.live_orders.items() if lo.get("broker_seq")}
+        return [{"id": seq, "order_id": f"E-{seq}", "price": nf["price"], "quantity": nf["qty"],
+                 "nt_time": nf["nt_time"], "account": nf["account"], "instrument": nf["instrument"],
+                 "side": "Long" if nf["side"] > 0 else "Short", "matched_order_id": link.get(seq),
+                 "matched_position_id": None}
+                for seq, nf in sorted(broker.native_fills.items())]
 
     def _real_reconcile_statement(self, sql: str, params: dict):
         """Statements of the REAL entry booker / quarantine / reconcile paths.
@@ -758,6 +782,42 @@ class FakeDB:
         if sql.startswith("UPDATE live_strategies SET current_position = :position"):
             st.current_position = params["position"]
             return SimpleNamespace(rowcount=1)
+        # --- native NT evidence (_lookup_bound_entry_fills) -------------------------
+        if "FROM nt_executions ne JOIN live_orders lo ON lo.id = ne.matched_order_id" in sql:
+            lo = st.live_orders.get(params["order_id"])
+            if lo is None or (params.get("strategy_id") is not None
+                              and lo["live_strategy_id"] != params["strategy_id"]):
+                return SimpleNamespace(fetchall=lambda: [])
+            rows = [_Row(native_order_id=r["order_id"], price=r["price"], quantity=r["quantity"],
+                         nt_time=r["nt_time"], execution_account=r["account"],
+                         execution_instrument=r["instrument"], execution_side=r["side"],
+                         matched_position_id=r["matched_position_id"],
+                         live_strategy_id=lo["live_strategy_id"], effective_account=lo["effective_account"],
+                         broker_account=st.sim_account_name or st.broker_account_name,
+                         contract_symbol=lo["contract_symbol"], action=lo["action"],
+                         order_quantity=lo["quantity"], order_created_at=lo["created_at"])
+                    for r in self._nt_executions() if r["matched_order_id"] == lo["id"]]
+            return SimpleNamespace(fetchall=lambda: rows)
+        if ("FROM live_positions WHERE LOWER(BTRIM(COALESCE(effective_account, ''))) IN (:account, '')" in sql):
+            latest = params["latest_native_time"] + timedelta(seconds=120)
+            rows = [p for p in st.positions.values()
+                    if str(getattr(p, "effective_account", None) or "").strip().lower() in (params["account"], "")
+                    and ((p.opened_at is not None and p.opened_at <= latest)
+                         or params["native_order_id"] in (p.stop_order_id, p.take_profit_order_id))]
+            return SimpleNamespace(fetchall=lambda: rows)
+        if sql.startswith("SELECT matched_order_id, quantity, nt_time, instrument, side, account FROM nt_executions"):
+            rows = [_Row(**{k: r[k] for k in ("matched_order_id", "quantity", "nt_time", "instrument", "side",
+                                              "account")})
+                    for r in self._nt_executions() if r["order_id"] == params["native_order_id"]
+                    and r["account"].strip().lower() == params["account"]]
+            return SimpleNamespace(fetchall=lambda: rows)
+        if "FROM nt_order_events" in sql:
+            rows = [_Row(order_id=r["order_id"], quantity=r["quantity"], nt_time=r["nt_time"],
+                         instrument=r["instrument"], account=r["account"],
+                         order_action="Buy" if r["side"] == "Long" else "SellShort")
+                    for r in self._nt_executions() if r["order_id"] == params["native_order_id"]
+                    and r["account"].strip().lower() == params["account"]]
+            return SimpleNamespace(fetchall=lambda: rows)
         # --- periodic reconcile ------------------------------------------------
         if "FROM live_positions WHERE closed_at IS NULL AND live_strategy_id = ANY(:strategy_ids)" in sql:
             rows = [p for p in _open_rows() if p.live_strategy_id in params["strategy_ids"]]
@@ -800,6 +860,9 @@ class SeatStore:
     live_fills: list = field(default_factory=list)
     next_position_id: Optional[int] = None
     unexpected: list = field(default_factory=list)
+    live_orders: dict = field(default_factory=dict)      # id → live_orders row
+    native_source: Any = None                            # FakeNinjaTrader (NT feed)
+    sim_account_name: Optional[str] = None               # sim_accounts.broker_account_name
 
     def row(self) -> _Row:
         cfg = instrument_config(self.instrument_id.split(".")[0])
@@ -883,7 +946,16 @@ def build_executor(monkeypatch, *, store: SeatStore, feed: FakeFeed, broker: Fak
         broker_seq = broker.orders[-1].seq if (status in ("Sent", "Unknown") and broker.orders) else None
         recorder.orders.append({"strategy_id": strategy.id, "signal": dict(signal),
                                 "status": status, "broker_seq": broker_seq, **kw})
-        return len(recorder.orders)
+        order_id = len(recorder.orders)
+        # The live_orders row exactly as _record_order INSERTs it (created_at = NOW()).
+        store.live_orders[order_id] = {
+            "id": order_id, "live_strategy_id": strategy.id,
+            "contract_symbol": strategy.live_instrument_id or strategy.instrument_id,
+            "action": signal.get("action"), "quantity": strategy.live_quantity or int(strategy.contract_size),
+            "effective_account": strategy.broker_account_name or None,
+            "created_at": broker.clock.now.to_pydatetime(), "broker_seq": broker_seq, "status": status,
+        }
+        return order_id
 
     def _quarantine(strategy, instrument, _qty):
         # Production persists the gate row then stamps the runtime field.
@@ -948,10 +1020,13 @@ def _install_real_reconcile_seams(ex, *, store: SeatStore, broker: FakeNinjaTrad
     ``_clear_orphan_state``, ``_quarantine_orphan`` and ``_reconcile_positions``.
     Their SQL is answered by ``FakeDB`` from the durable ``SeatStore``.
 
+    ``_lookup_bound_entry_fills`` (native identity: account, contract, side,
+    quantity, strategy and the 120 s order/fill window) runs for real too:
+    ``FakeDB`` serves its nt_executions ⋈ live_orders, live_positions,
+    nt_executions-cluster and nt_order_events reads from the fake broker's
+    native fills and the recorded live_orders rows.
+
     Faked only at the NT-feed / broker seams:
-      * ``_lookup_bound_entry_fills`` — the nt_executions ⋈ live_orders ⋈
-        nt_order_events read. Answers ``matched`` only when the fake broker
-        actually filled the linked webhook (``broker.native_fills``).
       * ``_release_native_rejected_entry`` — #2113 native-rejection proof from
         nt_order_events; the fake broker never natively rejects, so False.
       * ``_update_order_fill`` / ``_record_fill`` — receipt writers (recorded;
@@ -961,6 +1036,7 @@ def _install_real_reconcile_seams(ex, *, store: SeatStore, broker: FakeNinjaTrad
       * operator pages — recorded in ``recorder.pages``.
       * ``_update_position_prices`` — unrealized-P&L mark writer (observation).
     """
+    store.native_source = broker
     for name in ("_quarantine_unconfirmed_entry", "_clear_orphan_state"):
         ex.__dict__.pop(name, None)  # the real methods
 
@@ -969,18 +1045,6 @@ def _install_real_reconcile_seams(ex, *, store: SeatStore, broker: FakeNinjaTrad
         store.orphan_quarantined_at = None
 
     ex._unwind_unconfirmed_entry_quarantine = _unwind
-
-    def _lookup_bound_entry_fills(order_db_id, account, base_symbol, action, expected_quantity,
-                                  expected_strategy_id=None):
-        if not order_db_id or order_db_id > len(recorder.orders):
-            return {"status": "missing_identity"}
-        seq = recorder.orders[order_db_id - 1].get("broker_seq")
-        nf = broker.native_fills.get(seq) if seq else None
-        if nf is None:
-            return {"status": "no_native_fill"}
-        return {"status": "matched", "price": float(nf["price"]), "nt_time": nf["nt_time"],
-                "quantity": int(nf["qty"]), "native_order_id": f"E-{seq}",
-                "native_instrument": nf["instrument"]}
 
     async def _no_native_rejection(pending):
         return False
@@ -1008,7 +1072,6 @@ def _install_real_reconcile_seams(ex, *, store: SeatStore, broker: FakeNinjaTrad
             recorder.pages.append({"kind": kind, "args": a, "kw": k})
         return _rec
 
-    ex._lookup_bound_entry_fills = _lookup_bound_entry_fills
     ex._release_native_rejected_entry = _no_native_rejection
     ex._update_order_fill = _update_order_fill
     ex._record_fill = _record_fill
