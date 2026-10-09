@@ -33,6 +33,9 @@ import pytest
 
 pytest.importorskip("ib_async")
 
+# Hard per-test ceiling when pytest-timeout is installed (no test should wait).
+pytestmark = pytest.mark.timeout(30)
+
 import src.live.executor as executor_mod  # noqa: E402
 from src.live.executor import (  # noqa: E402
     StrategyExecutor,
@@ -64,8 +67,11 @@ def _strategy(**overrides) -> SimpleNamespace:
     return SimpleNamespace(**base)
 
 
-def _ng_state(*, fill=True, reject=True, master=True, follower_price=3.119):
+def _ng_state(*, fill=True, reject=True, master=True, follower_price=3.119,
+              closed=False, protected=False):
     return {
+        "follower_closed": closed,
+        "protective_stop_working": protected,
         "follower_fill": (
             {
                 "price": follower_price,
@@ -112,16 +118,32 @@ def _executor(states, *, warn_ticks=20.0, crit_frac=0.5) -> StrategyExecutor:
         return item
 
     ex._lookup_copy_follower_state = MagicMock(side_effect=_lookup)
-    ex._notify_copy_follower_alert = AsyncMock(return_value=True)
+    ex._notify_copy_follower_alert = AsyncMock(return_value="delivered")
     ex._mark_position_suspect = MagicMock(return_value=None)
     ex._copy_follower_settings = MagicMock(return_value=(warn_ticks, crit_frac))
     return ex
 
 
+_REAL_SLEEP = asyncio.sleep
+
+
 @pytest.fixture(autouse=True)
-def _fast_poll(monkeypatch):
-    monkeypatch.setattr(executor_mod, "_COPY_FOLLOWER_WATCH_POLL_INTERVAL_S", 0.001)
-    monkeypatch.setattr(executor_mod, "_COPY_FOLLOWER_WATCH_WINDOW_S", 0.01)
+def _no_real_waits(monkeypatch):
+    """No test may wait on wall time or a worker thread (Sol: a sandboxed run
+    stalled). ``asyncio.sleep`` only yields; ``asyncio.to_thread`` runs inline.
+    The real 2s/90s constants stay, so the watcher runs its true 45 polls."""
+    sleeps: list[float] = []
+
+    async def _fake_sleep(delay, *args, **kwargs):
+        sleeps.append(delay)
+        await _REAL_SLEEP(0)
+
+    async def _inline_to_thread(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(asyncio, "to_thread", _inline_to_thread)
+    return sleeps
 
 
 async def _run(ex, strategy=None, sl_ticks=106, action="Buy"):
@@ -295,12 +317,92 @@ async def test_lookup_errors_never_escape_and_warn_once(caplog):
 
 
 @pytest.mark.asyncio
-async def test_notify_failure_never_escapes(caplog):
+async def test_notify_exception_is_a_failed_attempt_and_never_escapes(caplog):
     ex = _executor([_ng_state()])
     ex._notify_copy_follower_alert = AsyncMock(side_effect=RuntimeError("boom"))
     with caplog.at_level(logging.WARNING, logger="src.live.executor"):
         await _run(ex)   # must not raise
-    assert "copy_follower_watch_error" in caplog.text
+    assert "copy_follower_alert_send_error" in caplog.text
+    # Both alerts retried to the bound, then given up loudly.
+    assert ex._notify_copy_follower_alert.await_count == 2 * executor_mod._COPY_FOLLOWER_ALERT_MAX_ATTEMPTS
+    assert caplog.text.count("copy_follower_alert_undelivered") == 2
+
+
+# ---------------------------------------------------------------------------
+# Sol HIGH: a failed send must not consume the CRITICAL page
+# ---------------------------------------------------------------------------
+
+
+def _naked_calls(ex):
+    return [c for c in ex._notify_copy_follower_alert.await_args_list
+            if c.args[1] == "copy_follower_naked"]
+
+
+@pytest.mark.asyncio
+async def test_failed_send_is_retried_on_next_poll_then_done():
+    ex = _executor([_ng_state(master=False)])
+    ex._notify_copy_follower_alert = AsyncMock(side_effect=["failed", "delivered"])
+    await _run(ex)
+    calls = _naked_calls(ex)
+    assert len(calls) == 2
+    # Dedup is consulted on the first attempt only: should_fire already
+    # recorded the fire, so a second consult would silently drop the retry.
+    assert [c.kwargs["check_dedup"] for c in calls] == [True, False]
+
+
+@pytest.mark.asyncio
+async def test_failed_sends_are_bounded():
+    ex = _executor([_ng_state(master=False)])
+    ex._notify_copy_follower_alert = AsyncMock(return_value="failed")
+    await _run(ex)
+    assert len(_naked_calls(ex)) == executor_mod._COPY_FOLLOWER_ALERT_MAX_ATTEMPTS
+
+
+@pytest.mark.asyncio
+async def test_suppressed_send_is_final():
+    ex = _executor([_ng_state(master=False)])
+    ex._notify_copy_follower_alert = AsyncMock(return_value="suppressed")
+    await _run(ex)
+    assert len(_naked_calls(ex)) == 1
+
+
+@pytest.mark.asyncio
+async def test_divergence_alert_is_retried_too():
+    ex = _executor([_ng_state(reject=False)])
+    ex._notify_copy_follower_alert = AsyncMock(side_effect=["failed", "delivered"])
+    await _run(ex)
+    calls = ex._notify_copy_follower_alert.await_args_list
+    assert [c.args[1] for c in calls] == ["copy_fill_divergence"] * 2
+    assert [c.kwargs["check_dedup"] for c in calls] == [True, False]
+    ex._mark_position_suspect.assert_called_once_with(1326, 22595)   # marked once, not per retry
+
+
+# ---------------------------------------------------------------------------
+# Sol MEDIUM: page NAKED only on CURRENT exposure without protection
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_closing_follower_execution_suppresses_naked_page(caplog):
+    ex = _executor([_ng_state(closed=True, master=False)])
+    with caplog.at_level(logging.INFO, logger="src.live.executor"):
+        await _run(ex)
+    assert _naked_calls(ex) == []
+    assert caplog.text.count("copy_follower_naked_suppressed") == 1
+
+
+@pytest.mark.asyncio
+async def test_working_protective_stop_suppresses_naked_page():
+    ex = _executor([_ng_state(protected=True, master=False)])
+    await _run(ex)
+    assert _naked_calls(ex) == []
+
+
+@pytest.mark.asyncio
+async def test_protection_lost_later_in_window_still_pages():
+    ex = _executor([_ng_state(protected=True, master=False), _ng_state(master=False)])
+    await _run(ex)
+    assert len(_naked_calls(ex)) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -308,9 +410,12 @@ async def test_notify_failure_never_escapes(caplog):
 # ---------------------------------------------------------------------------
 
 
-def _alert_executor():
+def _alert_executor(monkeypatch, *, token="t", chat="c", sent=True):
+    import src.config as config_mod
+    monkeypatch.setattr(config_mod, "get_settings",
+                        lambda: SimpleNamespace(telegram_bot_token=token, telegram_chat_id=chat))
     ex = StrategyExecutor.__new__(StrategyExecutor)
-    ex._send_telegram = AsyncMock(return_value=True)
+    ex._send_telegram = AsyncMock(return_value=sent)
     return ex
 
 
@@ -321,14 +426,14 @@ async def test_alert_sends_and_records_once(monkeypatch):
     monkeypatch.setattr(executor_mod, "suppress_if_gated", lambda *a, **k: False)
     import src.live._alert_dedup as dedup
     monkeypatch.setattr(dedup, "should_fire", AsyncMock(return_value=True))
-    ex = _alert_executor()
+    ex = _alert_executor(monkeypatch)
 
     ok = await StrategyExecutor._notify_copy_follower_alert(
         ex, _strategy(), "copy_follower_naked", "1326:BX:4242",
         executor_mod.SEVERITY_CRITICAL, "msg",
     )
 
-    assert ok is True
+    assert ok == "delivered"
     ex._send_telegram.assert_awaited_once_with("msg", severity=executor_mod.SEVERITY_CRITICAL)
     assert len(fires) == 1
     assert fires[0][1]["delivery_action"] == executor_mod.ACTION_IMMEDIATE
@@ -342,17 +447,59 @@ async def test_alert_dedup_suppresses_and_records_drop(monkeypatch):
     import src.live._alert_dedup as dedup
     should = AsyncMock(return_value=False)
     monkeypatch.setattr(dedup, "should_fire", should)
-    ex = _alert_executor()
+    ex = _alert_executor(monkeypatch)
 
     ok = await StrategyExecutor._notify_copy_follower_alert(
         ex, _strategy(), "copy_follower_naked", "1326:BX:4242",
         executor_mod.SEVERITY_CRITICAL, "msg",
     )
 
-    assert ok is False
+    assert ok == "suppressed"
     ex._send_telegram.assert_not_awaited()
     assert should.await_args.args[:2] == ("copy_follower_naked", "1326:BX:4242")
     assert fires[0][1]["delivery_action"] == executor_mod.ACTION_DROP
+
+
+@pytest.mark.asyncio
+async def test_retry_skips_dedup_and_records_each_attempt(monkeypatch):
+    fires = []
+    monkeypatch.setattr(executor_mod, "record_fire", lambda *a, **k: fires.append(k))
+    monkeypatch.setattr(executor_mod, "suppress_if_gated", lambda *a, **k: False)
+    import src.live._alert_dedup as dedup
+    should = AsyncMock(return_value=False)   # would drop, if consulted
+    monkeypatch.setattr(dedup, "should_fire", should)
+    ex = _alert_executor(monkeypatch, sent=False)
+
+    first = await StrategyExecutor._notify_copy_follower_alert(
+        ex, _strategy(), "copy_follower_naked", "s", executor_mod.SEVERITY_CRITICAL, "msg",
+        check_dedup=False,
+    )
+    ex._send_telegram.return_value = True
+    second = await StrategyExecutor._notify_copy_follower_alert(
+        ex, _strategy(), "copy_follower_naked", "s", executor_mod.SEVERITY_CRITICAL, "msg",
+        check_dedup=False,
+    )
+
+    assert (first, second) == ("failed", "delivered")
+    should.assert_not_awaited()
+    assert [f["delivered"] for f in fires] == [False, True]
+    assert all(f["delivery_action"] == executor_mod.ACTION_IMMEDIATE for f in fires)
+
+
+@pytest.mark.asyncio
+async def test_missing_telegram_config_is_suppressed_not_retried(monkeypatch):
+    fires = []
+    monkeypatch.setattr(executor_mod, "record_fire", lambda *a, **k: fires.append(k))
+    monkeypatch.setattr(executor_mod, "suppress_if_gated", lambda *a, **k: False)
+    import src.live._alert_dedup as dedup
+    monkeypatch.setattr(dedup, "should_fire", AsyncMock(return_value=True))
+    ex = _alert_executor(monkeypatch, token="")
+    ok = await StrategyExecutor._notify_copy_follower_alert(
+        ex, _strategy(), "copy_follower_naked", "s", executor_mod.SEVERITY_CRITICAL, "msg",
+    )
+    assert ok == "suppressed"
+    ex._send_telegram.assert_not_awaited()
+    assert fires[0]["delivery_action"] == executor_mod.ACTION_DROP
 
 
 @pytest.mark.asyncio
@@ -361,11 +508,11 @@ async def test_alert_respects_telegram_mode_gate(monkeypatch):
     monkeypatch.setattr(executor_mod, "suppress_if_gated", lambda *a, **k: True)
     import src.live._alert_dedup as dedup
     monkeypatch.setattr(dedup, "should_fire", AsyncMock(return_value=True))
-    ex = _alert_executor()
+    ex = _alert_executor(monkeypatch)
     ok = await StrategyExecutor._notify_copy_follower_alert(
         ex, _strategy(), "copy_follower_naked", "s", executor_mod.SEVERITY_CRITICAL, "msg",
     )
-    assert ok is False
+    assert ok == "suppressed"
     ex._send_telegram.assert_not_awaited()
 
 
@@ -373,12 +520,12 @@ async def test_alert_respects_telegram_mode_gate(monkeypatch):
 async def test_forward_test_seat_never_pages(monkeypatch):
     fires = []
     monkeypatch.setattr(executor_mod, "record_fire", lambda *a, **k: fires.append(k))
-    ex = _alert_executor()
+    ex = _alert_executor(monkeypatch)
     ok = await StrategyExecutor._notify_copy_follower_alert(
         ex, _strategy(broker_account_name="SimRalph-12"), "copy_follower_naked", "s",
         executor_mod.SEVERITY_CRITICAL, "msg",
     )
-    assert ok is False
+    assert ok == "suppressed"
     ex._send_telegram.assert_not_awaited()
     assert fires and fires[0]["delivered"] is False
 
@@ -423,7 +570,8 @@ def test_lookup_sql_matches_root_account_and_any_order_name(monkeypatch):
                              order_name="External", stop_price=3.155, nt_time=SINCE,
                              native_reason=None, instrument="NG NOV26")
     master = SimpleNamespace(id=22595, avg_entry_price=3.261, opened_at=MASTER_OPENED)
-    db = _FakeDB([fill, reject, master])
+    exposure = SimpleNamespace(follower_closed=False, protective_stop_working=False)
+    db = _FakeDB([fill, reject, exposure, master])
     monkeypatch.setattr(executor_mod, "get_db", lambda: _fake_get_db(db))
     ex = StrategyExecutor.__new__(StrategyExecutor)
 
@@ -431,6 +579,7 @@ def test_lookup_sql_matches_root_account_and_any_order_name(monkeypatch):
         ex, FOLLOWER, "NG", "Buy", SINCE, 1326,
     )
 
+    assert state["follower_closed"] is False and state["protective_stop_working"] is False
     assert state["follower_fill"]["price"] == pytest.approx(3.119)
     assert state["rejected_stop"]["order_name"] == "External"
     assert state["rejected_stop"]["native_reason"] is None
@@ -448,7 +597,11 @@ def test_lookup_sql_matches_root_account_and_any_order_name(monkeypatch):
     assert "order_name" not in reject_sql.split("WHERE", 1)[1]
     assert "split_part(instrument, ' ', 1) = :root" in reject_sql
     assert reject_params["action"] == "Buy"
-    master_sql, master_params = sqls[2]
+    exposure_sql, exposure_params = sqls[2]
+    assert "AS follower_closed" in exposure_sql and "AS protective_stop_working" in exposure_sql
+    assert exposure_params["close_side"] == "Short"
+    assert "Working" in exposure_sql and "Cancelled" in exposure_params["terminal"]
+    master_sql, master_params = sqls[3]
     assert "FROM live_positions" in master_sql and "closed_at IS NULL" in master_sql
     assert master_params["sid"] == 1326
     assert master_params["since_naive"].tzinfo is None
@@ -569,4 +722,45 @@ def test_real_sql_ng_incident_shape(monkeypatch):
     assert other["follower_fill"] is None and other["rejected_stop"] is None
     short = StrategyExecutor._lookup_copy_follower_state(ex, "BX103090-11", "NG", "Sell", SINCE, 1326)
     assert short["follower_fill"] is None
+
+    # NG incident shape as of the watch window: still naked.
+    assert state["follower_closed"] is False
+    assert state["protective_stop_working"] is False
+
+    def _again():
+        return StrategyExecutor._lookup_copy_follower_state(ex, "BX103090-11", "NG", "Buy", SINCE, 1326)
+
+    # (b) a replacement stop that reached Working and is still alive -> protected.
+    # Prod lifecycle rows for one order_id arrive out of order, so insert them so.
+    with engine.begin() as conn:
+        conn.execute(text("""
+            INSERT INTO nt_order_events(account, instrument, order_id, order_action, order_type,
+              order_state, order_name, stop_price, nt_time) VALUES
+              ('BX103090-11', 'NG NOV26', 's-3', 'Sell', 'StopMarket', 'Working', 'Stop1', 3.05, '2026-10-08 16:19:30+00'),
+              ('BX103090-11', 'NG NOV26', 's-3', 'Sell', 'StopMarket', 'Submitted', 'Stop1', 3.05, '2026-10-08 16:19:30+00'),
+              -- a Working stop on ANOTHER root never protects NG
+              ('BX103090-11', 'NGX NOV26', 's-4', 'Sell', 'StopMarket', 'Working', 'Stop1', 1.0, '2026-10-08 16:19:30+00');
+        """))
+    assert _again()["protective_stop_working"] is True
+    with engine.begin() as conn:
+        conn.execute(text("""
+            INSERT INTO nt_order_events(account, instrument, order_id, order_action, order_type,
+              order_state, order_name, stop_price, nt_time) VALUES
+              ('BX103090-11', 'NG NOV26', 's-3', 'Sell', 'StopMarket', 'Cancelled', 'Stop1', 3.05, '2026-10-08 16:19:40+00');
+        """))
+    assert _again()["protective_stop_working"] is False   # cancelled -> naked again
+
+    # (a) a closing-side follower execution after the entry fill -> flat/flattening.
+    with engine.begin() as conn:
+        conn.execute(text("""
+            INSERT INTO nt_executions(account, instrument, side, price, quantity, nt_time, order_id) VALUES
+              ('BX103090-11', 'NGX NOV26', 'Short', 9.9, 1, '2026-10-08 16:19:40+00', 'other-root-close');
+        """))
+    assert _again()["follower_closed"] is False            # another root never counts
+    with engine.begin() as conn:
+        conn.execute(text("""
+            INSERT INTO nt_executions(account, instrument, side, price, quantity, nt_time, order_id) VALUES
+              ('BX103090-11', 'NG NOV26', 'Short', 3.10, 2, '2026-10-08 16:20:00+00', 'close-1');
+        """))
+    assert _again()["follower_closed"] is True
     engine.dispose()
