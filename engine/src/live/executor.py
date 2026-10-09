@@ -9,6 +9,7 @@ No special handling, no interference, no "improvements."
 """
 
 import asyncio
+import functools
 import html
 import json
 import logging
@@ -28023,10 +28024,12 @@ class StrategyExecutor:
         sid = int(strategy.id)
         if sid in state["unresolved"]:
             return True
+        reader = getattr(self, "_read_oco_double_fill_evidence_bounded", None)
+        if reader is None:  # lightweight harnesses bind only the methods they use
+            reader = functools.partial(StrategyExecutor._read_oco_double_fill_evidence_bounded, self)
         try:
             evidence = await asyncio.to_thread(
-                StrategyExecutor._read_oco_double_fill_evidence_bounded,
-                self, sid, str(getattr(strategy, "broker_account_name", "") or ""),
+                reader, sid, str(getattr(strategy, "broker_account_name", "") or ""),
             )
         except asyncio.CancelledError:
             raise

@@ -629,6 +629,11 @@ async def test_300ms_db_latency_does_not_block_the_event_loop(monkeypatch):
 
     monkeypatch.setattr(httpx, "AsyncClient", _Client)
     monkeypatch.setenv("RALPH_TELEGRAM_MODE", "all")
+    # Credentials only (order-independent of other modules' config stubs).
+    monkeypatch.setattr(
+        sys.modules["src.config"], "get_settings",
+        lambda: SimpleNamespace(telegram_bot_token="t", telegram_chat_id="c"), raising=False,
+    )
     s = _strategy(position=-1)
     db = _DB(ledger_qty=-1, latency=0.3)
     ex = _executor([s], _Trader([_pos(+1)]), db, monkeypatch)
