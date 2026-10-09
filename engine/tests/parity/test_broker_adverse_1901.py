@@ -283,12 +283,15 @@ async def test_oco_over_fill_observed_reversed_is_paged_and_never_a_strategy_exi
     assert [o for o in result.orders if o.command != "place"] == []
     assert trip.technical == "oco_over_fill"
     strategy_diffs, technical_diffs = H.split_diffs(diffs, result)
-    # The over-filled trip's exit differences are technical. Production did NOT
-    # contain the seat (no quarantine — D8), so any backtest entry it misses
-    # afterwards stays a visible strategy diff instead of being excused.
-    assert technical_diffs and all(f"entry_bar={target.entry_bar}" in d for d in technical_diffs)
-    assert not [h for h in H.containment_intervals(result) if h[1] > target.entry_bar]
-    assert all(d.startswith("MISSING_LIVE") for d in strategy_diffs), strategy_diffs[:6]
+    # #2186: production now CONTAINS the seat (quarantine, recovery suppressed),
+    # so the over-filled trip's exit differences and every backtest entry the
+    # held seat misses afterwards are technical, never strategy diffs.
+    assert live.store.orphan_quarantined_at is not None and live.store.orphan_recovery_suppressed
+    assert [h for h in H.containment_intervals(result) if h[1] > target.entry_bar]
+    assert strategy_diffs == [], strategy_diffs[:6]
+    assert any(f"entry_bar={target.entry_bar}" in d for d in technical_diffs)
+    assert all(f"entry_bar={target.entry_bar}" in d or d.startswith("MISSING_LIVE")
+               for d in technical_diffs), technical_diffs[:6]
 
 
 @pytest.mark.asyncio
