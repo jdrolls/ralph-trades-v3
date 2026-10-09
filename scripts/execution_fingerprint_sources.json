@@ -77,7 +77,7 @@
       "engine/src/live/copy_episode.py": "sha256:320517b346551e14281834d2cacaa5b9741f540d5056c8b2ed74ee1135e7e00c",
       "engine/src/live/execution_contract.py": "sha256:7bbb37db56f3b00e6bcbc346c88b10e48f542c2b3f5e9b0415dbe20b13636488",
       "engine/src/live/execution_ledger.py": "sha256:b0f9a15bc588289a5bc660d336119d0a9b73c2c918d99629416716c677095528",
-      "engine/src/live/executor.py": "sha256:4ec0f6134a0dbf669f24940fe2a2c7235e035b82903e7fda36860a270696c258",
+      "engine/src/live/executor.py": "sha256:9aaba7f9514b96f0dd2e4e3ecab0378adb6d560962ccb8b22b1ced451f62b704",
       "engine/src/live/feature_router.py": "sha256:dbd9af58eeb1518e095ca5ecd5429e3b0230b0ee1c155539efb26dfeb4dd9885",
       "engine/src/live/risk.py": "sha256:94442d03fb5e77ac5d9432f4aafac02a85959802b6e8af28731d349a9fa8b1d5",
       "engine/src/live/session.py": "sha256:8bb2c6e4c7f9ab377e8d3141841f7581c11b5a8e7df7c5a145d14a36a791bc21",
@@ -109,6 +109,12 @@
         "file": "engine/src/live/executor.py",
         "status": "changed",
         "reason": "#2170 (#1901 part C): load_strategies only schedules evidence-only execution-contract recording; execution_contract.py is an append-only evidence writer with no order/fill/bracket/sizing/timing effect"
+      },
+      {
+        "date": "2026-10-09",
+        "file": "engine/src/live/executor.py",
+        "status": "changed",
+        "reason": "#2173: load_strategies only awaits the off-loop exit hydration, _close_position only clears the exit marker and schedules its attestation, _reload_strategies only carries _last_exit_at forward. None alters orders, fills, brackets, sizing or contract; the entry-gating effect is versioned under strategy_signal_adapter/v2."
       }
     ],
     "hash_rule": "sha256 over {detected source encoding, normalized AST}; source is parsed from raw bytes with compile(..., PyCF_ONLY_AST) so PEP 263 / BOM detection matches the interpreter; files must be plain UTF-8 (no BOM, no non-UTF-8 coding cookie) or check fails with unsupported_source_encoding."
@@ -443,6 +449,10 @@
     {
       "ref": "engine/src/live/executor.py::StrategyExecutor._schedule_execution_contract_recording",
       "reason": "#1901 part C evidence-only frozen-contract recording: kill-switch first, never awaits/raises, isolated NullPool writer thread, no order/gate/position side effect"
+    },
+    {
+      "ref": "engine/src/database/connection.py::apply_hot_path_timeouts",
+      "reason": "DB session/timeout infrastructure (SET LOCAL statement/lock timeouts); no order side effect"
     }
   ],
   "components": {
@@ -732,7 +742,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._close_position",
-          "sha256": "sha256:d805163405af35599d46c62f7b1ce0f218b3eb8152c3672fd98a047444c50cc1"
+          "sha256": "sha256:14ad77179f55d52f1c5ab79b69f85b7a14a9f9d133195ef1fb50d74e539f8955"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -1862,7 +1872,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._reload_strategies",
-          "sha256": "sha256:363c225c5ef2aeada1278419dc35068c30fbe3423c256c75ee05918bee81a8d6"
+          "sha256": "sha256:e011e4d23fb3e232e4e91782049346e407a0a0ccc54a77cba64c2432f88dd45b"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -3255,15 +3265,25 @@
           "sha256": "sha256:cc71a1430dc62d4f26e3ce56e9bd2e959bb41309e4ba1c1f0d02573027e3c401"
         }
       ],
-      "acknowledgments": []
+      "acknowledgments": [
+        {
+          "date": "2026-10-09",
+          "version": "cross_trade_executor/v4.1",
+          "reason": "#2173: load_strategies only awaits the off-loop exit hydration, _close_position only clears the exit marker and schedules its attestation, _reload_strategies only carries _last_exit_at forward. None alters orders, fills, brackets, sizing or contract; the entry-gating effect is versioned under strategy_signal_adapter/v2.",
+          "symbols": [
+            "engine/src/live/executor.py::StrategyExecutor._close_position",
+            "engine/src/live/executor.py::StrategyExecutor._reload_strategies"
+          ]
+        }
+      ]
     },
     "strategy_signal_adapter": {
-      "recorded_version": "strategy_signal_adapter/v1",
+      "recorded_version": "strategy_signal_adapter/v2",
       "sources": [
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor.generate_signal",
-          "sha256": "sha256:5f058e2c0b5499d24eb7eea74f6944d8ccc3c2c9894210a0773d41776a51ae8a"
+          "sha256": "sha256:7b9c1aab99a11e698a51eaf7d2a63652e9cc586aea8e5b758f19c99c9cec9a0d"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -3454,6 +3474,126 @@
           "path": "engine/src/live/executor.py",
           "symbol": "_signal_feature_cache_key",
           "sha256": "sha256:f07c9ad1753de8fa3f31aa246c96eef90924ae0eb0f7f50ff223b7a8087cb65a"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_signal_scan_bar_after_exit",
+          "sha256": "sha256:caf8aeed7b5a728ecebfe3582d542121ffd4a11f941003967bce385c4ecd0853"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._exit_attestation_pending",
+          "sha256": "sha256:0e58c3e042efe23e82ce508241f14074818ee8373e73efef0f6ee2eeb1764774"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._hydrate_last_exits",
+          "sha256": "sha256:aa2e8af2cfde651fb0d3da7de24654c04dff00a4b1a9b78c4de1931753f8bf21"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._schedule_exit_attestation",
+          "sha256": "sha256:ac32b3217cada293b83bdeeda86dbeff4217d601dca8a4cb96235fdb3b2640e2"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "EXIT_ATTESTATION_MAX_PENDING_S",
+          "sha256": "sha256:20aeaef7bf0f0e6364461a4374d1476b918b0b080c2f0e5382c24d2b77122965"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "LAST_EXIT_HYDRATION_TIMEOUT_S",
+          "sha256": "sha256:6ed1093d4b7f48e064fa948fe7fcc23908b4f884c8dab874a1cb8b56b6086f28"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_last_exit_pool",
+          "sha256": "sha256:e5bf8b8a1aea89c487eba0a8f35b730beda07fb48784a4689479e912a4977c2f"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_query_attested_exit_fill_times",
+          "sha256": "sha256:cc8beeae866a58c635c7e92e07c9f83433b6587f14f7d8f7ad442587e5a3bf3b"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._attest_exit",
+          "sha256": "sha256:007e479639ef053d81fbd84d8229aad84830b9627968b4fd51e75e7c2a798661"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._exit_attestations",
+          "sha256": "sha256:ff8bdaeec9a60d973c1e95a84d2b145b0b525be4c0899f8cfc0850932da0e4fe"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_last_exit_pool_obj",
+          "sha256": "sha256:f6bc2649f0615b437921344195729b2c553430a2ee7d4eee7bc312cb4036679c"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_last_exit_session_factory",
+          "sha256": "sha256:b093a7a45ce47b1d8d9dca676cf80648bca5703fe9a7c9ad00ba4698e5256437"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_POSITION_COLUMNS",
+          "sha256": "sha256:1b652a99576b185ceb7375778058f18d7ab1c67efda39f1c7474edc05d7f0041"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_position_exit_time",
+          "sha256": "sha256:78fdbc29703935663c072620676c7a9d0b9de07e585aa99ee385912b5e851d0b"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_query_position_exit_time",
+          "sha256": "sha256:77d7f49f640c334dde3547c6a087984f79f69b73b032d075c947462a9f4568a9"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._strategy_by_id",
+          "sha256": "sha256:3575567c51c2ef1b9e39e8f39e7997439dc70fb6a3673e32d093401af840b255"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_EXIT_FILL_ANCHOR_GRACE_S",
+          "sha256": "sha256:12ec1b91c1c073caa2d32cf41dbe0d51f01a15422ee29bf22ab03d2db49f0a41"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_LAST_EXIT_CONNECT_TIMEOUT_S",
+          "sha256": "sha256:628469f6da7ae4d3cc68620ed328ecd32c5e53831dc7d1e2e1cc41e1109d332f"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_last_exit_engine_obj",
+          "sha256": "sha256:7832eb14cae60968d1d581a7f34019fc06ef9a52dea9bb354ad5deeadb324e04"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_LAST_EXIT_LOCK_TIMEOUT",
+          "sha256": "sha256:b9bbcb55e6abec8bd47b95a35d9fde0d2548df62adb77164acd91cea4f56a5a8"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_LAST_EXIT_STATEMENT_TIMEOUT",
+          "sha256": "sha256:993794fb74c3d226c7006cf72c560be3419fb15b7c7afd7a0fa0e6d985bf63da"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_linked_exit_time",
+          "sha256": "sha256:62fc6da17ce84cd2face133801cbe01995f388f3e8505e634c0ccd864c5b440d"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_attested_exit_fill_time",
+          "sha256": "sha256:efa996b7528bf689c80817e66bbccd9f5fe25e399d4f77fe8d545e2257609eeb"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_EXIT_FILL_CLUSTER_SECS",
+          "sha256": "sha256:862086c2d3f6a295fd5ce56660ab80dbe52765c244ab22c8c3826ea695a1a5ec"
         }
       ],
       "acknowledgments": []
@@ -3755,7 +3895,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor.load_strategies",
-          "sha256": "sha256:bb5dcb05a6cbc7660e8cdc1871a1693342061c9bd869561c99ff867740061a51"
+          "sha256": "sha256:d2e0eceafc49820a8c33ea2a615aae323d35aa3942d9e35d13a48676a8823f41"
         },
         {
           "path": "engine/src/config.py",
@@ -3793,6 +3933,14 @@
           "date": "2026-10-09",
           "version": "bracket_sizing/v1",
           "reason": "#2170 (#1901 part C): load_strategies only schedules evidence-only execution-contract recording; execution_contract.py is an append-only evidence writer with no order/fill/bracket/sizing/timing effect",
+          "symbols": [
+            "engine/src/live/executor.py::StrategyExecutor.load_strategies"
+          ]
+        },
+        {
+          "date": "2026-10-09",
+          "version": "bracket_sizing/v1",
+          "reason": "#2173: load_strategies only awaits the off-loop exit hydration, _close_position only clears the exit marker and schedules its attestation, _reload_strategies only carries _last_exit_at forward. None alters orders, fills, brackets, sizing or contract; the entry-gating effect is versioned under strategy_signal_adapter/v2.",
           "symbols": [
             "engine/src/live/executor.py::StrategyExecutor.load_strategies"
           ]
