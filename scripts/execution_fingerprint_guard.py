@@ -11,6 +11,15 @@ would vouch for an executable mechanism that no longer exists.
 functions (``path`` + qualified ``symbol``) that implement it, with a
 normalized-AST hash and the component version it was recorded at.
 
+Two layers:
+  1. Function attribution: mapped symbols (with callee/dependency closure and
+     audited infrastructure-only waivers) say WHICH component to bump.
+  2. File-level backstop: every file in the execution-path module set has a
+     recorded normalized-AST hash; any change fails (`unacknowledged_module_change`)
+     unless every component whose mapped functions changed there is bumped, or
+     the file change is recorded with --acknowledge-nonsemantic.  New files fail
+     until recorded.  Waivers affect attribution only and cannot hide a change.
+
 Normalization (so cosmetic edits never trip the guard):
   * parsed with ``ast`` — comments and whitespace do not exist;
   * docstrings removed from every function/class body;

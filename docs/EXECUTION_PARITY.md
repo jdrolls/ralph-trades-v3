@@ -274,18 +274,46 @@ Issue #1901 item 6.
 
 Before this guard, nothing tied a version to the code that implements it.
 
+### Two layers
+
+The guard is sound by construction because the file layer catches what the function layer misses.
+
+| Layer | What it hashes | What it is for | Failure codes |
+|---|---|---|---|
+| **1. Function attribution** | 739 mapped symbols (functions, constants, class defaults, settings defaults), each assigned to a fingerprint component | Says *which* component must be bumped when execution code changes. Callee and dependency closure, waivers and the order-effect audit all live here | `semantic_change_without_bump`, `unmapped_callee`, `unmapped_dependency`, `waiver_has_order_effect`, `missing_symbol`, `version_changed` |
+| **2. File-level backstop** | A normalized-AST hash of every file in the execution-path module set (41 files) | Guarantees that **no** change in those files passes silently, whatever the function mapping says | `unacknowledged_module_change`, `unrecorded_backstop_file`, `backstop_file_removed` |
+
+**The backstop module set.**
+
+- **Globs:** `engine/src/live/**/*.py`, `engine/src/crosstrade/**/*.py`, `engine/src/tradovate/**/*.py`.
+- **Explicit files:** every other file that contains a mapped symbol or a waived callee or dependency. Today these are `engine/src/config.py`, `engine/src/core/firm_configs.py`, `engine/src/core/firm_news_calendar.py`, `engine/src/data/resampling.py`, `engine/src/database/connection.py`, `engine/src/strategies/__init__.py`, `engine/src/utils/trading_calendar.py`, `scripts/execution_verify.py`.
+- **Excluded:** `engine/src/backtest/execution_profile.py`, the cost/fill model (#1900). A cost-only change re-prices evidence but never changes the orders sent, so it must not reset execution certification.
+
+`scripts/execution_verify.py` is in the set because it holds the mapped reconstruction functions. A classifier-only edit there needs an acknowledgment, not a bump.
+
+**When a backstop file changes**, `check` fails unless the change is covered. It is covered in exactly two cases:
+
+1. Every component whose mapped functions changed in that file has been bumped.
+2. The file change is recorded with `record --acknowledge-nonsemantic "<reason>"`. The reason is stored in `backstop.acknowledgments` and reviewed in the PR.
+
+A change that touches **no** mapped function, such as an unmapped helper, a waived notifier, or module-level code, still fails. The developer must acknowledge it as non-semantic, or map the function and bump.
+
+New files in the set fail until they are recorded; removed files fail until they are dropped. **Waivers affect attribution only and can never hide a change:** a waived function's file is still hashed by the backstop.
+
 ### Files
 
 | File | Role |
 |---|---|
-| `scripts/execution_fingerprint_sources.json` | Maps each component to its implementing symbols, each a `path` plus qualified `symbol`. A symbol can be a function or method, a module constant (`_BIMONTHLY_MONTHS`, `MINI_INSTRUMENT_MAP`), a class default (`SessionConfig.no_new_entries_minutes`) or a settings default (`Settings.ralph_crosstrade_order_format`). Records a normalized-AST `sha256`, the `recorded_version` and an `acknowledgments` log. Waivers live in `waived_dependencies` and `waived_callees`, each with a reason |
+| `scripts/execution_fingerprint_sources.json` | Maps each component to its implementing symbols, each a `path` plus qualified `symbol`. A symbol can be a function or method, a module constant (`_BIMONTHLY_MONTHS`, `MINI_INSTRUMENT_MAP`), a class default (`SessionConfig.no_new_entries_minutes`) or a settings default (`Settings.ralph_crosstrade_order_format`). Records a normalized-AST `sha256`, the `recorded_version` and an `acknowledgments` log. Waivers live in `waived_dependencies` and `waived_callees`, each with a reason. The `backstop` block holds the module set, per-file hashes and file acknowledgments |
 | `scripts/execution_fingerprint_guard.py` | Standard library only; never imports the code it hashes. Commands: `check`, `record [--acknowledge-nonsemantic "<reason>"]`, `diff-since <rev> [--to <rev>]` |
-| `engine/tests/test_1901_fingerprint_drift_guard.py` | Fails on a semantic change without a version bump, a missing mapped symbol, an unmapped dependency or callee, or a component-set mismatch. Replays the Sol review probes against a copy of the repo (listed below). Also proves certificate reuse |
+| `engine/tests/test_1901_fingerprint_drift_guard.py` | Exercises both layers: semantic change without a bump, missing symbol, unmapped dependency or callee, waiver order effects, backstop file change, new backstop file, and comment/whitespace-only edits (which pass). Replays the Sol review probes against a copy of the repo (listed below). Also proves certificate reuse and matrix/manifest consistency |
 
 Sol review probes replayed against a copy of the repo:
 
 - round 1: October added to the gold month table; `no_new_entries_minutes` 5→30; a walrus in a `_send_order_now` log argument; the order-format default flipped;
-- round 2: `_transient_retry_price_guard_ok` changed from SL/2 to SL×2; `quantity / 0` in a `_send_order_now` log argument; a property read in a log argument.
+- round 2: `_transient_retry_price_guard_ok` changed from SL/2 to SL×2; `quantity / 0` in a `_send_order_now` log argument; a property read in a log argument;
+- round 3: `_sl_reject_emergency_flatten` returning immediately; the faithful bypass flipped to `if False:`; the DLL condition removed from `RiskManager.can_trade`;
+- round 4: `CrossTradeClient.get_positions` returning `[]`; `_strict_read_rows` returning `[]`; `orderQty=99` injected in `TradovateClient.post`; `_record_order` returning `None`. Plus an unmapped or waived helper change caught by the backstop alone.
 
 ### Normalization
 
@@ -346,29 +374,29 @@ Function references count as callees, so `asyncio.to_thread(self._m, ...)`, `cre
 
 Mapping a function anywhere is enough to cover a callee. A constant or setting must be mapped in the component of the function that reads it.
 
-At this revision 710 symbols are mapped:
+At this revision 739 symbols are mapped:
 
 | Component | Mapped symbols |
 |---|---|
-| `executor_order_translation` | 560 |
+| `executor_order_translation` | 561 |
 | `strategy_signal_adapter` | 39 |
-| `crosstrade_route_protocol_order_type` | 29 |
+| `crosstrade_route_protocol_order_type` | 57 |
 | `bracket_sizing_quantity` | 7 |
 | `timing_session` | 39 |
 | `instrument_contract_mapping_roll` | 23 |
 | `fill_reconstruction_pnl_comparison` | 13 |
 
-**Waiver policy.** A callee may be waived only if it is pure infrastructure: DB persistence, logging, telemetry, notification or a settings read. **No containment or copier function is waived.** Anything that sends, cancels, flattens, suppresses, pauses, resizes or retries an order is mapped, even when it runs only on a fault: changing containment still changes execution.
+**Waiver policy.** Waivers only affect layer-1 attribution; the backstop still hashes the waived function's file. A callee may be waived only if it is pure infrastructure: DB persistence, logging, telemetry, notification or a settings read, and its return value must not drive an order decision. For that reason `_record_order` is **mapped**: its return value drives pending-fill tracking, watchers and quarantine. **No containment or copier function is waived.** Anything that sends, cancels, flattens, suppresses, pauses, resizes or retries an order is mapped, even when it runs only on a fault: changing containment still changes execution.
 
 Each waiver needs proof in two parts:
 
 1. **A recorded reason.** The test requires one.
 2. **A mechanical audit, `waiver_order_effects`, run by `check`.** A waiver fails with `waiver_has_order_effect` if its body calls anything named like flatten, cancel, place_*, send_webhook, closeposition, quarantine, disable/enable_strategy, failure_pause, `_set_daily_loss_latch` or `_execute_*`. It also fails if the body assigns or mutates executor order and gate state: pending orders, failure pause, consecutive failures, position, quarantine, entry bar, entry counts, eval pending accounts, disabled strategies, DLL latches, flatten pending, live quantity or instrument, strategies, or daily or unrealized P&L.
 
-A symbol that is both mapped and waived also fails. All 68 current waivers pass the audit.
+A symbol that is both mapped and waived also fails. All 67 current waivers pass the audit.
 
 <details>
-<summary>Waived callees and their proof (68)</summary>
+<summary>Waived callees and their proof (67)</summary>
 
 | Waived callee | Reason |
 |---|---|
@@ -421,7 +449,6 @@ A symbol that is both mapped and waived also fails. All 68 current waivers pass 
 | `engine/src/live/executor.py::StrategyExecutor._persist_runtime_acknowledgements` | DB persistence of operator acknowledgements |
 | `engine/src/live/executor.py::StrategyExecutor._record_containment` | DB audit persistence of a decision already taken by the mapped caller |
 | `engine/src/live/executor.py::StrategyExecutor._record_news_suppression` | DB audit persistence of a decision already taken by the mapped caller |
-| `engine/src/live/executor.py::StrategyExecutor._record_order` | DB audit persistence of a decision already taken by the mapped caller |
 | `engine/src/live/executor.py::StrategyExecutor._record_rejection_event` | DB audit persistence of a decision already taken by the mapped caller |
 | `engine/src/live/executor.py::StrategyExecutor._report_intraday_apex_telemetry` | diagnostic telemetry only since #2022 (matrix OB-02) |
 | `engine/src/live/executor.py::StrategyExecutor._save_strategy_state` | DB persistence of executor state already decided by the mapped caller |
@@ -462,7 +489,8 @@ A symbol that is both mapped and waived also fails. All 68 current waivers pass 
 1. If the change can alter orders, fills, brackets, sizing, timing or contract choice, bump the component in `EXECUTION_FINGERPRINT_COMPONENTS` and run `scripts/execution_fingerprint_guard.py record`.
 2. Otherwise run `scripts/execution_fingerprint_guard.py record --acknowledge-nonsemantic "<reason>"`. The reason is appended to that component's `acknowledgments` and is reviewed in the PR.
 3. If a function was renamed or moved, edit its `symbol`/`path` in the manifest, decide step 1 or 2, then run `record`.
-4. `unmapped_dependency` / `unmapped_callee`: add the reported symbol to the component's `sources` and run `record`. If it cannot change execution, add it to `waived_dependencies` / `waived_callees` with a reason instead. The reason is reviewed in the PR.
+4. `unacknowledged_module_change`: a backstop file changed and no covering bump exists. Bump every component the message attributes, or, if nothing that can change execution moved, `record --acknowledge-nonsemantic "<reason>"`. If the message says no mapped function changed, consider mapping the changed function first. `unrecorded_backstop_file`: map any execution functions the new file adds, then `record`.
+5. `unmapped_dependency` / `unmapped_callee`: add the reported symbol to the component's `sources` and run `record`. If it cannot change execution, add it to `waived_dependencies` / `waived_callees` with a reason instead. The reason is reviewed in the PR.
 
 ### Scope of invalidation
 
