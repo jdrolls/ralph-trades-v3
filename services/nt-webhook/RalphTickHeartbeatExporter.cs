@@ -1116,29 +1116,33 @@ namespace NinjaTrader.NinjaScript.AddOns
         }
 
         // Stricter all-dead rule (#2156): a green connection and price feed, at
-        // least three in-session eligible fronts, ALL of them dead, the oldest
-        // dead arrival at least ALL_DEAD_FEED_THRESHOLD (2x DEAD_FEED_THRESHOLD)
-        // old, for the same required consecutive evaluations. A fleet-wide quiet
-        // period gets twice the patience of a partial one. The daily cap,
+        // least three in-session eligible fronts, ALL of them dead, every one of
+        // them in session across the whole ALL_DEAD_FEED_THRESHOLD window, and the
+        // FRESHEST dead arrival at least ALL_DEAD_FEED_THRESHOLD (2x
+        // DEAD_FEED_THRESHOLD) old, for the same required consecutive evaluations.
+        // Measuring from the freshest arrival means the whole fleet has been
+        // silent for the full window, not just its oldest member (Sol r1). The daily cap,
         // ineffective lockout, single-flight, kill switch and session filter
         // apply exactly as for the peer branch.
         private static bool ShouldSelfHealAllDead(
             DateTime nowUtc,
-            DateTime oldestDeadArrivalUtc,
+            DateTime freshestDeadArrivalUtc,
             bool connectionConnected,
             bool priceConnected,
             int deadCount,
             int eligibleCount,
+            int allDeadWindowEligibleCount,
             int consecutiveSuspectEvaluations)
         {
-            bool allDeadLongEnough = oldestDeadArrivalUtc != DateTime.MinValue &&
-                oldestDeadArrivalUtc <= nowUtc &&
-                nowUtc - oldestDeadArrivalUtc >= ALL_DEAD_FEED_THRESHOLD;
+            bool allDeadLongEnough = freshestDeadArrivalUtc != DateTime.MinValue &&
+                freshestDeadArrivalUtc <= nowUtc &&
+                nowUtc - freshestDeadArrivalUtc >= ALL_DEAD_FEED_THRESHOLD;
 
             return connectionConnected &&
                 priceConnected &&
                 eligibleCount >= 3 &&
                 deadCount == eligibleCount &&
+                allDeadWindowEligibleCount == eligibleCount &&
                 allDeadLongEnough &&
                 consecutiveSuspectEvaluations >= FEED_SELF_HEAL_REQUIRED_EVALUATIONS;
         }
@@ -1239,6 +1243,11 @@ namespace NinjaTrader.NinjaScript.AddOns
         // is excluded (false), and only intraday sessions count (true).
         private static bool IsInSessionForDeadFeedWindow(FeedInstrumentSnapshot snapshot)
         {
+            return IsInSessionForWindow(snapshot, DEAD_FEED_THRESHOLD);
+        }
+
+        private static bool IsInSessionForWindow(FeedInstrumentSnapshot snapshot, TimeSpan window)
+        {
             if (snapshot == null || snapshot.Instrument == null ||
                 string.IsNullOrWhiteSpace(snapshot.FullName))
                 return false;
@@ -1250,7 +1259,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     return false;
 
                 DateTime nowLocal = DateTime.Now;
-                DateTime windowStartLocal = nowLocal - DEAD_FEED_THRESHOLD;
+                DateTime windowStartLocal = nowLocal - window;
 
                 SessionIterator windowStartIterator = new SessionIterator(tradingHours);
                 if (!windowStartIterator.IsInSession(windowStartLocal, false, true))
@@ -1333,7 +1342,9 @@ namespace NinjaTrader.NinjaScript.AddOns
             var dead = new List<string>();
             var freshPeers = new List<string>();
             int eligibleCount = 0;
+            int allDeadWindowEligibleCount = 0;
             DateTime oldestDead = DateTime.MinValue;
+            DateTime freshestDead = DateTime.MinValue;
             DateTime freshestPeer = DateTime.MinValue;
             foreach (FeedInstrumentSnapshot instrument in evidence.ActiveFrontInstruments)
             {
@@ -1342,10 +1353,15 @@ namespace NinjaTrader.NinjaScript.AddOns
                     continue;
                 DateTime arrival = instrument.LastMarketDataArrivalUtc;
                 eligibleCount++;
+                // The all-dead branch needs session coverage across its longer
+                // window too, so a session boundary inside it cannot fake a freeze.
+                if (IsInSessionForWindow(instrument, ALL_DEAD_FEED_THRESHOLD))
+                    allDeadWindowEligibleCount++;
                 if (arrival <= nowUtc && nowUtc - arrival >= DEAD_FEED_THRESHOLD)
                 {
                     dead.Add(instrument.FullName);
                     if (oldestDead == DateTime.MinValue || arrival < oldestDead) oldestDead = arrival;
+                    if (arrival > freshestDead) freshestDead = arrival;
                 }
                 if (arrival <= nowUtc && nowUtc - arrival <= FRESH_PEER_MAX_AGE)
                 {
@@ -1375,8 +1391,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                     priceConnected, dead.Count, eligibleCount, freshPeers.Count,
                     FEED_SELF_HEAL_REQUIRED_EVALUATIONS))
                 trigger = "peer";
-            else if (ShouldSelfHealAllDead(nowUtc, oldestDead, connected,
-                    priceConnected, dead.Count, eligibleCount,
+            else if (ShouldSelfHealAllDead(nowUtc, freshestDead, connected,
+                    priceConnected, dead.Count, eligibleCount, allDeadWindowEligibleCount,
                     FEED_SELF_HEAL_REQUIRED_EVALUATIONS))
                 trigger = "all_dead";
             bool condition = trigger != null;

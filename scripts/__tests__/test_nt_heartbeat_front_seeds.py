@@ -227,11 +227,13 @@ def test_peer_branch_is_unchanged_and_all_dead_branch_is_stricter():
         "priceConnected &&",
         "eligibleCount >= 3 &&",
         "deadCount == eligibleCount &&",
-        "nowUtc - oldestDeadArrivalUtc >= ALL_DEAD_FEED_THRESHOLD",
+        "allDeadWindowEligibleCount == eligibleCount &&",
+        "nowUtc - freshestDeadArrivalUtc >= ALL_DEAD_FEED_THRESHOLD",
         "consecutiveSuspectEvaluations >= FEED_SELF_HEAL_REQUIRED_EVALUATIONS",
     ):
         assert clause in all_dead, clause
     assert "freshPeer" not in all_dead
+    assert "oldestDeadArrivalUtc" not in all_dead  # Sol r1: freshest, not oldest
     assert "ALL_DEAD_FEED_THRESHOLD = TimeSpan.FromTicks(DEAD_FEED_THRESHOLD.Ticks * 2)" in CS
 
 
@@ -249,6 +251,12 @@ def test_all_dead_branch_shares_every_existing_safety_and_logs_its_trigger():
     assert "FEED_SELF_HEAL_RECONNECT provider=IBKR trigger={trigger}" in gate
     # Eligibility (session + no-arrival UNKNOWN) is computed once, before both rules.
     assert idle.index("IsInSessionForDeadFeedWindow(instrument)") < idle.index("ShouldSelfHeal(")
+    # The all-dead rule gets session coverage across its own longer window and
+    # is fed the freshest dead arrival.
+    assert "IsInSessionForWindow(instrument, ALL_DEAD_FEED_THRESHOLD)" in idle
+    assert "if (arrival > freshestDead) freshestDead = arrival;" in idle
+    assert "ShouldSelfHealAllDead(nowUtc, freshestDead," in idle
+    assert "allDeadWindowEligibleCount," in idle
 
 
 DEAD = 10 * 60  # DEAD_FEED_THRESHOLD seconds
@@ -256,11 +264,21 @@ ALL_DEAD = 2 * DEAD
 REQUIRED = 2
 
 
-def _all_dead_mirror(oldest_dead_age, connected, price, dead, eligible, evals=REQUIRED):
+def _all_dead_mirror(freshest_dead_age, connected, price, dead, eligible, evals=REQUIRED,
+                     window_eligible=None):
     """Python mirror of ShouldSelfHealAllDead, pinned by the clause test above."""
+    window_eligible = eligible if window_eligible is None else window_eligible
     return (connected and price and eligible >= 3 and dead == eligible
-            and oldest_dead_age is not None and oldest_dead_age >= ALL_DEAD
+            and window_eligible == eligible
+            and freshest_dead_age is not None and freshest_dead_age >= ALL_DEAD
             and evals >= REQUIRED)
+
+
+def _all_dead_from_ages(ages, **kw):
+    """Feed the mirror the way EvaluateIdleFeedSelfHeal does: freshest dead age."""
+    dead_ages = [a for a in ages if a >= DEAD]
+    freshest = min(dead_ages) if dead_ages else None
+    return _all_dead_mirror(freshest, True, True, len(dead_ages), len(ages), **kw)
 
 
 def _peer_mirror(oldest_dead_age, freshest_peer_age, connected, price, dead, eligible, fresh, evals=REQUIRED):
@@ -294,3 +312,16 @@ def test_all_dead_does_not_fire_with_price_disconnected():
 def test_all_dead_needs_every_eligible_front_dead_and_consecutive_evals():
     assert not _all_dead_mirror(ALL_DEAD, True, True, 19, 20)
     assert not _all_dead_mirror(ALL_DEAD, True, True, 3, 3, evals=REQUIRED - 1)
+
+
+def test_all_dead_measures_from_the_freshest_dead_front():
+    # Sol r1: one long-dead front must not shorten the fleet-wide patience.
+    assert not _all_dead_from_ages([3600, 601, 601])
+    assert not _all_dead_from_ages([3600, ALL_DEAD - 1, ALL_DEAD])
+    assert _all_dead_from_ages([3600, ALL_DEAD, ALL_DEAD + 5])
+
+
+def test_all_dead_needs_session_coverage_across_the_whole_window():
+    # A front whose session began inside the 20-minute window fails closed.
+    assert not _all_dead_from_ages([ALL_DEAD] * 5, window_eligible=4)
+    assert _all_dead_from_ages([ALL_DEAD] * 5, window_eligible=5)
