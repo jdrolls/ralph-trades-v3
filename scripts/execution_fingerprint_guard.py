@@ -124,6 +124,8 @@ def _serialize(node) -> object:
         return [type(node).__name__, repr(node)]
     if isinstance(node, float):
         return ["float", repr(node)]
+    if node is Ellipsis:
+        return ["Ellipsis"]
     # String constants (including embedded SQL) are hashed verbatim: any
     # normalization inside a literal can collide distinct values.
     return node
