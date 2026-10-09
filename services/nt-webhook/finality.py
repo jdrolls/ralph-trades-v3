@@ -515,6 +515,19 @@ WITH accepted_intents AS (
            SELECT 1 FROM execution_transport_attempts eta
             WHERE eta.execution_intent_id = ei.id AND eta.transport_state = 'accepted'
      )
+        -- #2069: the transport-attempt row is an unawaited shadow-ledger write
+        -- (engine/src/live/execution_ledger.py) and can be lost. An intent
+        -- with NO attempt row at all must still reach settlement finality, or
+        -- its source order stays 'Sent' forever with no observable
+        -- uncertainty. Intents whose attempts are all non-accepted (a recorded
+        -- transport failure/timeout) are unchanged. Tuple-only native evidence
+        -- is never terminal (_tuple_matches/has_durable_correlation), so such a
+        -- row can only become Uncertain after settlement, never Filled/Rejected
+        -- without an exact durable link.
+        OR NOT EXISTS (
+           SELECT 1 FROM execution_transport_attempts eta
+            WHERE eta.execution_intent_id = ei.id
+     )
 ), fresh AS (
     SELECT *, 0 AS repair_lane
       FROM accepted_intents

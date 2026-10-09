@@ -16,6 +16,8 @@ Classification:
                        session open) with no Ralph match. NinjaTrader fires round-trip
                        connectivity test trades on all accounts before each session;
                        these are not Ralph misses. Excluded from orphan alert (V4.1.24).
+                       Never applied when Ralph sent a source order on the same
+                       account/root in the preceding 30 minutes (#2069): orphan.
   possibly_external  — sim_account fill whose NT order_id is non-NULL and does
                        NOT match any Ralph bracket position on this account.
                        Indicates a separate NT strategy trading alongside Ralph,
@@ -55,12 +57,21 @@ FILL_GAP_LOOKBACK_HOURS = int(os.environ.get("RECONCILE_FILL_GAP_LOOKBACK_HOURS"
 # CRITICAL summary instead of a page per order.
 FILL_GAP_INDIVIDUAL_MAX = int(os.environ.get("RECONCILE_FILL_GAP_INDIVIDUAL_MAX", "10"))
 # #2113: bounded native-rejection linker pass. Only accepted, not-yet-terminal
-# source entries inside the lookback are examined, newest first.
+# source entries inside the lookback are examined, newest first (plus the #2069
+# bounded historical lane for already-Uncertain unlinked rows, below).
 NATIVE_REJECTION_LINK_BATCH_SIZE = min(
     1_000, max(1, int(os.environ.get("RECONCILE_NATIVE_REJECTION_LINK_BATCH_SIZE", "100")))
 )
 NATIVE_REJECTION_LINK_LOOKBACK_HOURS = min(
     24 * 30, max(1, int(os.environ.get("RECONCILE_NATIVE_REJECTION_LINK_LOOKBACK_HOURS", "72")))
+)
+# #2069: a source entry that finality already persisted as Uncertain before it
+# could be linked (e.g. it predates the #2113 linker, or the linker was down)
+# must not be stranded once it ages past the lookback. Such rows are revisited
+# in a small, separately-bounded, per-minute-rotated lane under exactly the same
+# identity guards; the lookback lane can never starve it and vice versa.
+NATIVE_REJECTION_LINK_HISTORICAL_BATCH_SIZE = min(
+    100, max(1, int(os.environ.get("RECONCILE_NATIVE_REJECTION_LINK_HISTORICAL_BATCH_SIZE", "10")))
 )
 
 logging.basicConfig(
@@ -1047,6 +1058,59 @@ def is_possibly_external_fill(cur, exec_row) -> bool:
     return cur.fetchone() is None
 
 
+# #2069: a source order Ralph itself dispatched on this exact seat/root shortly
+# before an unmatched fill. Production 2026-09-25: strategy 321 trades RTY at
+# 12:00-12:30 UTC; its unbooked short (live_orders 23834) was flattened by the
+# executor's reconcile path at 12:24 UTC and that exit fill (47377) was
+# labelled a pre-session connectivity test purely by time of day.
+RECENT_SOURCE_ORDER_ON_SEAT_SQL = """
+SELECT 1
+  FROM live_orders lo
+ WHERE LOWER(BTRIM(COALESCE(lo.effective_account, ''))) = LOWER(BTRIM(%(account)s))
+   AND UPPER(split_part(split_part(BTRIM(lo.contract_symbol), '.', 1), ' ', 1)) = %(root)s
+   AND (lo.created_at AT TIME ZONE 'UTC')
+       BETWEEN %(nt_time)s - make_interval(secs => %(lookback_seconds)s) AND %(nt_time)s
+ LIMIT 1
+"""
+PRE_SESSION_SOURCE_LOOKBACK_SECONDS = 30 * 60
+
+
+def has_recent_source_order_on_seat(cur, exec_row) -> bool:
+    """Return whether Ralph dispatched a source order on this seat/root recently."""
+    nt_time = exec_row["nt_time"]
+    if nt_time.tzinfo is None:
+        nt_time = nt_time.replace(tzinfo=timezone.utc)
+    cur.execute(RECENT_SOURCE_ORDER_ON_SEAT_SQL, {
+        "account": exec_row["account"],
+        "root": base_symbol(exec_row["instrument"]),
+        "nt_time": nt_time,
+        "lookback_seconds": PRE_SESSION_SOURCE_LOOKBACK_SECONDS,
+    })
+    return cur.fetchone() is not None
+
+
+def classify_unmatched_fill(cur, exec_row) -> str:
+    """Label a sim-account fill that matched no Ralph order/position.
+
+    ``pre_session_test`` (V4.1.24) is a time-of-day heuristic for NinjaTrader's
+    connectivity round trips. #2069: it never applies when Ralph itself sent a
+    source order on the same account/root within the preceding 30 minutes; such
+    a fill is Ralph-seat activity that failed to link and is a genuine
+    ``orphan`` (the orphan *alert* stays suppressed before 14:30 UTC).
+    """
+    nt_time = exec_row["nt_time"]
+    if nt_time.tzinfo is None:
+        nt_time = nt_time.replace(tzinfo=timezone.utc)
+    fill_mins_utc = nt_time.hour * 60 + nt_time.minute
+    if fill_mins_utc < 14 * 60 + 30:
+        if has_recent_source_order_on_seat(cur, exec_row):
+            return "orphan"
+        return "pre_session_test"
+    if is_possibly_external_fill(cur, exec_row):
+        return "possibly_external"
+    return "orphan"
+
+
 def try_match_as_partial_fill(cur, exec_row):
     """V4.1.26: Detect secondary partial fills of a bracket exit already matched.
 
@@ -1284,13 +1348,7 @@ def reconcile_once():
                     nt_time = row["nt_time"]
                     if nt_time.tzinfo is None:
                         nt_time = nt_time.replace(tzinfo=timezone.utc)
-                    fill_mins_utc = nt_time.hour * 60 + nt_time.minute
-                    if fill_mins_utc < 14 * 60 + 30:
-                        classification = "pre_session_test"
-                    elif is_possibly_external_fill(cur, row):
-                        classification = "possibly_external"
-                    else:
-                        classification = "orphan"
+                    classification = classify_unmatched_fill(cur, row)
 
                     cur.execute(
                         "UPDATE nt_executions SET reconciled_at = NOW(), "
@@ -1456,10 +1514,12 @@ _NATIVE_CREATION_STATES = {"initialized", "submitted"}
 DISPATCH_ACCEPTANCE_GRACE_SECONDS = 2
 
 NATIVE_REJECTION_LINK_INTENTS_SQL = """
+WITH candidates AS (
 SELECT ei.id::text AS intent_id, ei.live_order_id, ei.source_account,
        ei.canonical_contract, ei.requested_action, ei.requested_quantity,
        ei.created_at, ei.native_order_id, lo.live_strategy_id,
-       acc.accepted_at
+       acc.accepted_at,
+       (ei.created_at >= %(now)s - make_interval(hours => %(lookback_hours)s)) AS in_lookback
   FROM execution_intents ei
   JOIN live_orders lo ON lo.id = ei.live_order_id
   JOIN LATERAL (
@@ -1475,11 +1535,37 @@ SELECT ei.id::text AS intent_id, ei.live_order_id, ei.source_account,
    AND acc.accepted_count = 1
    AND acc.accepted_at IS NOT NULL
    AND acc.accepted_at >= ei.created_at
-   AND ei.created_at >= %(now)s - make_interval(hours => %(lookback_hours)s)
+   AND (
+       ei.created_at >= %(now)s - make_interval(hours => %(lookback_hours)s)
+       -- #2069 historical lane: only a source already persisted Uncertain on
+       -- both sides and still unlinked. Never a Sent/Pending row past lookback.
+       OR (ei.finality_state = 'uncertain' AND lo.status = 'Uncertain'
+           AND NULLIF(BTRIM(ei.native_order_id), '') IS NULL)
+   )
    -- Decide uniqueness only after the whole interval (+ margin) is observable.
    AND acc.accepted_at <= %(now)s - make_interval(secs => %(settle_seconds)s)
- ORDER BY ei.created_at DESC, ei.id DESC
- LIMIT %(limit)s
+), recent AS (
+    SELECT * FROM candidates WHERE in_lookback
+     ORDER BY created_at DESC, intent_id DESC
+     LIMIT %(limit)s
+), historical AS (
+    -- Stateless fair rotation (the reconciler runs about once a minute): a
+    -- permanently refused old row cannot pin the bounded lane.
+    SELECT * FROM candidates WHERE NOT in_lookback
+     ORDER BY md5(intent_id || to_char(date_trunc('minute', %(now)s::timestamptz AT TIME ZONE 'UTC'),
+                                     'YYYYMMDDHH24MI')), intent_id
+     LIMIT %(historical_limit)s
+)
+SELECT intent_id, live_order_id, source_account, canonical_contract, requested_action,
+       requested_quantity, created_at, native_order_id, live_strategy_id, accepted_at
+  FROM (
+      SELECT *, 0 AS lane FROM recent
+      UNION ALL
+      SELECT *, 1 AS lane FROM historical
+  ) AS selected
+ ORDER BY lane ASC,
+          CASE WHEN lane = 0 THEN created_at END DESC,
+          intent_id ASC
 """
 
 # Every native order with any lifecycle event on the exact account inside the
@@ -1799,6 +1885,7 @@ def link_native_entry_rejections(cur, now=None):
         "now": now, "lookback_hours": NATIVE_REJECTION_LINK_LOOKBACK_HOURS,
         "settle_seconds": DISPATCH_ACCEPTANCE_GRACE_SECONDS + 30,
         "limit": NATIVE_REJECTION_LINK_BATCH_SIZE,
+        "historical_limit": NATIVE_REJECTION_LINK_HISTORICAL_BATCH_SIZE,
     })
     for intent_row in cur.fetchall():
         stats["examined"] += 1
