@@ -10646,6 +10646,70 @@ def _nt_contract(value) -> str:
     return " ".join(str(value or "").upper().split())
 
 
+# Original submit or broker-confirmed resting states (prod nt_order_events vocabulary).
+_NT_ORDER_ATTESTING_STATES = frozenset({"initialized", "submitted", "accepted", "working"})
+
+# Strategy-parameter key fragments that would mean the stop/target is moved
+# after placement (trailing stop, breakeven move, executor-side amendment).
+# Audit 2026-10-09 (#1901 D): NO such mechanism exists — engine/src/live has no
+# trailing/breakeven bracket management, no strategy declares one, and the NT
+# addon never amends brackets. This list fails closed if one is ever added:
+# such seats report ``unavailable: managed_bracket`` because the exporter's
+# (order_id, state) dedup (RalphFillsExporter.cs, #752) drops repeated
+# Working re-emits, so a moved price history can never be attested.
+MANAGED_BRACKET_PARAM_FRAGMENTS = (
+    "trail", "breakeven", "break_even", "move_stop", "stop_move", "ratchet", "amend_bracket",
+)
+
+
+def strategy_manages_bracket(parameters) -> tuple[bool, str | None]:
+    """True when the seat's parameters declare a post-placement bracket modifier."""
+    if parameters in (None, ""):
+        return False, None
+    if isinstance(parameters, str):
+        try:
+            parameters = json.loads(parameters)
+        except (TypeError, ValueError):
+            return True, "strategy parameters unparseable; bracket management cannot be ruled out"
+    if not isinstance(parameters, Mapping):
+        return True, "strategy parameters malformed; bracket management cannot be ruled out"
+    for key, value in parameters.items():
+        name = str(key).lower()
+        if any(fragment in name for fragment in MANAGED_BRACKET_PARAM_FRAGMENTS):
+            if value in (None, False, 0, 0.0, "", "false", "False", "off", "none"):
+                continue
+            return True, f"strategy parameter {key}={value!r} modifies the bracket after placement"
+    return False, None
+
+
+def _nt_state(event: Mapping) -> str:
+    return str(event.get("order_state") or "").strip().lower()
+
+
+def _is_change_state(state: str) -> bool:
+    return any(token in state for token in ("change", "amend", "replace", "modif"))
+
+
+def _bracket_price(event: Mapping, field: str) -> float | None:
+    try:
+        price = float(event.get(field))
+    except (TypeError, ValueError):
+        return None
+    # NT reports 0.0 for the unused price field; a non-positive price is never operative.
+    return price if math.isfinite(price) and price > 0 else None
+
+
+def _bracket_event_sort_key(event: Mapping) -> tuple:
+    state = _nt_state(event)
+    return (
+        _ts_naive(event.get("nt_time")),
+        1 if state in _NT_ORDER_TERMINAL_STATES else 0,
+        state,
+        str(event.get("stop_price")),
+        str(event.get("limit_price")),
+    )
+
+
 def intended_exit_from_brackets(position: Mapping, exit_fills: list[dict],
                                 bracket_events_by_order: Mapping[str, list[dict]],
                                 *, window_start=None) -> dict:
@@ -10661,9 +10725,14 @@ def intended_exit_from_brackets(position: Mapping, exit_fills: list[dict],
     * inside the position's own lifetime: at/after ``window_start`` (the entry
       order submit, else ``opened_at``) and at/before the last exit fill.
 
-    If the admitted events form more than one order lifetime (a terminal state
-    followed by further events), the exit is ``unresolved``: excluded from
-    drift, counted in coverage. Never resolved by picking the nearest event.
+    Attested-only rule (Sol review r3): the intended price counts only when
+    (a) the lifetime carries exactly one price, present on an original-submit
+    or broker-confirmed accepted/working event, with NO change/amend/replace
+    event of any kind (pending or confirmed); (b) the seat declares no bracket
+    modifier (else ``unavailable: managed_bracket``); (c) no same-timestamp
+    events disagree on price. That single price applies to every partial fill
+    of the exit. More than one lifetime, or any other gap, is ``unresolved``:
+    excluded from drift, counted in coverage. Never the nearest/latest event.
     """
     def _result(status, price, kind, reason, **extra):
         return {"status": status, "price": price, "kind": kind, "reason": reason, **extra}
@@ -10699,8 +10768,11 @@ def intended_exit_from_brackets(position: Mapping, exit_fills: list[dict],
         return _result("unresolved", None, kind, "exit fills span more than one contract")
     contract = next(iter(contracts), None)
 
-    exit_times = [_ts_naive(f.get("nt_time")) for f in exit_fills]
-    first_exit, last_exit = min(exit_times), max(exit_times)
+    managed, managed_reason = strategy_manages_bracket(position.get("strategy_parameters"))
+    if managed:
+        return _result("unavailable", None, kind, f"managed_bracket: {managed_reason}")
+
+    last_exit = max(_ts_naive(f.get("nt_time")) for f in exit_fills)
     start = window_start if window_start is not None else position.get("opened_at")
     if start is None:
         return _result("unresolved", None, kind, "order lifetime start unknown (no submit or open time)")
@@ -10717,7 +10789,9 @@ def intended_exit_from_brackets(position: Mapping, exit_fills: list[dict],
         if event_ts < start or event_ts > last_exit:
             continue
         scoped.append(event)
-    scoped.sort(key=lambda event: _ts_naive(event.get("nt_time")))
+    # Deterministic order: input order never decides anything. Within one
+    # timestamp a terminal state sorts last, then by state name and price.
+    scoped.sort(key=_bracket_event_sort_key)
 
     lifetimes = 0
     open_lifetime = False
@@ -10725,23 +10799,46 @@ def intended_exit_from_brackets(position: Mapping, exit_fills: list[dict],
         if not open_lifetime:
             lifetimes += 1
             open_lifetime = True
-        if str(event.get("order_state") or "").strip().lower() in _NT_ORDER_TERMINAL_STATES:
+        if _nt_state(event) in _NT_ORDER_TERMINAL_STATES:
             open_lifetime = False
     if lifetimes > 1:
         return _result("unresolved", None, kind,
                        f"{lifetimes} order lifetimes for recycled order id {order_id} on {account} "
                        "within the position window; intended exit is ambiguous")
-
-    priced = [
-        event for event in scoped
-        if event.get(field) is not None and _ts_naive(event.get("nt_time")) <= first_exit
-    ]
-    if not priced:
+    if not scoped:
         return _result("unavailable", None, kind,
-                       f"no {account} nt_order_events {field} for the {kind} order within the "
-                       "position lifetime at or before the exit fill")
-    latest = priced[-1]
-    return _result("resolved", float(latest[field]), kind, None, order_id=order_id, account=account)
+                       f"no {account} nt_order_events for the {kind} order within the position lifetime")
+
+    # (a) any change/amend/replace — pending OR confirmed — makes the operative
+    # price unattestable: the exporter dedups (order_id, state), so post-change
+    # Working/Accepted re-emits never arrive.
+    changes = sorted({_nt_state(e) for e in scoped if _is_change_state(_nt_state(e))})
+    if changes:
+        return _result("unresolved", None, kind,
+                       f"order amended ({', '.join(changes)}); exporter dedup makes the operative "
+                       "price unattestable")
+
+    priced = [(e, _bracket_price(e, field)) for e in scoped]
+    priced = [(e, p) for e, p in priced if p is not None]
+    # (c) same-timestamp events disagreeing on price are a conflict, whatever their order.
+    by_time: dict = defaultdict(set)
+    for event, price in priced:
+        by_time[_ts_naive(event.get("nt_time"))].add(price)
+    if any(len(prices) > 1 for prices in by_time.values()):
+        return _result("unresolved", None, kind,
+                       f"conflicting {field} values at the same timestamp")
+    distinct = {price for _, price in priced}
+    if len(distinct) > 1:
+        return _result("unresolved", None, kind,
+                       f"{len(distinct)} distinct {field} values in one order lifetime without a "
+                       "recorded change; not attestable")
+    attested = [p for e, p in priced if _nt_state(e) in _NT_ORDER_ATTESTING_STATES]
+    if not attested:
+        return _result("unresolved", None, kind,
+                       f"no original-submit or broker-confirmed accepted/working {field}")
+    # Exactly one price for the whole lifetime: every partial fill uses it.
+    return _result("resolved", attested[0], kind, None, order_id=order_id, account=account,
+                   basis="single attested price for the order lifetime (submit/confirmed state)")
 
 
 def load_execution_drift_trades(db, target_date: date, strategy_ids, bench_strategy_ids,
@@ -10762,7 +10859,8 @@ def load_execution_drift_trades(db, target_date: date, strategy_ids, bench_strat
                COALESCE(NULLIF(BTRIM(lp.contract_symbol), ''), w.instrument_id) AS instrument,
                lp.stop_order_id, lp.take_profit_order_id,
                COALESCE(NULLIF(BTRIM(lp.effective_account), ''),
-                        sa.broker_account_name, sa.name) AS effective_account
+                        sa.broker_account_name, sa.name) AS effective_account,
+               w.parameters::text AS strategy_parameters
         FROM live_positions lp
         LEFT JOIN live_strategies ls ON lp.live_strategy_id = ls.id
         LEFT JOIN winners w ON ls.winner_id = w.id
@@ -10775,7 +10873,8 @@ def load_execution_drift_trades(db, target_date: date, strategy_ids, bench_strat
     positions = [
         {"position_id": int(r[0]), "strategy_id": int(r[1]), "quantity": r[2],
          "opened_at": r[3], "closed_at": r[4], "realized_pnl": r[5], "instrument": r[6],
-         "stop_order_id": r[7], "take_profit_order_id": r[8], "effective_account": r[9]}
+         "stop_order_id": r[7], "take_profit_order_id": r[8], "effective_account": r[9],
+         "strategy_parameters": r[10] if len(r) > 10 else None}
         for r in position_rows
     ]
     if not positions:

@@ -614,11 +614,11 @@ def _exit(order_id, t=T_EXIT, account=SRC_ACCT):
 def test_intended_exit_uses_position_bracket_order_ids(audit):
     events = {
         "STP1": [
-            _ev(4990.0, _utc(2026, 10, 1, 14, 1), state="Accepted"),
-            _ev(4995.0, _utc(2026, 10, 1, 14, 30)),                 # moved
-            _ev(4995.0, _utc(2026, 10, 1, 15, 0, 1), state="Filled"),  # after the fill: not priced
+            _ev(4995.0, _utc(2026, 10, 1, 14, 1), state="Submitted"),
+            _ev(4995.0, _utc(2026, 10, 1, 14, 1, 1), state="Accepted"),
+            _ev(4999.0, _utc(2026, 10, 1, 15, 0, 1), state="Filled"),  # after the last fill: outside lifetime
         ],
-        "TP1": [_ev(5010.0, _utc(2026, 10, 1, 14, 1), field="limit_price")],
+        "TP1": [_ev(5010.0, _utc(2026, 10, 1, 14, 1), field="limit_price", state="Working")],
     }
     stop = audit.intended_exit_from_brackets(BRACKET_POSITION, [_exit("STP1")], events)
     assert stop["status"] == "resolved" and stop["kind"] == "stop" and stop["price"] == 4995.0
@@ -682,6 +682,136 @@ def test_exit_account_mismatch_with_position_is_unresolved(audit):
         BRACKET_POSITION, [_exit("STP1", account="SOMEONE-ELSE")],
         {"STP1": [_ev(4995.0, _utc(2026, 10, 1, 14, 1), account="SOMEONE-ELSE")]})
     assert result["status"] == "unresolved"
+
+
+# ── Sol round 3: attested-only intended exit price ──────────────────────
+
+def test_pending_amendment_is_unresolved(audit):
+    """Probe: an unconfirmed ChangeSubmitted must never become the price."""
+    events = {"STP1": [
+        _ev(4995.0, _utc(2026, 10, 1, 14, 1), state="Accepted"),
+        _ev(4990.0, _utc(2026, 10, 1, 14, 30), state="ChangeSubmitted"),  # never confirmed
+    ]}
+    result = audit.intended_exit_from_brackets(BRACKET_POSITION, [_exit("STP1")], events)
+    assert result["status"] == "unresolved" and result["price"] is None
+    assert "ChangeSubmitted".lower() in result["reason"]
+
+
+@pytest.mark.parametrize("state", ["ChangePending", "ChangeSubmitted", "Changed", "Replaced", "Amended"])
+def test_any_change_family_state_is_unresolved_even_at_same_price(audit, state):
+    events = {"STP1": [
+        _ev(4995.0, _utc(2026, 10, 1, 14, 1), state="Accepted"),
+        _ev(4995.0, _utc(2026, 10, 1, 14, 30), state=state),
+    ]}
+    result = audit.intended_exit_from_brackets(BRACKET_POSITION, [_exit("STP1")], events)
+    assert result["status"] == "unresolved"
+
+
+def test_dedup_trailing_stop_history_is_unresolved(audit):
+    """Probe: the exporter dedups (order_id, state), so a trailing stop shows the
+    first Working at the original price, one ChangeSubmitted, and then nothing —
+    the operative price at the fill is not in the history."""
+    events = {"STP1": [
+        _ev(4990.0, _utc(2026, 10, 1, 14, 1), state="Submitted"),
+        _ev(4990.0, _utc(2026, 10, 1, 14, 1, 1), state="Accepted"),
+        _ev(4990.0, _utc(2026, 10, 1, 14, 1, 2), state="Working"),
+        _ev(4993.0, _utc(2026, 10, 1, 14, 20), state="ChangeSubmitted"),
+        # later re-emitted Working at 4996/4998 were deduped by the exporter
+    ]}
+    result = audit.intended_exit_from_brackets(BRACKET_POSITION, [_exit("STP1")], events)
+    assert result["status"] == "unresolved" and result["price"] is None
+
+
+def test_managed_bracket_seat_is_unavailable(audit, drift):
+    managed = {**BRACKET_POSITION, "strategy_parameters": '{"sl_ticks": 8, "trail_ticks": 4}'}
+    events = {"STP1": [_ev(4995.0, _utc(2026, 10, 1, 14, 1), state="Accepted")]}
+    result = audit.intended_exit_from_brackets(managed, [_exit("STP1")], events)
+    assert result["status"] == "unavailable" and result["price"] is None
+    assert result["reason"].startswith("managed_bracket")
+    report = drift.build_execution_drift_report(
+        [_trade(1, intended_exit=result)], {1: _reference([_ref_entry()])}, strategy_ids=[1])
+    exit_drift = report["trades"][0]["exit_drift"]["master_vs_intended"]
+    assert exit_drift["status"] == "unavailable" and exit_drift["reason"].startswith("managed_bracket")
+    # A declared-but-disabled modifier, and ordinary params, are not managed.
+    assert audit.strategy_manages_bracket({"trail_ticks": 0})[0] is False
+    assert audit.strategy_manages_bracket({"sl_ticks": 8, "tp_ticks": 16})[0] is False
+    assert audit.strategy_manages_bracket("{not json")[0] is True
+
+
+def test_same_timestamp_conflict_is_unresolved_in_every_order(audit):
+    """Probe: tie permutation — input order must not pick the price."""
+    t = _utc(2026, 10, 1, 14, 1)
+    a = _ev(4995.0, t, state="Accepted")
+    b = _ev(4990.0, t, state="Working")
+    results = [
+        audit.intended_exit_from_brackets(BRACKET_POSITION, [_exit("STP1")], {"STP1": order})
+        for order in ([a, b], [b, a])
+    ]
+    assert results[0] == results[1]
+    assert results[0]["status"] == "unresolved"
+    assert "same timestamp" in results[0]["reason"]
+
+
+def test_terminal_and_new_event_tie_is_order_independent(audit):
+    t = _utc(2026, 10, 1, 14, 10)
+    events = [
+        _ev(4995.0, _utc(2026, 10, 1, 14, 1), state="Accepted"),
+        _ev(4995.0, t, state="Cancelled"),
+        _ev(4995.0, t, state="Accepted"),
+    ]
+    forward = audit.intended_exit_from_brackets(BRACKET_POSITION, [_exit("STP1")], {"STP1": events})
+    backward = audit.intended_exit_from_brackets(BRACKET_POSITION, [_exit("STP1")], {"STP1": events[::-1]})
+    assert forward == backward
+
+
+def test_amended_partials_are_unresolved(audit):
+    """Probe: two partial exit fills with an amendment between them cannot share
+    one intended price."""
+    events = {"STP1": [
+        _ev(4995.0, _utc(2026, 10, 1, 14, 1), state="Accepted"),
+        _ev(4995.0, _utc(2026, 10, 1, 15, 0), state="PartFilled"),
+        _ev(4992.0, _utc(2026, 10, 1, 15, 2), state="ChangeSubmitted"),
+    ]}
+    fills = [_exit("STP1", t=_utc(2026, 10, 1, 15, 0)), _exit("STP1", t=_utc(2026, 10, 1, 15, 5))]
+    result = audit.intended_exit_from_brackets(BRACKET_POSITION, fills, events)
+    assert result["status"] == "unresolved" and result["price"] is None
+
+
+def test_unamended_partials_share_the_single_attested_price(audit, drift):
+    events = {"STP1": [
+        _ev(4995.0, _utc(2026, 10, 1, 14, 1), state="Accepted"),
+        _ev(4995.0, _utc(2026, 10, 1, 15, 0), state="PartFilled"),
+        _ev(4995.0, _utc(2026, 10, 1, 15, 5), state="Filled"),
+    ]}
+    fills = [_exit("STP1", t=_utc(2026, 10, 1, 15, 0)), _exit("STP1", t=_utc(2026, 10, 1, 15, 5))]
+    result = audit.intended_exit_from_brackets(BRACKET_POSITION, fills, events)
+    assert result["status"] == "resolved" and result["price"] == 4995.0
+    trade = _trade(1, intended_exit=result)
+    trade["quantity"] = 2
+    trade["master_exit_fills"] = [
+        _fill(4994.75, 1, _utc(2026, 10, 1, 15, 0), fid=11, side="Short"),
+        _fill(4994.25, 1, _utc(2026, 10, 1, 15, 5), fid=12, side="Short"),
+    ]
+    report = drift.build_execution_drift_report([trade], {1: _reference([_ref_entry()])}, strategy_ids=[1])
+    exit_drift = report["trades"][0]["exit_drift"]["master_vs_intended"]
+    # qty-weighted 4994.50 vs the one attested 4995.00 -> 2 ticks adverse x 2 contracts
+    assert exit_drift["ticks"] == pytest.approx(2.0) and exit_drift["dollars"] == pytest.approx(50.0)
+
+
+def test_filled_price_disagreeing_with_submit_is_unresolved(audit):
+    events = {"STP1": [
+        _ev(4995.0, _utc(2026, 10, 1, 14, 1), state="Accepted"),
+        _ev(4990.0, _utc(2026, 10, 1, 14, 59), state="Filled"),  # price moved with no change event
+    ]}
+    result = audit.intended_exit_from_brackets(BRACKET_POSITION, [_exit("STP1")], events)
+    assert result["status"] == "unresolved"
+
+
+def test_only_fill_state_carries_price_is_unresolved(audit):
+    events = {"STP1": [_ev(4995.0, _utc(2026, 10, 1, 14, 59), state="Filled")]}
+    result = audit.intended_exit_from_brackets(BRACKET_POSITION, [_exit("STP1")], events)
+    assert result["status"] == "unresolved"
+    assert "original-submit" in result["reason"]
 
 
 def test_event_for_other_contract_is_ignored(audit):
@@ -787,8 +917,9 @@ def test_loader_builds_durable_chain_end_to_end(audit):
     assert trade["entry_chain"]["action"] == "Sell"
     assert len(trade["master_entry_fills"]) == 2 and len(trade["master_exit_fills"]) == 1
     # Another strategy's receipt with the same fingerprint (action Buy) is not borrowed.
-    assert trade["intended_exit"] == {"status": "resolved", "price": 4998.0, "kind": "target",
-                                      "reason": None, "order_id": "TP", "account": "SRC"}
+    assert {k: trade["intended_exit"][k] for k in ("status", "price", "kind", "reason", "order_id", "account")} \
+        == {"status": "resolved", "price": 4998.0, "kind": "target", "reason": None,
+            "order_id": "TP", "account": "SRC"}
     # Master fills never include follower rows.
     assert all("'mirror'" in s for s in db.statements if "FROM nt_executions" in s)
     # Bracket events are read scoped by account, never by the bare order id alone.
