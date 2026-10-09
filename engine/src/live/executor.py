@@ -1186,13 +1186,16 @@ _COPY_FILL_DIVERGENCE_CRITICAL_MIN_TICKS = 4.0
 # delays (watch-clock seconds) after attempt N -> attempts at ~0s/10s/30s/60s.
 _COPY_FOLLOWER_ALERT_RETRY_DELAYS_S = (10.0, 20.0, 30.0)
 _COPY_FOLLOWER_ALERT_MAX_ATTEMPTS = len(_COPY_FOLLOWER_ALERT_RETRY_DELAYS_S) + 1
-# Protective-stop lifecycle states that mean the stop is no longer protecting.
-# (prod nt_order_events states, 7d sample 2026-10-08: Initialized, Submitted,
-# Accepted, Working, Filled, PartFilled, CancelPending, CancelSubmitted,
-# Cancelled, Rejected, ChangePending, ChangeSubmitted.)
-_COPY_FOLLOWER_STOP_TERMINAL_STATES = (
-    "Rejected", "Reject", "Cancelled", "CancelPending", "CancelSubmitted",
-    "Filled", "PartFilled",
+# Protective-stop lifecycle (prod nt_order_events states, 7d sample 2026-10-08:
+# Initialized, Submitted, Accepted, Working, Filled, PartFilled, CancelPending,
+# CancelSubmitted, Cancelled, Rejected, ChangePending, ChangeSubmitted).
+# LIVE: the stop is resting at the broker and protects its remaining quantity.
+# PartFilled stays live — the unfilled remainder still protects.
+_COPY_FOLLOWER_STOP_LIVE_STATES = ("Working", "Accepted", "PartFilled")
+# NOT PROTECTING: Filled/Cancelled/Rejected are terminal. A pending cancel is
+# treated as not protecting too — the conservative choice that pages.
+_COPY_FOLLOWER_STOP_NOT_PROTECTING_STATES = (
+    "Rejected", "Reject", "Cancelled", "Filled", "CancelPending", "CancelSubmitted",
 )
 
 
@@ -1260,13 +1263,17 @@ def _format_naked_follower_alert(
     *, follower_account: str, master_account: str, strategy_id: int,
     strategy_name: str, instrument: str, action: str, follower_fill,
     master_fill, stop_price, reason, order_name, tick_size, open_qty=None,
+    protected_qty=None,
 ) -> str:
     """#2122: CRITICAL naked-follower page body (HTML-escaped)."""
     esc = lambda v: html.escape(str(v), quote=True)  # noqa: E731
     side = "LONG" if action == "Buy" else "SHORT"
     if open_qty is not None:
         try:
-            side = f"{side} x{int(open_qty)} (net open)"
+            side = f"{side} x{int(open_qty)} (net open"
+            if protected_qty:
+                side += f", only {int(protected_qty)} covered by a working stop"
+            side += ")"
         except (TypeError, ValueError):
             pass
     gap = _copy_fill_gap_ticks(master_fill, follower_fill, action, tick_size)
@@ -8939,16 +8946,18 @@ class StrategyExecutor:
                     master_fill = master.get("avg_entry_price") if master else None
                     rejected = state.get("rejected_stop")
                     if not naked["done"] and rejected is not None:
-                        # A historical reject is not current exposure: a closing-
-                        # side follower execution (flat/flattening) or a live
-                        # protective stop on the account means NOT naked.
+                        # A historical reject is not current exposure: net flat,
+                        # or live protective stops covering EVERY open contract,
+                        # means NOT naked. Partial cover still pages.
                         if state.get("follower_closed") or state.get("protective_stop_working"):
                             if not naked_suppressed_logged:
                                 log.info(
                                     "copy_follower_naked_suppressed: strategy_id=%d follower=%s "
-                                    "instrument=%s follower_closed=%s protective_stop_working=%s "
+                                    "instrument=%s net_qty=%s protected_qty=%s "
+                                    "follower_closed=%s fully_protected=%s "
                                     "rejected_order_id=%s (#2122)",
                                     strategy.id, follower_account, instrument,
+                                    state.get("follower_net_qty"), state.get("protected_qty"),
                                     state.get("follower_closed"),
                                     state.get("protective_stop_working"),
                                     rejected.get("order_id"),
@@ -8977,6 +8986,7 @@ class StrategyExecutor:
                                     reason=rejected.get("native_reason"),
                                     order_name=rejected.get("order_name"), tick_size=tick_size,
                                     open_qty=state.get("follower_net_qty"),
+                                    protected_qty=state.get("protected_qty"),
                                 ),
                             )
                     if not divergence["evaluated"] and master is not None:
@@ -9228,10 +9238,17 @@ class StrategyExecutor:
                 # closing-side qty; only net <= 0 counts as flat (a partial
                 # exit leaves the rest naked). Executions are de-duplicated by
                 # execution_id so a Rithmic reconnect replay cannot double-count.
-                # A protective stop order that reached Working/Accepted with no
-                # terminal row for the same order_id means a stop IS protecting.
-                # NT rows for one order can arrive out of order, hence the
-                # per-order_id NOT EXISTS.
+                #
+                # protected_qty = remaining quantity of LIVE protective stops,
+                # scoped to THIS lifecycle (events at/after the pre-send clock —
+                # NT/broker order ids recycle across sessions). An order is live
+                # when it has a Working/Accepted/PartFilled event in the window
+                # and no not-protecting event (Filled/Cancelled/Rejected/pending
+                # cancel) in the window — per-order_id, because NT rows for one
+                # order arrive out of order. Remaining = quantity of its latest
+                # live event minus its own fills in nt_executions (same order_id
+                # namespace, de-duplicated). nt_order_events carries no filled
+                # qty, so a NULL quantity counts as 0: unknown never protects.
                 exposure_row = db.execute(text("""
                     SELECT
                       (SELECT COALESCE(SUM(CASE WHEN x.side = :entry_side
@@ -9248,28 +9265,47 @@ class StrategyExecutor:
                             ORDER BY COALESCE(execution_id, 'id:' || id::text)
                          ) x
                       ) AS follower_net_qty,
-                      EXISTS (
-                        SELECT 1 FROM nt_order_events w
-                         WHERE LOWER(w.account) = LOWER(:account)
-                           AND split_part(w.instrument, ' ', 1) = :root
-                           AND w.order_type IN ('StopMarket', 'StopLimit', 'Stop')
-                           AND ((:action = 'Buy' AND w.order_action IN ('Sell', 'SellShort'))
-                                OR (:action = 'Sell' AND w.order_action IN ('BuyToCover', 'Buy')))
-                           AND w.order_state IN ('Working', 'Accepted')
-                           AND w.nt_time >= :since_ts
-                           AND NOT EXISTS (
-                               SELECT 1 FROM nt_order_events t
-                                WHERE t.account = w.account
-                                  AND t.order_id = w.order_id
-                                  AND t.order_state = ANY(CAST(:terminal AS text[]))
-                           )
-                      ) AS protective_stop_working
+                      (SELECT COALESCE(SUM(GREATEST(
+                                COALESCE(l.qty, 0) - COALESCE(f.filled, 0), 0)), 0)
+                         FROM (
+                           SELECT DISTINCT ON (w.order_id) w.order_id, w.quantity AS qty
+                             FROM nt_order_events w
+                            WHERE LOWER(w.account) = LOWER(:account)
+                              AND split_part(w.instrument, ' ', 1) = :root
+                              AND w.order_type IN ('StopMarket', 'StopLimit', 'Stop')
+                              AND ((:action = 'Buy' AND w.order_action IN ('Sell', 'SellShort'))
+                                   OR (:action = 'Sell' AND w.order_action IN ('BuyToCover', 'Buy')))
+                              AND w.order_state = ANY(CAST(:live_states AS text[]))
+                              AND w.nt_time >= :since_ts
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM nt_order_events t
+                                   WHERE LOWER(t.account) = LOWER(w.account)
+                                     AND t.order_id = w.order_id
+                                     AND t.nt_time >= :since_ts
+                                     AND t.order_state = ANY(CAST(:not_protecting AS text[]))
+                              )
+                            ORDER BY w.order_id, w.nt_time DESC, w.id DESC
+                         ) l
+                         LEFT JOIN LATERAL (
+                           SELECT SUM(fx.quantity) AS filled
+                             FROM (
+                               SELECT DISTINCT ON (COALESCE(execution_id, 'id:' || id::text))
+                                      quantity
+                                 FROM nt_executions
+                                WHERE LOWER(account) = LOWER(:account)
+                                  AND order_id = l.order_id
+                                  AND nt_time >= :since_ts
+                                ORDER BY COALESCE(execution_id, 'id:' || id::text)
+                             ) fx
+                         ) f ON TRUE
+                      ) AS protected_qty
                 """), {
                     "account": follower_account, "root": root, "action": action,
                     "entry_side": side,
                     "close_side": "Short" if action == "Buy" else "Long",
                     "fill_time": fill_row.nt_time, "since_ts": since_aware,
-                    "terminal": list(_COPY_FOLLOWER_STOP_TERMINAL_STATES),
+                    "live_states": list(_COPY_FOLLOWER_STOP_LIVE_STATES),
+                    "not_protecting": list(_COPY_FOLLOWER_STOP_NOT_PROTECTING_STATES),
                 }).fetchone()
             master_row = db.execute(text("""
                 SELECT id, avg_entry_price, opened_at
@@ -9285,11 +9321,19 @@ class StrategyExecutor:
             if exposure_row is not None and exposure_row.follower_net_qty is not None
             else None
         )
+        protected_qty = (
+            int(exposure_row.protected_qty)
+            if exposure_row is not None and exposure_row.protected_qty is not None
+            else 0
+        )
         return {
             "follower_net_qty": net_qty,
             "follower_closed": net_qty is not None and net_qty <= 0,
+            "protected_qty": protected_qty,
+            # Fully protected only when live stops cover EVERY open contract;
+            # an unknown net never counts as protected (fail toward paging).
             "protective_stop_working": (
-                bool(exposure_row.protective_stop_working) if exposure_row else False
+                net_qty is not None and net_qty > 0 and protected_qty >= net_qty
             ),
             "follower_fill": {
                 "price": float(fill_row.price) if fill_row.price is not None else None,
