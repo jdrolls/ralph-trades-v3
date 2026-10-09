@@ -857,6 +857,7 @@ def build_executor(monkeypatch, *, store: SeatStore, feed: FakeFeed, broker: Fak
     ex._consecutive_failures = {}
     ex._failure_pause_until = {}
     ex._failure_recovery_until = {}
+    ex._last_mismatch_alert_sent = {}   # StrategyExecutor.__init__ default
     ex._daily_rejections = {}
     ex._daily_rejection_date = None
     ex._suppressed_today = []
