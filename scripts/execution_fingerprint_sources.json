@@ -77,7 +77,7 @@
       "engine/src/live/copy_episode.py": "sha256:320517b346551e14281834d2cacaa5b9741f540d5056c8b2ed74ee1135e7e00c",
       "engine/src/live/execution_contract.py": "sha256:7c555e8c8ce099106b59d248d2122f033020a5c333fea04c7e26f7b1fc991895",
       "engine/src/live/execution_ledger.py": "sha256:b0f9a15bc588289a5bc660d336119d0a9b73c2c918d99629416716c677095528",
-      "engine/src/live/executor.py": "sha256:3baa6b04d7975bbeef4f0d2c6777746c3cc1da5f54bd7a40cf423f119dc951ed",
+      "engine/src/live/executor.py": "sha256:84664282df804d154f903fe7f7034a47e778d81802a84050b4820c5c0dc3f500",
       "engine/src/live/feature_router.py": "sha256:dbd9af58eeb1518e095ca5ecd5429e3b0230b0ee1c155539efb26dfeb4dd9885",
       "engine/src/live/risk.py": "sha256:94442d03fb5e77ac5d9432f4aafac02a85959802b6e8af28731d349a9fa8b1d5",
       "engine/src/live/session.py": "sha256:8bb2c6e4c7f9ab377e8d3141841f7581c11b5a8e7df7c5a145d14a36a791bc21",
@@ -1743,12 +1743,12 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._broker_contradiction_verdict",
-          "sha256": "sha256:7c83485356f7b000b37e9b4ce6a0460897131d9e2a4cfb095ef2762c121073d6"
+          "sha256": "sha256:893a7ca10e1b256e9d25f1ca9cfc68fde90130594fa9718d6d0285f1e27c27e3"
         },
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._contain_broker_position_contradiction_locked",
-          "sha256": "sha256:86281bfccb0bf3f74650682929e749f068e111d2a14cd4b81c1c8d3e5a63e602"
+          "sha256": "sha256:16220e3c8b8900e96a5e7d6f7120dad8a0186660c632376d28ebb1b9f9adce9a"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -1758,22 +1758,27 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._verify_hydrated_positions_against_ledger",
-          "sha256": "sha256:96dc58563e871c3bbc881ed8151318a9bf3646345edb3f3c9392823730dffd89"
+          "sha256": "sha256:21c0342f6a8d81697a822f748fcc11820ea421574e2d60ce5df737eeaab0f1f4"
         },
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._contradiction_blocks_booking",
-          "sha256": "sha256:15d299ace35201a02dbeb5310198258f0e3834a0f30a85dcf0f11ceceb990f68"
+          "sha256": "sha256:048a4a5dacf8ef23ae5e9563620afe0f3d080bcaac5334bc369785c4a05d6401"
         },
         {
           "path": "engine/src/live/executor.py",
-          "symbol": "StrategyExecutor._ensure_contradiction_rows_marked",
-          "sha256": "sha256:c2a2be9d66f925938cda5449550a98309e3b2f5601c2049782bfb4051f0b60e9"
+          "symbol": "StrategyExecutor._persist_contradiction_containment_bounded",
+          "sha256": "sha256:61b5576898e0b94484725a932449e8798aaa8efa28a98c6cdb726c17922d1976"
         },
         {
           "path": "engine/src/live/executor.py",
-          "symbol": "StrategyExecutor._mark_contradiction_rows_bounded",
-          "sha256": "sha256:7d94ed5b1f49c9b8fa5cc5da20ffb3225727b795164c502f8bb6a7a1ddd7f231"
+          "symbol": "StrategyExecutor._persist_contradiction_containment_locked",
+          "sha256": "sha256:056cb62c532e81692859b39029952f587ddd606efcf735b7778dce789d819a38"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._retry_contradiction_persist",
+          "sha256": "sha256:ea57eaa07edd2e7779aa994a0418f53e3cf179012bdfb04de4a7dc5e9b61738d"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -1968,7 +1973,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._retry_orphan_gate_repersists",
-          "sha256": "sha256:b73a71cbdf94f3a6eb35ff2a48bd98f524548cc13b04b0a62bdd797cc4755b6c"
+          "sha256": "sha256:0fb93ec45a94a831816b9b263dc65a5db538e127a4dc2cba358488d6f44ea9f3"
         },
         {
           "path": "engine/src/live/executor.py",
