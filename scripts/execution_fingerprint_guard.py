@@ -49,10 +49,12 @@ import copy
 import functools
 import ast
 import hashlib
+import io
 import json
 import re
 import subprocess
 import sys
+import tokenize
 from datetime import date
 from pathlib import Path
 from typing import Iterable, Optional
@@ -172,10 +174,37 @@ def _find_symbol(tree: ast.Module, symbol: str) -> ast.AST:
 
 
 @functools.lru_cache(maxsize=64)
-def _parse(source: str) -> ast.Module:
-    """Parse once per distinct source text.  Callers must never mutate the
-    returned tree (strip a deep copy instead)."""
-    return ast.parse(source)
+def _parse(source) -> ast.Module:
+    """Parse once per distinct source.  ``source`` is normally the file's raw
+    BYTES so Python's own PEP 263 / BOM encoding detection applies exactly as
+    the interpreter would.  Callers must never mutate the returned tree."""
+    return compile(source, "<execution-fingerprint>", "exec", flags=ast.PyCF_ONLY_AST, dont_inherit=True)
+
+
+ALLOWED_SOURCE_ENCODING = "utf-8"
+
+
+def source_encoding(data: bytes) -> str:
+    """Encoding Python would use for ``data`` (``utf-8-sig`` when a BOM is present)."""
+    encoding, _lines = tokenize.detect_encoding(io.BytesIO(data).readline)
+    return encoding
+
+
+def source_encoding_problem(data: bytes) -> Optional[str]:
+    """None when the file is plain UTF-8 (no BOM, no non-UTF-8 coding cookie)."""
+    try:
+        encoding = source_encoding(data)
+    except SyntaxError as exc:  # e.g. BOM + conflicting cookie, unknown codec
+        return f"invalid source encoding declaration ({exc})"
+    if encoding == "utf-8-sig":
+        return "UTF-8 byte-order mark present"
+    if encoding != ALLOWED_SOURCE_ENCODING:
+        return f"PEP 263 coding cookie declares {encoding!r}"
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return f"not valid UTF-8 ({exc})"
+    return None
 
 
 def symbol_hash_from_source(source: str, symbol: str) -> str:
@@ -254,12 +283,12 @@ def _docstring_node_ids(node: ast.AST) -> set:
     return ids
 
 
-def _read(root: Path, path: str, cache: dict) -> str:
+def _read(root: Path, path: str, cache: dict) -> bytes:
     if path not in cache:
         file_path = root / path
         if not file_path.is_file():
             raise SymbolNotFound(f"{path}: file does not exist")
-        cache[path] = file_path.read_text()
+        cache[path] = file_path.read_bytes()
     return cache[path]
 
 
@@ -470,7 +499,7 @@ def _symbol_hash(root: Path, path: str, symbol: str, cache: dict) -> str:
         file_path = root / path
         if not file_path.is_file():
             raise SymbolNotFound(f"{path}::{symbol}: file does not exist")
-        cache[path] = file_path.read_text()
+        cache[path] = file_path.read_bytes()
     try:
         return symbol_hash_from_source(cache[path], symbol)
     except SymbolNotFound as exc:
@@ -482,7 +511,7 @@ def _symbol_hash(root: Path, path: str, symbol: str, cache: dict) -> str:
 # --------------------------------------------------------------------------
 
 def load_component_versions(root: Path) -> dict:
-    tree = ast.parse((root / COMPONENTS_FILE).read_text())
+    tree = _parse((root / COMPONENTS_FILE).read_bytes())
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(
             isinstance(t, ast.Name) and t.id == COMPONENTS_NAME for t in node.targets
@@ -510,6 +539,37 @@ def _problem(code: str, component: Optional[str], message: str, **extra) -> dict
     return {"code": code, "component": component, "message": message, **extra}
 
 
+def _guarded_paths(root: Path, manifest: dict) -> list:
+    paths = {src["path"] for entry in manifest.get("components", {}).values() for src in entry.get("sources", [])}
+    paths |= {w["ref"].split("::", 1)[0] for w in manifest.get("waived_callees", []) + manifest.get("waived_dependencies", [])}
+    if "backstop" in manifest:
+        paths |= set(backstop_files(root, manifest))
+    paths.add(COMPONENTS_FILE.as_posix())
+    return sorted(p for p in paths if (Path(root) / p).is_file())
+
+
+def _source_problems(root: Path, manifest: dict, cache: dict) -> list:
+    problems = []
+    for path in _guarded_paths(root, manifest):
+        data = _read(Path(root), path, cache)
+        reason = source_encoding_problem(data)
+        if reason:
+            problems.append(_problem(
+                "unsupported_source_encoding", None,
+                f"{path}: {reason}. Execution-path sources must be plain UTF-8 with no BOM and no non-UTF-8 "
+                f"coding cookie, so the guard hashes exactly what Python compiles.",
+                symbols=[path],
+            ))
+            continue
+        try:
+            _parse(data)
+        except (SyntaxError, ValueError) as exc:
+            problems.append(_problem(
+                "unparseable_source", None, f"{path}: does not compile ({exc}).", symbols=[path],
+            ))
+    return problems
+
+
 def check(root: Path, manifest_path: Path) -> list[dict]:
     root = Path(root)
     manifest = _load_manifest(Path(manifest_path))
@@ -517,6 +577,11 @@ def check(root: Path, manifest_path: Path) -> list[dict]:
     components = manifest.get("components", {})
     problems: list[dict] = []
     cache: dict = {}
+    source_problems = _source_problems(root, manifest, cache)
+    if source_problems:
+        # Hashes of a file Python would decode differently are meaningless:
+        # fail before attributing anything.
+        return source_problems
     waived = {w["ref"] for w in manifest.get("waived_dependencies", [])}
     waived_callees = {w["ref"] for w in manifest.get("waived_callees", [])}
     for w in manifest.get("waived_dependencies", []) + manifest.get("waived_callees", []):
@@ -657,9 +722,14 @@ def check(root: Path, manifest_path: Path) -> list[dict]:
 # waivers only ATTRIBUTE a change to components; they can never hide one.
 # --------------------------------------------------------------------------
 
-def module_hash_from_source(source: str) -> str:
+def module_hash_from_source(source) -> str:
     tree = _Strip().visit(copy.deepcopy(_parse(source)))
-    payload = json.dumps(_serialize(tree), sort_keys=True, separators=(",", ":"))
+    data = source if isinstance(source, bytes) else source.encode("utf-8")
+    try:
+        encoding = source_encoding(data)
+    except SyntaxError:
+        encoding = "invalid"
+    payload = json.dumps({"encoding": encoding, "ast": _serialize(tree)}, sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(payload.encode()).hexdigest()
 
 
@@ -755,6 +825,9 @@ def record(root: Path, manifest_path: Path, acknowledge_nonsemantic: Optional[st
         raise GuardError(f"manifest components not in {COMPONENTS_NAME}: {extra}")
 
     cache: dict = {}
+    source_problems = _source_problems(root, manifest, cache)
+    if source_problems:
+        raise GuardError("; ".join(p["message"] for p in source_problems))
     plan: dict = {}
     refusals: list[str] = []
     for name, entry in components.items():
@@ -828,9 +901,9 @@ def record(root: Path, manifest_path: Path, acknowledge_nonsemantic: Optional[st
     return rewritten
 
 
-def _git_source(root: Path, rev: str, path: str) -> Optional[str]:
+def _git_source(root: Path, rev: str, path: str) -> Optional[bytes]:
     proc = subprocess.run(
-        ["git", "-C", str(root), "show", f"{rev}:{path}"], capture_output=True, text=True,
+        ["git", "-C", str(root), "show", f"{rev}:{path}"], capture_output=True,
     )
     return proc.stdout if proc.returncode == 0 else None
 
@@ -860,7 +933,7 @@ def diff_since(root: Path, manifest_path: Path, rev: str, to_rev: Optional[str] 
             if path not in new_cache:
                 if to_rev is None:
                     file_path = root / path
-                    new_cache[path] = file_path.read_text() if file_path.is_file() else None
+                    new_cache[path] = file_path.read_bytes() if file_path.is_file() else None
                 else:
                     new_cache[path] = _git_source(root, to_rev, path)
             old = _hash_or_none(old_cache[path], src["symbol"])
