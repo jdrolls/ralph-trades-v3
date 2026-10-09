@@ -449,6 +449,7 @@ def _empty_coverage(reference_available: bool, reference_count: int | None) -> d
         "ambiguous": 0,
         "reference_unavailable": 0,
         "reference_signals_ambiguous": 0 if reference_available else None,
+        "exit_attribution_unresolved": 0,
         "coverage_ratio": None,
     }
 
@@ -555,11 +556,18 @@ def build_execution_drift_report(trades: Sequence[Mapping],
             metric_values["entry_master_vs_reference"].append(entry_vs_ref)
 
             intended_exit = trade.get("intended_exit") or {}
-            exit_vs_intended = adverse_fill_drift(
-                side, "exit", intended_exit.get("price"), master_exit["price"],
-                master_exit["quantity"], root, "exit_master_vs_intended")
-            if exit_vs_intended["status"] == "unavailable" and intended_exit.get("price") is None:
-                exit_vs_intended["reason"] = intended_exit.get("reason") or "intended exit price unavailable"
+            if intended_exit.get("status") in {"unresolved", "ambiguous"}:
+                # Bracket identity not attributable (e.g. recycled NT order id):
+                # counted in coverage, never priced.
+                coverage["exit_attribution_unresolved"] += 1
+                exit_vs_intended = _excluded(
+                    f"intended exit attribution unresolved: {intended_exit.get('reason') or 'unattested'}")
+            else:
+                exit_vs_intended = adverse_fill_drift(
+                    side, "exit", intended_exit.get("price"), master_exit["price"],
+                    master_exit["quantity"], root, "exit_master_vs_intended")
+                if exit_vs_intended["status"] == "unavailable" and intended_exit.get("price") is None:
+                    exit_vs_intended["reason"] = intended_exit.get("reason") or "intended exit price unavailable"
             metric_values["exit_master_vs_intended"].append(exit_vs_intended)
 
             signal_time = reference_time if outcome == "matched" else None
@@ -721,7 +729,8 @@ def build_execution_drift_report(trades: Sequence[Mapping],
 
 
 def _overall(strategies: Mapping[int, dict]) -> dict:
-    count_keys = ("live_trades", "matched", "unresolved", "ambiguous", "reference_unavailable")
+    count_keys = ("live_trades", "matched", "unresolved", "ambiguous", "reference_unavailable",
+                  "exit_attribution_unresolved")
     coverage: dict[str, Any] = {k: sum(s["coverage"][k] for s in strategies.values()) for k in count_keys}
     available = [s for s in strategies.values() if s["reference_status"] == "available"]
     unavailable = len(strategies) - len(available)
@@ -830,7 +839,8 @@ def _fmt_coverage(cov: Mapping) -> str:
         head = (f"matched {cov['matched']}/{cov['reference_signals']} reference signals "
                 f"missing={cov['missing']} extra={cov['extra']}")
     return (f"{head} | live={cov['live_trades']} unresolved={cov['unresolved']} "
-            f"ambiguous={cov['ambiguous']} reference_unavailable={cov['reference_unavailable']}")
+            f"ambiguous={cov['ambiguous']} reference_unavailable={cov['reference_unavailable']} "
+            f"exit_attribution_unresolved={cov.get('exit_attribution_unresolved', 0)}")
 
 
 def render_execution_drift_lines(report: Mapping) -> list[str]:

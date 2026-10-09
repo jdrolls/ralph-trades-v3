@@ -10639,36 +10639,109 @@ def _split_legs_by_side(fills: list[dict], quantity) -> tuple[list[dict], list[d
     return entry, exit_
 
 
+_NT_ORDER_TERMINAL_STATES = frozenset({"filled", "fill", "cancelled", "canceled", "rejected", "reject", "expired"})
+
+
+def _nt_contract(value) -> str:
+    return " ".join(str(value or "").upper().split())
+
+
 def intended_exit_from_brackets(position: Mapping, exit_fills: list[dict],
-                                bracket_events_by_order: Mapping[str, list[dict]]) -> dict:
-    """Intended exit price from the position's own bracket order ids (durable link)."""
+                                bracket_events_by_order: Mapping[str, list[dict]],
+                                *, window_start=None) -> dict:
+    """Intended exit price from the position's own bracket order, scoped to its lifetime.
+
+    NinjaTrader order ids are recycled, so the bare id is not an identity. An
+    event is admitted only when ALL hold (#1901 review, PR #2172):
+
+    * same account as the master exit fills (and the position's effective
+      account when known) — nt_order_events has no connection/session column,
+      so account + contract + lifetime is the strongest scope available;
+    * same traded contract as the exit fills, when the event carries one;
+    * inside the position's own lifetime: at/after ``window_start`` (the entry
+      order submit, else ``opened_at``) and at/before the last exit fill.
+
+    If the admitted events form more than one order lifetime (a terminal state
+    followed by further events), the exit is ``unresolved``: excluded from
+    drift, counted in coverage. Never resolved by picking the nearest event.
+    """
+    def _result(status, price, kind, reason, **extra):
+        return {"status": status, "price": price, "kind": kind, "reason": reason, **extra}
+
     if not exit_fills:
-        return {"price": None, "kind": None, "reason": "no master exit fill"}
+        return _result("unavailable", None, None, "no master exit fill")
     stop_id = str(position.get("stop_order_id") or "").strip()
     target_id = str(position.get("take_profit_order_id") or "").strip()
     order_ids = {str(f.get("order_id") or "").strip() for f in exit_fills}
     if "" in order_ids or len(order_ids) != 1:
-        return {"price": None, "kind": "other",
-                "reason": "exit fills span multiple or unidentified orders; no single intended exit price"}
+        return _result("unavailable", None, "other",
+                       "exit fills span multiple or unidentified orders; no single intended exit price")
     order_id = next(iter(order_ids))
     if order_id == stop_id:
         kind, field = "stop", "stop_price"
     elif order_id == target_id:
         kind, field = "target", "limit_price"
     else:
-        return {"price": None, "kind": "other",
-                "reason": "non-bracket exit (not the position's stop/target order); "
-                          "no intended exit price recorded"}
-    first_exit = min(_ts_naive(f.get("nt_time")) for f in exit_fills)
+        return _result("unavailable", None, "other",
+                       "non-bracket exit (not the position's stop/target order); "
+                       "no intended exit price recorded")
+
+    fill_accounts = {str(f.get("account") or "").strip() for f in exit_fills}
+    position_account = str(position.get("effective_account") or "").strip()
+    if "" in fill_accounts or len(fill_accounts) != 1:
+        return _result("unresolved", None, kind, "exit fills do not identify a single source account")
+    account = next(iter(fill_accounts))
+    if position_account and position_account != account:
+        return _result("unresolved", None, kind,
+                       f"exit fill account {account} differs from position account {position_account}")
+    contracts = {_nt_contract(f.get("instrument")) for f in exit_fills} - {""}
+    if len(contracts) > 1:
+        return _result("unresolved", None, kind, "exit fills span more than one contract")
+    contract = next(iter(contracts), None)
+
+    exit_times = [_ts_naive(f.get("nt_time")) for f in exit_fills]
+    first_exit, last_exit = min(exit_times), max(exit_times)
+    start = window_start if window_start is not None else position.get("opened_at")
+    if start is None:
+        return _result("unresolved", None, kind, "order lifetime start unknown (no submit or open time)")
+    start = _ts_naive(start)
+
+    scoped = []
+    for event in bracket_events_by_order.get(order_id, []):
+        if str(event.get("account") or "").strip() != account:
+            continue
+        event_contract = _nt_contract(event.get("instrument"))
+        if contract and event_contract and event_contract != contract:
+            continue
+        event_ts = _ts_naive(event.get("nt_time"))
+        if event_ts < start or event_ts > last_exit:
+            continue
+        scoped.append(event)
+    scoped.sort(key=lambda event: _ts_naive(event.get("nt_time")))
+
+    lifetimes = 0
+    open_lifetime = False
+    for event in scoped:
+        if not open_lifetime:
+            lifetimes += 1
+            open_lifetime = True
+        if str(event.get("order_state") or "").strip().lower() in _NT_ORDER_TERMINAL_STATES:
+            open_lifetime = False
+    if lifetimes > 1:
+        return _result("unresolved", None, kind,
+                       f"{lifetimes} order lifetimes for recycled order id {order_id} on {account} "
+                       "within the position window; intended exit is ambiguous")
+
     priced = [
-        event for event in bracket_events_by_order.get(order_id, [])
+        event for event in scoped
         if event.get(field) is not None and _ts_naive(event.get("nt_time")) <= first_exit
     ]
     if not priced:
-        return {"price": None, "kind": kind,
-                "reason": f"no nt_order_events {field} for {kind} order at or before the exit fill"}
-    latest = max(priced, key=lambda event: _ts_naive(event.get("nt_time")))
-    return {"price": float(latest[field]), "kind": kind, "reason": None, "order_id": order_id}
+        return _result("unavailable", None, kind,
+                       f"no {account} nt_order_events {field} for the {kind} order within the "
+                       "position lifetime at or before the exit fill")
+    latest = priced[-1]
+    return _result("resolved", float(latest[field]), kind, None, order_id=order_id, account=account)
 
 
 def load_execution_drift_trades(db, target_date: date, strategy_ids, bench_strategy_ids,
@@ -10687,10 +10760,13 @@ def load_execution_drift_trades(db, target_date: date, strategy_ids, bench_strat
         SELECT lp.id, lp.live_strategy_id, lp.quantity, lp.opened_at, lp.closed_at,
                lp.realized_pnl,
                COALESCE(NULLIF(BTRIM(lp.contract_symbol), ''), w.instrument_id) AS instrument,
-               lp.stop_order_id, lp.take_profit_order_id
+               lp.stop_order_id, lp.take_profit_order_id,
+               COALESCE(NULLIF(BTRIM(lp.effective_account), ''),
+                        sa.broker_account_name, sa.name) AS effective_account
         FROM live_positions lp
         LEFT JOIN live_strategies ls ON lp.live_strategy_id = ls.id
         LEFT JOIN winners w ON ls.winner_id = w.id
+        LEFT JOIN sim_accounts sa ON ls.sim_account_id = sa.id
         WHERE lp.opened_at >= :start AND lp.opened_at < :end_dt
           AND lp.live_strategy_id IN :sids
         ORDER BY lp.live_strategy_id, lp.opened_at, lp.id
@@ -10699,7 +10775,7 @@ def load_execution_drift_trades(db, target_date: date, strategy_ids, bench_strat
     positions = [
         {"position_id": int(r[0]), "strategy_id": int(r[1]), "quantity": r[2],
          "opened_at": r[3], "closed_at": r[4], "realized_pnl": r[5], "instrument": r[6],
-         "stop_order_id": r[7], "take_profit_order_id": r[8]}
+         "stop_order_id": r[7], "take_profit_order_id": r[8], "effective_account": r[9]}
         for r in position_rows
     ]
     if not positions:
@@ -10728,7 +10804,8 @@ def load_execution_drift_trades(db, target_date: date, strategy_ids, bench_strat
     orders_by_id: dict[int, dict] = {}
     if order_ids:
         order_rows = db.execute(text("""
-            SELECT id, created_at, decision_fingerprint, action, order_type, quantity
+            SELECT id, created_at, decision_fingerprint, action, order_type, quantity,
+                   live_strategy_id
             FROM live_orders WHERE id IN :order_ids
         """).bindparams(bindparam("order_ids", expanding=True)), {"order_ids": order_ids}).fetchall()
         for r in order_rows:
@@ -10736,19 +10813,23 @@ def load_execution_drift_trades(db, target_date: date, strategy_ids, bench_strat
                 "id": int(r[0]), "created_at": r[1],
                 "decision_fingerprint": str(r[2]).strip() if r[2] else None,
                 "action": r[3], "order_type": r[4], "quantity": r[5],
+                "live_strategy_id": int(r[6]) if r[6] is not None else None,
             }
     fingerprints = sorted({
         o["decision_fingerprint"] for o in orders_by_id.values() if o["decision_fingerprint"]
     })
-    decisions_by_fingerprint: dict[str, list[dict]] = defaultdict(list)
+    # Receipts are scoped by (strategy, fingerprint), never the bare fingerprint.
+    decisions_by_strategy_fingerprint: dict[tuple[int, str], list[dict]] = defaultdict(list)
     if fingerprints:
         decision_rows = db.execute(text("""
-            SELECT decision_fingerprint, candidate_time, action
+            SELECT decision_fingerprint, candidate_time, action, live_strategy_id
             FROM live_signal_decisions WHERE decision_fingerprint IN :fps
             ORDER BY id
         """).bindparams(bindparam("fps", expanding=True)), {"fps": fingerprints}).fetchall()
         for r in decision_rows:
-            decisions_by_fingerprint[str(r[0]).strip()].append(
+            if r[3] is None:
+                continue
+            decisions_by_strategy_fingerprint[(int(r[3]), str(r[0]).strip())].append(
                 {"candidate_time": r[1], "action": r[2]}
             )
     bracket_ids = sorted({
@@ -10756,15 +10837,29 @@ def load_execution_drift_trades(db, target_date: date, strategy_ids, bench_strat
         for value in (p["stop_order_id"], p["take_profit_order_id"])
         if value and str(value).strip()
     })
+    bracket_accounts = sorted({
+        str(f.get("account")).strip() for fills in fills_by_position.values() for f in fills
+        if f.get("account") and str(f.get("account")).strip()
+    } | {
+        str(p["effective_account"]).strip() for p in positions
+        if p.get("effective_account") and str(p["effective_account"]).strip()
+    })
     bracket_events: dict[str, list[dict]] = defaultdict(list)
-    if bracket_ids:
+    if bracket_ids and bracket_accounts:
+        # NT order ids recycle: account/contract/lifetime scoping is enforced
+        # per position in intended_exit_from_brackets; the account filter here
+        # only bounds the read.
         event_rows = db.execute(text("""
-            SELECT order_id, stop_price, limit_price, nt_time, order_state
-            FROM nt_order_events WHERE order_id IN :ids
-        """).bindparams(bindparam("ids", expanding=True)), {"ids": bracket_ids}).fetchall()
+            SELECT order_id, stop_price, limit_price, nt_time, order_state, account, instrument
+            FROM nt_order_events
+            WHERE order_id IN :ids AND account IN :accounts
+        """).bindparams(
+            bindparam("ids", expanding=True), bindparam("accounts", expanding=True)
+        ), {"ids": bracket_ids, "accounts": bracket_accounts}).fetchall()
         for r in event_rows:
             bracket_events[str(r[0]).strip()].append({
                 "stop_price": r[1], "limit_price": r[2], "nt_time": r[3], "order_state": r[4],
+                "account": r[5], "instrument": r[6],
             })
 
     follower_legs = build_drift_follower_legs(copy_trade_all_records)
@@ -10781,20 +10876,44 @@ def load_execution_drift_trades(db, target_date: date, strategy_ids, bench_strat
             followers.append({"account": leg["account"], "status": leg["status"],
                               "reason": leg["reason"], "entry_fills": f_entry,
                               "exit_fills": f_exit})
+        sid = position["strategy_id"]
+        # Entry-side ids are scoped to this position's strategy: an order or
+        # receipt belonging to another strategy is never borrowed.
+        linked_order_ids = {
+            int(f["matched_order_id"]) for f in entry_fills
+            if f.get("matched_order_id") not in (None, "")
+        }
+        foreign = sorted(
+            oid for oid in linked_order_ids
+            if oid in orders_by_id and orders_by_id[oid].get("live_strategy_id") != sid
+        )
+        strategy_orders = {
+            oid: order for oid, order in orders_by_id.items()
+            if order.get("live_strategy_id") == sid
+        }
+        strategy_decisions = {
+            fp: rows for (row_sid, fp), rows in decisions_by_strategy_fingerprint.items()
+            if row_sid == sid
+        }
+        chain = fill_drift.resolve_entry_chain(entry_fills, strategy_orders, strategy_decisions)
+        if foreign:
+            chain = {**chain, "status": "unresolved",
+                     "reason": f"matched live_orders {foreign} belong to another strategy"}
         trades.append({
-            "strategy_id": position["strategy_id"],
+            "strategy_id": sid,
             "position_id": position["position_id"],
             "side": "long" if qty > 0 else "short" if qty < 0 else "",
             "quantity": abs(qty),
             "instrument_root": _copy_trade_instrument_root(position["instrument"]),
             "realized_pnl": position["realized_pnl"],
-            "is_bench": position["strategy_id"] in bench,
-            "entry_chain": fill_drift.resolve_entry_chain(
-                entry_fills, orders_by_id, decisions_by_fingerprint
-            ),
+            "is_bench": sid in bench,
+            "entry_chain": chain,
             "master_entry_fills": entry_fills,
             "master_exit_fills": exit_fills,
-            "intended_exit": intended_exit_from_brackets(position, exit_fills, bracket_events),
+            "intended_exit": intended_exit_from_brackets(
+                position, exit_fills, bracket_events,
+                window_start=chain.get("submit_time") or position.get("opened_at"),
+            ),
             "followers": followers,
         })
     return trades

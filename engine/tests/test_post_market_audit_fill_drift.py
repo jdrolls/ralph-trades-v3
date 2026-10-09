@@ -594,28 +594,103 @@ def test_copy_trade_parity_include_clean_returns_clean_groups(audit):
     assert clean[0]["positions"][0]["fills"] == mirror
 
 
+SRC_ACCT = "SimSRC-1"
+T_OPEN = _utc(2026, 10, 1, 14, 0)
+T_EXIT = _utc(2026, 10, 1, 15, 0)
+BRACKET_POSITION = {"stop_order_id": "STP1", "take_profit_order_id": "TP1",
+                    "effective_account": SRC_ACCT, "opened_at": T_OPEN}
+
+
+def _ev(price, t, *, account=SRC_ACCT, state="Working", field="stop_price", instrument="ES DEC26"):
+    other = "limit_price" if field == "stop_price" else "stop_price"
+    return {field: price, other: None, "nt_time": t, "order_state": state,
+            "account": account, "instrument": instrument}
+
+
+def _exit(order_id, t=T_EXIT, account=SRC_ACCT):
+    return {"order_id": order_id, "nt_time": t, "account": account, "instrument": "ES DEC26"}
+
+
 def test_intended_exit_uses_position_bracket_order_ids(audit):
-    position = {"stop_order_id": "STP1", "take_profit_order_id": "TP1"}
-    t_exit = _utc(2026, 10, 1, 15, 0)
     events = {
         "STP1": [
-            {"stop_price": 4990.0, "limit_price": None, "nt_time": _utc(2026, 10, 1, 14, 1)},
-            {"stop_price": 4995.0, "limit_price": None, "nt_time": _utc(2026, 10, 1, 14, 30)},  # moved
-            {"stop_price": 4999.0, "limit_price": None, "nt_time": _utc(2026, 10, 1, 15, 5)},   # after fill
+            _ev(4990.0, _utc(2026, 10, 1, 14, 1), state="Accepted"),
+            _ev(4995.0, _utc(2026, 10, 1, 14, 30)),                 # moved
+            _ev(4995.0, _utc(2026, 10, 1, 15, 0, 1), state="Filled"),  # after the fill: not priced
         ],
-        "TP1": [{"stop_price": None, "limit_price": 5010.0, "nt_time": _utc(2026, 10, 1, 14, 1)}],
+        "TP1": [_ev(5010.0, _utc(2026, 10, 1, 14, 1), field="limit_price")],
     }
-    stop = audit.intended_exit_from_brackets(position, [{"order_id": "STP1", "nt_time": t_exit}], events)
-    assert stop["kind"] == "stop" and stop["price"] == 4995.0
-    target = audit.intended_exit_from_brackets(position, [{"order_id": "TP1", "nt_time": t_exit}], events)
+    stop = audit.intended_exit_from_brackets(BRACKET_POSITION, [_exit("STP1")], events)
+    assert stop["status"] == "resolved" and stop["kind"] == "stop" and stop["price"] == 4995.0
+    target = audit.intended_exit_from_brackets(BRACKET_POSITION, [_exit("TP1")], events)
     assert target["kind"] == "target" and target["price"] == 5010.0
-    other = audit.intended_exit_from_brackets(position, [{"order_id": "FLAT9", "nt_time": t_exit}], events)
+    other = audit.intended_exit_from_brackets(BRACKET_POSITION, [_exit("FLAT9")], events)
     assert other["price"] is None and other["kind"] == "other"
-    split = audit.intended_exit_from_brackets(
-        position, [{"order_id": "STP1", "nt_time": t_exit}, {"order_id": "TP1", "nt_time": t_exit}], events)
+    split = audit.intended_exit_from_brackets(BRACKET_POSITION, [_exit("STP1"), _exit("TP1")], events)
     assert split["price"] is None
-    none = audit.intended_exit_from_brackets(position, [], events)
+    none = audit.intended_exit_from_brackets(BRACKET_POSITION, [], events)
     assert none["price"] is None and none["reason"] == "no master exit fill"
+
+
+def test_cross_account_same_order_id_is_ignored(audit, drift):
+    """Sol round 2 repro: another account's event with the recycled id must not
+    become the intended price (was 4900 -> -379 ticks / -$4737.50)."""
+    events = {"STP1": [
+        _ev(4995.0, _utc(2026, 10, 1, 14, 1)),
+        _ev(4900.0, _utc(2026, 10, 1, 14, 59), account="OTHER-ACCT"),  # newest overall, wrong account
+    ]}
+    result = audit.intended_exit_from_brackets(BRACKET_POSITION, [_exit("STP1")], events)
+    assert result["status"] == "resolved" and result["price"] == 4995.0
+    trade = _trade(1, exit_=4994.75, intended_exit=result)
+    report = drift.build_execution_drift_report([trade], {1: _reference([_ref_entry()])}, strategy_ids=[1])
+    exit_drift = report["trades"][0]["exit_drift"]["master_vs_intended"]
+    assert exit_drift["ticks"] == pytest.approx(1.0) and exit_drift["dollars"] == pytest.approx(12.5)
+
+
+def test_recycled_id_from_earlier_lifetime_on_same_account_is_ignored(audit):
+    events = {"STP1": [
+        _ev(4800.0, _utc(2026, 10, 1, 9, 0), state="Accepted"),   # earlier lifetime, before submit
+        _ev(4800.0, _utc(2026, 10, 1, 9, 30), state="Cancelled"),
+        _ev(4995.0, _utc(2026, 10, 1, 14, 1), state="Accepted"),
+    ]}
+    result = audit.intended_exit_from_brackets(
+        BRACKET_POSITION, [_exit("STP1")], events, window_start=_utc(2026, 10, 1, 13, 59, 58))
+    assert result["status"] == "resolved" and result["price"] == 4995.0
+
+
+def test_ambiguous_order_history_within_lifetime_is_unresolved(audit, drift):
+    events = {"STP1": [
+        _ev(4995.0, _utc(2026, 10, 1, 14, 1), state="Accepted"),
+        _ev(4995.0, _utc(2026, 10, 1, 14, 10), state="Cancelled"),   # first lifetime ends
+        _ev(4980.0, _utc(2026, 10, 1, 14, 20), state="Accepted"),    # id recycled inside the window
+    ]}
+    result = audit.intended_exit_from_brackets(BRACKET_POSITION, [_exit("STP1")], events)
+    assert result["status"] == "unresolved" and result["price"] is None
+    assert "2 order lifetimes" in result["reason"]
+    report = drift.build_execution_drift_report(
+        [_trade(1, intended_exit=result)], {1: _reference([_ref_entry()])}, strategy_ids=[1])
+    assert report["trades"][0]["exit_drift"]["master_vs_intended"]["status"] == "excluded"
+    summary = report["strategies"][1]
+    assert summary["coverage"]["exit_attribution_unresolved"] == 1
+    assert summary["fill_drift"]["exit_master_vs_intended"]["n"] == 0
+    assert summary["fill_drift"]["exit_master_vs_intended"]["excluded"] == 1
+    assert report["overall"]["coverage"]["exit_attribution_unresolved"] == 1
+
+
+def test_exit_account_mismatch_with_position_is_unresolved(audit):
+    result = audit.intended_exit_from_brackets(
+        BRACKET_POSITION, [_exit("STP1", account="SOMEONE-ELSE")],
+        {"STP1": [_ev(4995.0, _utc(2026, 10, 1, 14, 1), account="SOMEONE-ELSE")]})
+    assert result["status"] == "unresolved"
+
+
+def test_event_for_other_contract_is_ignored(audit):
+    events = {"STP1": [
+        _ev(4995.0, _utc(2026, 10, 1, 14, 1)),
+        _ev(4900.0, _utc(2026, 10, 1, 14, 30), instrument="ES MAR27"),
+    ]}
+    result = audit.intended_exit_from_brackets(BRACKET_POSITION, [_exit("STP1")], events)
+    assert result["price"] == 4995.0
 
 
 def test_follower_legs_reuse_parity_assignment_and_status(audit):
@@ -686,7 +761,7 @@ def test_loader_builds_durable_chain_end_to_end(audit):
     t_sub = datetime(2026, 10, 1, 14, 0, 2)
     db = _FakeDB({
         "FROM live_positions": [(41, 7, -2, _utc(2026, 10, 1, 14, 0, 3), _utc(2026, 10, 1, 15),
-                                 120.0, "ES DEC26", "STP", "TP")],
+                                 120.0, "ES DEC26", "STP", "TP", "SRC")],
         "FROM nt_executions": [
             (1, "e1", None, "SRC", "ES DEC26", "Short", 1, 5000.0, _utc(2026, 10, 1, 14, 0, 3),
              900, "O1", "matched_order", 41),
@@ -695,9 +770,12 @@ def test_loader_builds_durable_chain_end_to_end(audit):
             (3, "e3", None, "SRC", "ES DEC26", "Long", 2, 4998.0, _utc(2026, 10, 1, 15),
              None, "TP", "matched_position", 41),
         ],
-        "FROM live_orders": [(900, t_sub, "fp41", "Sell", "Market", 2)],
-        "FROM live_signal_decisions": [("fp41", t_sig, "Sell")],
-        "FROM nt_order_events": [("TP", None, 4998.0, _utc(2026, 10, 1, 14, 1), "Working")],
+        "FROM live_orders": [(900, t_sub, "fp41", "Sell", "Market", 2, 7)],
+        "FROM live_signal_decisions": [("fp41", t_sig, "Sell", 7), ("fp41", t_sig, "Buy", 8)],
+        "FROM nt_order_events": [
+            ("TP", None, 4998.0, _utc(2026, 10, 1, 14, 1), "Working", "SRC", "ES DEC26"),
+            ("TP", None, 4900.0, _utc(2026, 10, 1, 14, 30), "Working", "OTHER", "ES DEC26"),
+        ],
     })
     trades = audit.load_execution_drift_trades(db, date(2026, 10, 1), [7], {7}, [])
     assert len(trades) == 1
@@ -708,9 +786,31 @@ def test_loader_builds_durable_chain_end_to_end(audit):
     assert trade["entry_chain"]["status"] == "resolved"
     assert trade["entry_chain"]["action"] == "Sell"
     assert len(trade["master_entry_fills"]) == 2 and len(trade["master_exit_fills"]) == 1
-    assert trade["intended_exit"] == {"price": 4998.0, "kind": "target", "reason": None, "order_id": "TP"}
+    # Another strategy's receipt with the same fingerprint (action Buy) is not borrowed.
+    assert trade["intended_exit"] == {"status": "resolved", "price": 4998.0, "kind": "target",
+                                      "reason": None, "order_id": "TP", "account": "SRC"}
     # Master fills never include follower rows.
     assert all("'mirror'" in s for s in db.statements if "FROM nt_executions" in s)
+    # Bracket events are read scoped by account, never by the bare order id alone.
+    assert all("account IN" in s for s in db.statements if "FROM nt_order_events" in s)
+
+
+def test_loader_never_borrows_another_strategys_entry_order(audit):
+    from datetime import date
+
+    db = _FakeDB({
+        "FROM live_positions": [(41, 7, 1, _utc(2026, 10, 1, 14, 0, 3), None, None, "ES DEC26",
+                                 None, None, "SRC")],
+        "FROM nt_executions": [
+            (1, "e1", None, "SRC", "ES DEC26", "Long", 1, 5000.0, _utc(2026, 10, 1, 14, 0, 3),
+             900, "O1", "matched_order", 41),
+        ],
+        "FROM live_orders": [(900, datetime(2026, 10, 1, 14, 0, 2), "fp", "Buy", "Market", 1, 8)],
+        "FROM live_signal_decisions": [("fp", _utc(2026, 10, 1, 13, 59), "Buy", 8)],
+    })
+    trade = audit.load_execution_drift_trades(db, date(2026, 10, 1), [7], set(), [])[0]
+    assert trade["entry_chain"]["status"] == "unresolved"
+    assert "another strategy" in trade["entry_chain"]["reason"]
 
 
 class _ClosingSession:
