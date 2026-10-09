@@ -352,3 +352,67 @@ def test_unparseable_resolved_contract_exits_2(tmp_path, monkeypatch):
     monkeypatch.setattr(cov, "_instrument_for_nt", lambda *_a, **_k: "garbage")
     rc, text, sender = _run_cap(tmp_path, "2026-10-09T03:22:00", state_0322())
     assert rc == 2 and sender.calls == []
+
+
+# --------------------------------------------------------------------------- #
+# Sol round 1: operational failures never exit 1; future ticks never vouch
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", "0", "-3"])
+def test_non_finite_or_non_positive_stale_minutes_exit_2(tmp_path, capsys, value):
+    rc = cov.safe_main([f"--stale-minutes={value}", "--state-file", str(tmp_path / "s.json")])
+    assert rc == 2
+    assert "SUMMARY: status=error" in capsys.readouterr().out
+
+
+def test_exception_mid_classification_exits_2(tmp_path, monkeypatch):
+    def boom(*_a, **_k):
+        raise ValueError("cannot convert float NaN to integer")
+
+    monkeypatch.setattr(cov, "market_open_through_window", boom)
+    sender = Sender()
+    rc, text, _ = _run_cap(tmp_path, "2026-10-09T02:30:00", state_0230(), sender=sender)
+    assert rc == 2
+    assert "ERROR: classification failed: ValueError" in text
+    assert "status=findings" not in text
+    assert sender.calls == []
+
+
+def test_unhandled_exception_anywhere_in_main_exits_2_not_1(tmp_path, monkeypatch, capsys):
+    def boom(**_kw):
+        raise KeyError("unexpected")
+
+    monkeypatch.setattr(cov, "run", boom)
+    rc = cov.safe_main(["--state-file", str(tmp_path / "s.json")])
+    assert rc == 2
+    out = capsys.readouterr().out
+    assert "ERROR: unhandled KeyError" in out and "status=findings" not in out
+
+
+def test_future_dated_row_never_wins_and_pages_clock_skew(tmp_path):
+    now = "2026-10-09T03:22:00"
+    # A far-future row must not mask a frozen real row for the same contract.
+    masked = [_hb("ES DEC26", "2026-10-09T02:24:00"), _hb("ES 12-26", "2026-10-09T05:00:00")]
+    rc, text, sender = _run_cap(tmp_path, now, masked, enabled=[("ES.v.0", 1.0)])
+    es = _results(text)["ES"]
+    assert es["status"] == cov.STATUS_FROZEN
+    assert es["heartbeat_instrument"] == "ES DEC26"
+    assert rc == 1
+
+    # Only a future row: liveness is unknown, so it pages as clock_skew.
+    rc, text, sender = _run_cap(
+        tmp_path, now, [_hb("ES DEC26", "2026-10-09T03:30:00")],
+        enabled=[("ES.v.0", 1.0)], state_file=tmp_path / "s2.json",
+    )
+    es = _results(text)["ES"]
+    assert es["status"] == cov.STATUS_CLOCK_SKEW
+    assert rc == 1
+    assert "clock_skew" in sender.calls[0][0]
+
+    # Within the 2-minute tolerance a slightly-future tick is fresh.
+    rc, text, _ = _run_cap(
+        tmp_path, now, [_hb("ES DEC26", "2026-10-09T03:23:30")],
+        enabled=[("ES.v.0", 1.0)], state_file=tmp_path / "s3.json",
+    )
+    assert _results(text)["ES"]["status"] == cov.STATUS_OK
+    assert rc == 0

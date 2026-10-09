@@ -215,8 +215,9 @@ it resolves the executor's NT contract through `_instrument_for_nt`, then checks
 | `frozen` | the resolved contract's row exists but `last_tick_utc` is older than 5 min (`--stale-minutes`) | disconnect and reconnect IBKR in NinjaTrader; if still frozen, restart NT |
 | `roll_mismatch` | rows exist only for other months of the root; the AddOn and executor disagree on the roll | check the heartbeat exporter's front-contract resolution (#2154) and hook the executor's contract |
 | `missing_root` | no row for the root at all | the heartbeat exporter is not subscribed to the root; see the Heartbeat exporter section above |
+| `clock_skew` | the resolved contract's only rows have `last_tick_utc` more than 2 min in the future, so liveness is unknown | check the nt-windows clock/NTP sync; future rows never count as fresh |
 
 Roots whose market is closed now, or was closed within the staleness window, are skipped
 (`cme_globex_open` plus the CBOT grain segments). Exit codes: 0 ok, 1 findings, 2 the check
-could not evaluate (the wrapper pages that too). Read-only dry run on ralph-live:
+could not evaluate (the wrapper pages that too; it also treats an exit 0/1 without the matching `SUMMARY:` line as a failure). The only DB write is the `alert_fires` audit row the `notify()` chokepoint appends (#1310); the checker's own reads run in a READ ONLY transaction. Read-only dry run on ralph-live:
 `../engine/.venv/bin/python3 nt_heartbeat_coverage.py --dry-run --state-file /tmp/cov.json`.

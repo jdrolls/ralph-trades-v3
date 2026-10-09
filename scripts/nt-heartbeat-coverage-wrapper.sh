@@ -86,6 +86,16 @@ END_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 SUMMARY="$(grep -E '^SUMMARY:' "$RUN_OUT" || true)"
 [[ -z "$SUMMARY" ]] && SUMMARY="(no summary line — see $LOG_FILE)"
 
+# Exit 0/1 are trusted only with the matching SUMMARY line. A bare exit 1 is also
+# what Python returns for an uncaught exception, and treating that as
+# "findings already paged" would make a crashed check silent.
+CHECKER_EXIT="$EXIT_CODE"
+if [[ "$EXIT_CODE" -eq 1 ]] && ! grep -qE '^SUMMARY: status=findings ' "$RUN_OUT"; then
+    EXIT_CODE=2
+elif [[ "$EXIT_CODE" -eq 0 ]] && ! grep -qE '^SUMMARY: status=ok ' "$RUN_OUT"; then
+    EXIT_CODE=2
+fi
+
 case "$EXIT_CODE" in
     0) echo "$END_TS NT heartbeat coverage OK. ${SUMMARY}" >> "$LOG_FILE" ;;
     1) echo "$END_TS NT heartbeat coverage FINDINGS (paged by checker, deduped per root+class/day). ${SUMMARY}" >> "$LOG_FILE" ;;
@@ -96,11 +106,14 @@ case "$EXIT_CODE" in
         else
             HEADLINE="FAILED (exit ${EXIT_CODE})"
         fi
+        if [[ "$CHECKER_EXIT" -ne "$EXIT_CODE" ]]; then
+            HEADLINE="FAILED (checker exit ${CHECKER_EXIT} without a valid SUMMARY line)"
+        fi
         send_telegram "⚠️ <b>NT Heartbeat Coverage (#2156): ${HEADLINE}</b>
 The coverage check could not evaluate — NT heartbeat coverage is UNKNOWN, not proven clean.
 Started: ${START_TS} · Finished: ${END_TS} · Host: $(hostname)
 <pre>${LOG_TAIL}</pre>" nt_heartbeat_coverage_failed WARNING
-        echo "$END_TS NT heartbeat coverage FAILED with exit code $EXIT_CODE" >> "$LOG_FILE"
+        echo "$END_TS NT heartbeat coverage FAILED with exit code $EXIT_CODE (checker exit $CHECKER_EXIT)" >> "$LOG_FILE"
         ;;
 esac
 

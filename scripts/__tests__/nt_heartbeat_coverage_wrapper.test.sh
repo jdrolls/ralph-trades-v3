@@ -4,7 +4,9 @@
 # Runs the REAL wrapper in a scratch tree with a stub checker and a stub notify.sh,
 # and checks the systemd units' deployability. It never touches a DB, host, or systemd.
 #   1. checker exit 0 -> wrapper exit 0, no page
-#   2. checker exit 1 (findings, paged by the checker itself) -> exit 1, no second page
+#   2. checker exit 1 (findings, paged by the checker itself) -> exit 1, no second page,
+#      but only with a SUMMARY: status=findings line; a bare exit 1 (uncaught
+#      Python exception) is a failure and pages
 #   3. checker exit 2 (DB error) -> exit 2 and one WARNING page (never a silent pass)
 #   4. checker crash (exit 7) -> exit 7 and a WARNING page (gotcha #81 capture works)
 #   5. missing venv python -> exit 2 and a WARNING page
@@ -60,6 +62,13 @@ rc="$(run_case 0 'SUMMARY: status=ok roots=21')"
 rc="$(run_case 1 'SUMMARY: status=findings roots=21')"
 [[ "$rc" == 1 && "$(pages)" == 0 ]] && pass "findings exit 1 without a second wrapper page" || fail "findings rc=$rc pages=$(pages)"
 
+rc="$(run_case 1 'Traceback (most recent call last): ValueError')"
+[[ "$rc" == 2 && "$(pages)" == 1 ]] && grep -q 'without a valid SUMMARY line' "$NOTIFY_LOG" \
+    && pass "exit 1 without a findings SUMMARY is a failure and pages" || fail "bare exit 1 rc=$rc pages=$(pages)"
+
+rc="$(run_case 0 '')"
+[[ "$rc" == 2 && "$(pages)" == 1 ]] && pass "exit 0 without an ok SUMMARY is a failure and pages" || fail "bare exit 0 rc=$rc pages=$(pages)"
+
 rc="$(run_case 2 'ERROR: coverage could not be evaluated: OperationalError')"
 [[ "$rc" == 2 && "$(pages)" == 1 ]] && grep -q 'nt_heartbeat_coverage_failed' "$NOTIFY_LOG" \
     && grep -q 'UNKNOWN, not proven clean' "$NOTIFY_LOG" \
@@ -68,7 +77,7 @@ rc="$(run_case 2 'ERROR: coverage could not be evaluated: OperationalError')"
 rc="$(run_case 7 'Traceback (most recent call last)')"
 [[ "$rc" == 7 && "$(pages)" == 1 ]] && pass "crash exit is captured (gotcha #81) and paged" || fail "crash rc=$rc pages=$(pages)"
 
-rc="$(run_case 0 '' env NT_HEARTBEAT_COVERAGE_PYTHON="$SCRATCH/nope/python3")"
+rc="$(run_case 0 'SUMMARY: status=ok roots=21' env NT_HEARTBEAT_COVERAGE_PYTHON="$SCRATCH/nope/python3")"
 [[ "$rc" == 2 && "$(pages)" == 1 ]] && grep -q 'nt_heartbeat_coverage_aborted' "$NOTIFY_LOG" \
     && pass "missing venv python exits 2 and pages" || fail "missing python rc=$rc pages=$(pages)"
 

@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from dataclasses import asdict, dataclass
@@ -76,7 +77,11 @@ STATUS_MISSING_ROOT = "missing_root"
 STATUS_ROLL_MISMATCH = "roll_mismatch"
 STATUS_FROZEN = "frozen"
 STATUS_SKIPPED_CLOSED = "skipped_closed"
-FINDING_STATUSES = (STATUS_MISSING_ROOT, STATUS_ROLL_MISMATCH, STATUS_FROZEN)
+# The resolved contract's only rows carry a last_tick_utc further in the future
+# than CLOCK_SKEW_TOLERANCE. Pages like the other findings: liveness is unknown.
+STATUS_CLOCK_SKEW = "clock_skew"
+FINDING_STATUSES = (STATUS_MISSING_ROOT, STATUS_ROLL_MISMATCH, STATUS_FROZEN, STATUS_CLOCK_SKEW)
+CLOCK_SKEW_TOLERANCE = timedelta(minutes=2)
 
 ALERT_TYPE = "nt_heartbeat_coverage"
 ALERT_SOURCE = "scripts/nt_heartbeat_coverage.py"
@@ -251,8 +256,28 @@ def classify(
                 f"no row for {resolved}; heartbeats only for {', '.join(others)}",
             ))
             continue
+        # A last_tick_utc more than CLOCK_SKEW_TOLERANCE beyond now is not
+        # evidence of a live feed (NT/Windows clock drift or a bad export), so
+        # such rows never win the freshest-row selection. If they are the only
+        # rows for the resolved contract, the root pages as clock_skew.
+        horizon = now_utc + CLOCK_SKEW_TOLERANCE
+        trusted = [
+            hb for hb in matching
+            if _aware_utc(hb.last_tick_utc) is None or _aware_utc(hb.last_tick_utc) <= horizon
+        ]
+        if not trusted:
+            skewed = max(matching, key=lambda hb: _aware_utc(hb.last_tick_utc))
+            ahead = (_aware_utc(skewed.last_tick_utc) - now_utc).total_seconds() / 60.0
+            results.append(RootResult(
+                root, instrument_id, resolved, STATUS_CLOCK_SKEW,
+                f"{skewed.instrument} last tick is {ahead:.1f} min in the future "
+                f"(> {CLOCK_SKEW_TOLERANCE.total_seconds() / 60:g} min tolerance); feed health unknown",
+                last_tick_utc=_aware_utc(skewed.last_tick_utc).isoformat(),
+                heartbeat_instrument=skewed.instrument, provider=skewed.provider,
+            ))
+            continue
         freshest = max(
-            matching,
+            trusted,
             key=lambda hb: _aware_utc(hb.last_tick_utc) or datetime.min.replace(tzinfo=timezone.utc),
         )
         last_tick = _aware_utc(freshest.last_tick_utc)
@@ -263,7 +288,7 @@ def classify(
                 heartbeat_instrument=freshest.instrument, provider=freshest.provider,
             ))
             continue
-        # A future timestamp (clock skew) is fresh, never stale.
+        # Within the skew tolerance a slightly-future tick counts as age 0.
         age_min = max(0.0, (now_utc - last_tick).total_seconds() / 60.0)
         status = STATUS_FROZEN if age_min > stale_minutes else STATUS_OK
         detail = (
@@ -404,6 +429,9 @@ def _parse_now(raw: Optional[str]) -> datetime:
 def _send_alert(message: str, findings: Sequence[RootResult]) -> bool:
     from notify import notify
 
+    # The only DB write this guard makes is the alert_fires audit row that the
+    # notify() chokepoint appends, which #1310 requires of every alerting
+    # script. The checker's own reads run in a READ ONLY transaction.
     return notify(
         ALERT_TYPE,
         "fleet",
@@ -443,7 +471,12 @@ def run(
         print("SUMMARY: status=error evaluated=0 findings=unknown", file=out)
         return 2
 
-    results = classify(targets, heartbeats, now_utc, stale_minutes, is_open)
+    try:
+        results = classify(targets, heartbeats, now_utc, stale_minutes, is_open)
+    except Exception as exc:  # noqa: BLE001 - a classification crash is not a finding
+        print(f"ERROR: classification failed: {type(exc).__name__}: {exc}", file=out)
+        print("SUMMARY: status=error evaluated=0 findings=unknown", file=out)
+        return 2
     findings = findings_of(results)
     for r in results:
         print(format_line(r), file=out)
@@ -500,8 +533,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="print the would-be page; no notify, no state write")
     parser.add_argument("--json", action="store_true", help="also print a JSON results line")
     args = parser.parse_args(argv)
-    if args.stale_minutes <= 0:
-        parser.error("--stale-minutes must be > 0")
+    if not math.isfinite(args.stale_minutes) or args.stale_minutes <= 0:
+        print(f"ERROR: --stale-minutes must be finite and > 0 (got {args.stale_minutes!r})")
+        print("SUMMARY: status=error evaluated=0 findings=unknown")
+        return 2
     return run(
         now_utc=_parse_now(args.now),
         stale_minutes=args.stale_minutes,
@@ -511,5 +546,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
 
+def safe_main(argv: Optional[Sequence[str]] = None) -> int:
+    """Any unexpected exception is an operational failure (exit 2), never exit 1.
+
+    Python's default for an uncaught exception is exit 1, which the wrapper
+    would otherwise read as "findings already paged" and stay silent.
+    """
+    try:
+        return main(argv)
+    except SystemExit as exc:
+        # argparse usage errors exit 2; keep any non-zero code but never 1.
+        code = exc.code if isinstance(exc.code, int) else 2
+        return 2 if code == 1 else code
+    except Exception as exc:  # noqa: BLE001 - every escape is operational
+        print(f"ERROR: unhandled {type(exc).__name__}: {exc}")
+        print("SUMMARY: status=error evaluated=0 findings=unknown")
+        return 2
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(safe_main())
