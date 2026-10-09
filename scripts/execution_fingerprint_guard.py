@@ -78,17 +78,62 @@ def _is_docstring(stmt: ast.stmt) -> bool:
     )
 
 
+def _pure_expr(node) -> bool:
+    """True when evaluating ``node`` cannot have a side effect: constants,
+    names, attribute/subscript loads, operators, f-strings and displays built
+    only from those.  Calls, walrus, lambdas, comprehensions, await and yield
+    are impure."""
+    if isinstance(node, (ast.Constant, ast.Name)):
+        return True
+    if isinstance(node, ast.Attribute):
+        return _pure_expr(node.value)
+    if isinstance(node, ast.Subscript):
+        return _pure_expr(node.value) and _pure_expr(node.slice)
+    if isinstance(node, ast.Slice):
+        return all(_pure_expr(p) for p in (node.lower, node.upper, node.step) if p is not None)
+    if isinstance(node, ast.JoinedStr):
+        return all(_pure_expr(v) for v in node.values)
+    if isinstance(node, ast.FormattedValue):
+        return _pure_expr(node.value) and (node.format_spec is None or _pure_expr(node.format_spec))
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return all(_pure_expr(e) for e in node.elts)
+    if isinstance(node, ast.Dict):
+        return (all(_pure_expr(k) for k in node.keys if k is not None)
+                and all(_pure_expr(v) for v in node.values))
+    if isinstance(node, ast.BinOp):
+        return _pure_expr(node.left) and _pure_expr(node.right)
+    if isinstance(node, ast.UnaryOp):
+        return _pure_expr(node.operand)
+    if isinstance(node, ast.BoolOp):
+        return all(_pure_expr(v) for v in node.values)
+    if isinstance(node, ast.Compare):
+        return _pure_expr(node.left) and all(_pure_expr(c) for c in node.comparators)
+    if isinstance(node, ast.IfExp):
+        return _pure_expr(node.test) and _pure_expr(node.body) and _pure_expr(node.orelse)
+    if isinstance(node, ast.Starred):
+        return _pure_expr(node.value)
+    return False
+
+
 def _is_log_statement(stmt: ast.stmt) -> bool:
+    """A droppable logging statement: ``log.<level>(...)`` whose every argument
+    is side-effect free.  A logging call that computes anything (a call, a
+    walrus, ...) stays in the hash because it can change state."""
     if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
         return False
-    func = stmt.value.func
+    call = stmt.value
+    func = call.func
     if not isinstance(func, ast.Attribute) or func.attr not in _LOG_METHODS:
         return False
     recv = func.value
-    if isinstance(recv, ast.Name):
-        return recv.id in _LOG_RECEIVERS
-    # self.log.info(...) / self._logger.warning(...)
-    return isinstance(recv, ast.Attribute) and recv.attr in _LOG_RECEIVERS
+    is_logger = (
+        (isinstance(recv, ast.Name) and recv.id in _LOG_RECEIVERS)
+        # self.log.info(...) / self._logger.warning(...)
+        or (isinstance(recv, ast.Attribute) and recv.attr in _LOG_RECEIVERS and _pure_expr(recv))
+    )
+    if not is_logger:
+        return False
+    return all(_pure_expr(a) for a in call.args) and all(_pure_expr(k.value) for k in call.keywords)
 
 
 class _Strip(ast.NodeTransformer):
@@ -128,38 +173,49 @@ def _serialize(node) -> object:
         return [type(node).__name__, repr(node)]
     if isinstance(node, float):
         return ["float", repr(node)]
-    if isinstance(node, str) and "\n" in node:
-        return _normalize_multiline_string(node)
+    # String constants (including embedded SQL) are hashed verbatim: any
+    # normalization inside a literal can collide distinct values.
     return node
 
 
-_SQL_LINE_COMMENT = re.compile(r"--[^\n]*")
-_WS = re.compile(r"\s+")
-
-
-def _normalize_multiline_string(value: str) -> str:
-    """Multi-line literals in the mapped code are SQL (``text(\"\"\"...\"\"\")``);
-    their ``--`` comments and indentation are not semantics."""
-    return _WS.sub(" ", _SQL_LINE_COMMENT.sub("", value)).strip()
+def _assignment_value(node: ast.stmt, name: str) -> Optional[ast.AST]:
+    """Value node of ``name = ...`` / ``name: T = ...``, else None.  A pydantic
+    ``Field(...)`` hashes only its default, not its description."""
+    value = None
+    if isinstance(node, ast.Assign):
+        if any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+            value = node.value
+    elif isinstance(node, ast.AnnAssign):
+        if isinstance(node.target, ast.Name) and node.target.id == name:
+            value = node.value
+    if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "Field":
+        for kw in value.keywords:
+            if kw.arg in ("default", "default_factory"):
+                return kw.value
+        if value.args:
+            return value.args[0]
+    return value
 
 
 def _find_symbol(tree: ast.Module, symbol: str) -> ast.AST:
+    """Resolve ``func``, ``Class.method``, a module constant ``NAME``, or a class
+    attribute/default ``Class.attr`` (``Settings.ralph_x``,
+    ``SessionConfig.no_new_entries_minutes``)."""
     scope: Iterable[ast.stmt] = tree.body
     parts = symbol.split(".")
     for depth, part in enumerate(parts):
+        last = depth == len(parts) - 1
         found = None
         for node in scope:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == part:
                 found = node
-            elif depth == 0 and len(parts) == 1 and isinstance(node, ast.Assign):
-                if any(isinstance(t, ast.Name) and t.id == part for t in node.targets):
-                    found = node.value
-            elif depth == 0 and len(parts) == 1 and isinstance(node, ast.AnnAssign):
-                if isinstance(node.target, ast.Name) and node.target.id == part and node.value is not None:
-                    found = node.value
+            elif last:
+                value = _assignment_value(node, part)
+                if value is not None:
+                    found = value
         if found is None:
             raise SymbolNotFound(f"symbol {symbol!r} not found (missing part {part!r})")
-        if depth < len(parts) - 1:
+        if not last:
             if not isinstance(found, ast.ClassDef):
                 raise SymbolNotFound(f"symbol {symbol!r}: {part!r} is not a class")
             scope = found.body
@@ -173,6 +229,121 @@ def symbol_hash_from_source(source: str, symbol: str) -> str:
     node = _Strip().visit(node)
     payload = json.dumps(_serialize(node), sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(payload.encode()).hexdigest()
+
+
+# --------------------------------------------------------------------------
+# Dependency discovery: module constants, class defaults and settings that a
+# mapped function reads.  Each must be mapped in the same component or waived
+# in ``waived_dependencies`` with a reason; otherwise `check` fails.
+# --------------------------------------------------------------------------
+
+SETTINGS_PATH = "engine/src/config.py"
+SETTINGS_CLASS = "Settings"
+_SETTING_NAME = re.compile(r"^ralph_[a-z0-9_]+$")
+
+
+def _assigned_names(body: Iterable[ast.stmt]) -> set:
+    names = set()
+    for node in body:
+        if isinstance(node, ast.Assign):
+            names.update(t.id for t in node.targets if isinstance(t, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and node.value is not None and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+    return names
+
+
+def _module_file(root: Path, importer: str, module: Optional[str], level: int) -> Optional[str]:
+    if level:
+        base = Path(importer).parent
+        for _ in range(level - 1):
+            base = base.parent
+        candidate = base.joinpath(*(module.split(".") if module else []))
+    elif module and module.split(".")[0] == "src":
+        candidate = Path("engine").joinpath(*module.split("."))
+    else:
+        return None
+    for rel in (candidate.with_suffix(".py"), candidate / "__init__.py"):
+        if (root / rel).is_file():
+            return rel.as_posix()
+    return None
+
+
+def _imported_names(root: Path, path: str, nodes: Iterable[ast.AST]) -> dict:
+    """local name -> (module path, original name) for in-repo ``from X import Y``."""
+    out = {}
+    for node in nodes:
+        if isinstance(node, ast.ImportFrom):
+            target = _module_file(root, path, node.module, node.level)
+            if target is None:
+                continue
+            for alias in node.names:
+                out[alias.asname or alias.name] = (target, alias.name)
+    return out
+
+
+def _read(root: Path, path: str, cache: dict) -> str:
+    if path not in cache:
+        file_path = root / path
+        if not file_path.is_file():
+            raise SymbolNotFound(f"{path}: file does not exist")
+        cache[path] = file_path.read_text()
+    return cache[path]
+
+
+def discover_dependencies(root: Path, path: str, symbol: str, cache: dict) -> set:
+    """Refs (``path::symbol``) of constants/defaults/settings read by a mapped
+    function.  Functions and classes are not reported (see Coverage gaps)."""
+    root = Path(root)
+    tree = ast.parse(_read(root, path, cache))
+    node = _find_symbol(tree, symbol)
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return set()
+    node = _Strip().visit(node)
+    constants = _assigned_names(tree.body)
+    imports = _imported_names(root, path, tree.body)
+    imports.update(_imported_names(root, path, ast.walk(node)))
+    owner_name, owner_defaults = None, set()
+    if "." in symbol:
+        owner = _find_symbol(tree, symbol.rsplit(".", 1)[0])
+        if isinstance(owner, ast.ClassDef):
+            owner_name, owner_defaults = symbol.rsplit(".", 1)[0], _assigned_names(owner.body)
+    target_constants: dict = {}
+    settings_fields: Optional[set] = None
+    deps = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+            if sub.id in constants:
+                deps.add(f"{path}::{sub.id}")
+            elif sub.id in imports:
+                target, orig = imports[sub.id]
+                if target not in target_constants:
+                    target_constants[target] = _assigned_names(ast.parse(_read(root, target, cache)).body)
+                if orig in target_constants[target]:
+                    deps.add(f"{target}::{orig}")
+        if (
+            owner_name
+            and isinstance(sub, ast.Attribute)
+            and isinstance(sub.value, ast.Name)
+            and sub.value.id in ("self", "cls")
+            and sub.attr in owner_defaults
+        ):
+            deps.add(f"{path}::{owner_name}.{sub.attr}")
+        setting = None
+        if isinstance(sub, ast.Attribute) and _SETTING_NAME.match(sub.attr):
+            setting = sub.attr
+        elif isinstance(sub, ast.Constant) and isinstance(sub.value, str) and _SETTING_NAME.match(sub.value):
+            setting = sub.value
+        if setting:
+            if settings_fields is None:
+                settings_fields = set()
+                if (root / SETTINGS_PATH).is_file():
+                    for top in ast.parse(_read(root, SETTINGS_PATH, cache)).body:
+                        if isinstance(top, ast.ClassDef) and top.name == SETTINGS_CLASS:
+                            settings_fields = _assigned_names(top.body)
+            if setting in settings_fields:
+                deps.add(f"{SETTINGS_PATH}::{SETTINGS_CLASS}.{setting}")
+    deps.discard(f"{path}::{symbol}")
+    return deps
 
 
 def _symbol_hash(root: Path, path: str, symbol: str, cache: dict) -> str:
@@ -227,6 +398,10 @@ def check(root: Path, manifest_path: Path) -> list[dict]:
     components = manifest.get("components", {})
     problems: list[dict] = []
     cache: dict = {}
+    waived = {w["ref"] for w in manifest.get("waived_dependencies", [])}
+    for w in manifest.get("waived_dependencies", []):
+        if not str(w.get("reason", "")).strip():
+            problems.append(_problem("waiver_without_reason", None, f"waived dependency {w.get('ref')!r} has no reason"))
 
     for name in sorted(set(versions) - set(components)):
         problems.append(_problem(
@@ -264,6 +439,26 @@ def check(root: Path, manifest_path: Path) -> list[dict]:
             elif src["sha256"] != digest:
                 changed.append(_ref(src))
 
+        mapped = {_ref(src) for src in entry["sources"]}
+        unmapped_deps: dict = {}
+        for src in entry["sources"]:
+            try:
+                deps = discover_dependencies(root, src["path"], src["symbol"], cache)
+            except SymbolNotFound:
+                continue  # already reported as missing_symbol
+            for dep in sorted(deps - mapped - waived):
+                unmapped_deps.setdefault(dep, []).append(_ref(src))
+        if unmapped_deps:
+            listing = "\n".join(f"    {dep}  (read by {', '.join(users)})" for dep, users in sorted(unmapped_deps.items()))
+            problems.append(_problem(
+                "unmapped_dependency", name,
+                f"[{name}] mapped functions read constants/defaults/settings that are neither mapped "
+                f"in this component nor waived:\n{listing}\n"
+                f"  Add each to the component's `sources` in {DEFAULT_MANIFEST} (then `record`), or, if it "
+                f"cannot change execution, add it to `waived_dependencies` with a reason.",
+                symbols=sorted(unmapped_deps),
+            ))
+
         if entry.get("recorded_version") != current_version:
             problems.append(_problem(
                 "version_changed", name,
@@ -275,8 +470,8 @@ def check(root: Path, manifest_path: Path) -> list[dict]:
                 "semantic_change_without_bump", name,
                 f"[{name}] semantic source changed but component version is still "
                 f"{current_version!r}: {', '.join(changed)}.\n"
-                f"  Either bump {name!r} in {COMPONENTS_FILE}::{COMPONENTS_NAME} (invalidates only "
-                f"certificates that depend on this fingerprint component) and run `record`,\n"
+                f"  Either bump {name!r} in {COMPONENTS_FILE}::{COMPONENTS_NAME} (this changes the "
+                f"execution fingerprint, so archetype certificates are re-earned) and run `record`,\n"
                 f"  or, if the change cannot alter orders/fills/brackets/sizing/timing, run\n"
                 f"  `scripts/execution_fingerprint_guard.py record --acknowledge-nonsemantic \"<reason>\"`.",
                 symbols=changed,
