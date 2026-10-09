@@ -596,13 +596,28 @@ def diff_contracts(reference: Mapping[str, Any], candidate: Mapping[str, Any]) -
     return result
 
 
+# Executable-section paths read from winners columns that the #1901 frozen-
+# winner trigger deliberately leaves writable (research re-rank by
+# session_grid_score, refinement provenance link). The executor never loads
+# them, so a change confined to them is provenance, not executable drift.
+PERMITTED_PROVENANCE_PATHS = frozenset({
+    "session.best_session",
+    "session.session_selected_window",
+    "strategy.source.refined_run_id",
+})
+
+
 def classify_drift(diff: Optional[Mapping[str, list]]) -> str:
     if diff is None:
         return "no_contract"
-    if diff.get("executable") or diff.get("schema"):
+    executable = diff.get("executable") or []
+    provenance = [c for c in executable if c.get("path") in PERMITTED_PROVENANCE_PATHS]
+    if diff.get("schema") or len(provenance) != len(executable):
         return "executable_drift"
     if diff.get("cost_model"):
         return "cost_only_drift"
+    if provenance:
+        return "provenance_only_drift"
     if diff.get("links"):
         return "link_only_drift"
     return "match"
@@ -849,15 +864,33 @@ def record_contracts_sync(
             ids = [int(v["live_strategy_id"]) for v in views]
             inputs = {int(i["live_strategy"]["id"]): i
                       for i in load_contract_inputs(db, ids, enabled_only=False)}
+            built: list[tuple[int, dict[str, Any]]] = []
             for view in views:
                 item = inputs.get(int(view["live_strategy_id"]))
-                if item is None or not snapshot_matches_db(view, item):
+                if item is None:
                     stale += 1
                     continue
+                if not snapshot_matches_db(view, item):
+                    stale += 1
+                    try:
+                        # Executable fields come only from the loaded view, so
+                        # the drift check stays valid for a stale snapshot.
+                        built.append((int(view["live_strategy_id"]),
+                                      contract_from_inputs(item, view)))
+                    except Exception:  # noqa: BLE001 - never blocks the write
+                        pass
+                    continue
+                contract = contract_from_inputs(item, view)
+                built.append((int(view["live_strategy_id"]), contract))
                 inserted += _insert_one(
-                    db, contract_from_inputs(item, view), source=source,
+                    db, contract, source=source,
                     recorded_by=recorded_by,
                     configuration_fingerprint=view.get("configuration_fingerprint"))
+            # #1901 GAP-1: observational check against the seat's FIRST
+            # contract (the frozen reference). Log-only; no gating.
+            if built:
+                warn_frozen_contract_drift(
+                    _read_first_contracts_isolated(db, [sid for sid, _ in built]), built)
         if stale:
             log.info("execution_contracts_snapshot_stale: skipped=%d (recorded at next reload)", stale)
         if inserted:
@@ -1003,6 +1036,124 @@ def compare_to_first_contract(
         "current": current_summary,
         "drift": diff,
     }
+
+
+FIRST_CONTRACTS_SQL = """
+SELECT DISTINCT ON (live_strategy_id)
+       live_strategy_id, id, contract_hash, executable_hash, cost_hash, contract,
+       source, recorded_by, recorded_at
+  FROM live_strategy_execution_contracts
+ WHERE live_strategy_id = ANY(CAST(:ids AS integer[]))
+ ORDER BY live_strategy_id, recorded_at, id
+"""
+
+
+def load_first_contracts(db, live_strategy_ids: Iterable[int]) -> dict[int, dict[str, Any]]:
+    """The FIRST persisted contract per seat — the frozen historical reference.
+
+    Read-only. Returns ``{live_strategy_id: row}`` where ``row["contract"]`` is
+    the decoded contract dict; seats with no row are absent. Returns ``{}`` when
+    the table does not exist yet. Raises on DB errors (callers decide how to
+    degrade).
+    """
+    from sqlalchemy import text
+
+    ids = sorted({int(i) for i in live_strategy_ids})
+    if not ids or not _table_present(db):
+        return {}
+    out: dict[int, dict[str, Any]] = {}
+    for raw in db.execute(text(FIRST_CONTRACTS_SQL), {"ids": ids}).fetchall():
+        row = _row_dict(raw)
+        contract = row.get("contract")
+        if isinstance(contract, str):
+            contract = json.loads(contract)
+        row["contract"] = contract
+        out[int(row["live_strategy_id"])] = row
+    return out
+
+
+# Executable paths that are selection PROVENANCE read from mutable winner
+# metadata (research re-rank / refinement links), not behavior the executor
+# loads. A change there is not a change in what the seat trades.
+_PROVENANCE_PREFIXES = (
+    "strategy.source.",
+    "instrument.selection_source_contract_policy",
+    "sizing.winner_contract_size",
+    "session.best_session",
+    "session.session_selected_window",
+    "session.calendar.selection",
+)
+# Seat assignment (role, broker account, canary revision) is seat routing, not
+# the strategy; it is reported by compare_to_first_contract, not here.
+_ASSIGNMENT_PREFIX = "assignment."
+
+
+def executable_behavior_drift(
+    reference: Mapping[str, Any], candidate: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Executable-section differences that change WHAT the seat trades.
+
+    Pure. Drops provenance-only and assignment paths from
+    ``diff_contracts(...)["executable"]``; a schema change counts as drift.
+    """
+    diff = diff_contracts(reference, candidate)
+    changes = [
+        change for change in diff["executable"]
+        if not change["path"].startswith(_ASSIGNMENT_PREFIX)
+        and not any(change["path"] == p or change["path"].startswith(p)
+                    for p in _PROVENANCE_PREFIXES)
+    ]
+    return list(diff["schema"]) + changes
+
+
+_drift_warned: set[tuple[int, str]] = set()
+
+
+def warn_frozen_contract_drift(
+    firsts: Mapping[int, Mapping[str, Any]], built: Iterable[tuple[int, Mapping[str, Any]]],
+) -> int:
+    """Log ``frozen_contract_executable_drift`` once per (seat, executable_hash)
+    when the loaded contract differs from the seat's FIRST recorded contract.
+
+    Pure apart from logging: never gates, never raises, never writes.
+    """
+    warned = 0
+    try:
+        for sid, contract in built:
+            first = firsts.get(sid)
+            if first is None or not isinstance(first.get("contract"), Mapping):
+                continue
+            drift = executable_behavior_drift(first["contract"], contract)
+            if not drift:
+                continue
+            key = (int(sid), contract_hashes(contract)["executable_hash"])
+            if key in _drift_warned:
+                continue
+            _drift_warned.add(key)
+            warned += 1
+            log.warning(
+                "frozen_contract_executable_drift: live_strategy_id=%d first_contract_id=%s "
+                "first_executable_hash=%s loaded_executable_hash=%s paths=%s",
+                key[0], first.get("id"), first.get("executable_hash"), key[1],
+                canonical_json([{"path": d["path"], "first": d["reference"],
+                                 "loaded": d["current"]} for d in drift[:20]])[:1500],
+            )
+    except Exception as exc:  # noqa: BLE001 - drift check is evidence only
+        log.warning("frozen_contract_drift_check_failed: error=%s: %s",
+                    type(exc).__name__, str(exc)[:200])
+    return warned
+
+
+def _read_first_contracts_isolated(db, ids: list[int]) -> dict[int, dict[str, Any]]:
+    """``load_first_contracts`` inside a SAVEPOINT so a failed read can never
+    abort the surrounding evidence-write transaction. Never raises."""
+    try:
+        with db.begin_nested():
+            return load_first_contracts(db, ids)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("frozen_contract_drift_check_failed: error=%s: %s",
+                    type(exc).__name__, str(exc)[:200])
+        return {}
 
 
 def plan_backfill(db, *, broker: str = "crosstrade",

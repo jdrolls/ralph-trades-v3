@@ -1218,6 +1218,154 @@ def load_live_data(db, target_date):
     return strats, positions, orders, bench_strategy_ids
 
 
+# ---------------------------------------------------------------------------
+# #1901 GAP-1: the reference strategy is the seat's FIRST persisted contract
+# ---------------------------------------------------------------------------
+
+REFERENCE_SOURCE_FIRST_CONTRACT = "first_contract"
+REFERENCE_SOURCE_NO_CONTRACT = "current_winner (no frozen contract)"
+REFERENCE_SOURCE_IDENTITY_DRIFT = "current_winner (frozen contract identity drift)"
+REFERENCE_SOURCE_READ_FAILED = "current_winner (frozen contract read failed)"
+FROZEN_CONTRACT_DRIFT = "frozen_contract_drift"
+
+
+def _decode_params(raw) -> dict:
+    if raw in (None, ""):
+        return {}
+    value = json.loads(raw) if isinstance(raw, str) else raw
+    return dict(value) if isinstance(value, Mapping) else {}
+
+
+def resolve_frozen_reference(strats, first_contracts) -> tuple[list, dict[int, dict]]:
+    """Swap each seat's reference parameters (``s[3]``) for its FIRST persisted
+    executable contract's parameters. Pure.
+
+    * No contract → keep the current winner params, labelled
+      ``REFERENCE_SOURCE_NO_CONTRACT``.
+    * Contract for a different winner / strategy type / instrument → the
+      frozen strategy cannot be replayed on this seat's current identity, so
+      keep the current params, label ``REFERENCE_SOURCE_IDENTITY_DRIFT`` and
+      report ``frozen_contract_drift`` (kind=identity). Never mixed.
+    * Same identity, different parameters → reference = first-contract params
+      and report ``frozen_contract_drift`` (kind=parameters) naming every key.
+    """
+    from src.live.execution_contract import canonical_json
+
+    resolved: list = []
+    info: dict[int, dict] = {}
+    for s in strats:
+        sid = int(s[0])
+        first = (first_contracts or {}).get(sid)
+        contract = first.get("contract") if isinstance(first, Mapping) else None
+        if not isinstance(contract, Mapping):
+            resolved.append(s)
+            info[sid] = {"reference_source": REFERENCE_SOURCE_NO_CONTRACT, "drift": None}
+            continue
+        executable = contract.get("executable") or {}
+        frozen = executable.get("strategy") or {}
+        frozen_instrument = (executable.get("instrument") or {}).get("winner_instrument_id")
+        base = {"first_contract_id": first.get("id"),
+                "first_executable_hash": first.get("executable_hash"),
+                "first_recorded_at": str(first.get("recorded_at"))}
+        current_winner = str(s[13]) if len(s) > 13 and s[13] is not None else None
+        identity = [
+            (field, ref, cur) for field, ref, cur in (
+                ("winner_id", frozen.get("winner_id"), current_winner),
+                ("strategy_type_id", frozen.get("strategy_type_id"), s[1]),
+                ("instrument_id", frozen_instrument, s[2]),
+            ) if str(ref) != str(cur)
+        ]
+        if identity:
+            resolved.append(s)
+            info[sid] = {**base, "reference_source": REFERENCE_SOURCE_IDENTITY_DRIFT, "drift": {
+                "kind": "identity",
+                "changes": [{"key": f, "first": r, "current": c} for f, r, c in identity]}}
+            continue
+        frozen_params = _decode_params(frozen.get("parameters"))
+        current_params = _decode_params(s[3])
+        changed = sorted(
+            key for key in set(frozen_params) | set(current_params)
+            if key not in frozen_params or key not in current_params
+            or canonical_json(frozen_params[key]) != canonical_json(current_params[key])
+        )
+        drift = None
+        if changed:
+            drift = {"kind": "parameters", "changes": [
+                {"key": k, "first": frozen_params.get(k, "<missing>"),
+                 "current": current_params.get(k, "<missing>")} for k in changed]}
+            s = tuple(s[:3]) + (json.dumps(frozen_params, sort_keys=True),) + tuple(s[4:])
+        resolved.append(s)
+        info[sid] = {**base, "reference_source": REFERENCE_SOURCE_FIRST_CONTRACT, "drift": drift}
+    return resolved, info
+
+
+def load_frozen_reference(strats, session_factory=None) -> tuple[list, dict[int, dict]]:
+    """Read first contracts (own read-only session) and resolve. Never raises:
+    on any read failure every seat keeps its current params, labelled
+    ``REFERENCE_SOURCE_READ_FAILED``."""
+    ids = [int(s[0]) for s in strats]
+    try:
+        from src.live.execution_contract import load_first_contracts
+
+        db = (session_factory or SyncSessionLocal)()
+        try:
+            firsts = load_first_contracts(db, ids)
+        finally:
+            db.close()
+        return resolve_frozen_reference(strats, firsts)
+    except Exception as exc:  # noqa: BLE001 - the audit must still run
+        print(f"frozen_reference: {_format_reader_error('read failed', exc)}", file=sys.stderr)
+        return list(strats), {sid: {"reference_source": REFERENCE_SOURCE_READ_FAILED, "drift": None}
+                              for sid in ids}
+
+
+def render_frozen_reference_lines(info: Mapping[int, Mapping]) -> list[str]:
+    """Report section + additive ``AUDIT_FROZEN_REFERENCE_SUMMARY=`` marker.
+    Not verdict-bearing: AUDIT_VERDICT / AUDIT_CAT_F_COUNT are untouched.
+
+    Every DB-derived token (parameter keys/values, contract ids) is JSON-encoded
+    and every line is single-line sanitized, so a crafted parameter key can
+    never inject a second machine marker such as ``AUDIT_VERDICT=``.
+    """
+    def enc(value) -> str:
+        return json.dumps(value, default=str, ensure_ascii=True, sort_keys=True)
+
+    counts = Counter(str(item["reference_source"]) for item in info.values())
+    drifted = {int(sid): item for sid, item in info.items() if item.get("drift")}
+    lines = ["FROZEN EXECUTION REFERENCE (#1901) — reference = seat's first persisted contract"]
+    for source, count in sorted(counts.items()):
+        lines.append(f"  reference_source={source}: {int(count)} strategies")
+    for sid in sorted(info):
+        item = info[sid]
+        if item["reference_source"] != REFERENCE_SOURCE_FIRST_CONTRACT and not item.get("drift"):
+            lines.append(f"  Strategy {int(sid)}: reference_source={item['reference_source']}")
+    for sid in sorted(drifted):
+        item = drifted[sid]
+        changes = "; ".join(
+            f"key={enc(c['key'])}: first={enc(c['first'])} current={enc(c['current'])}"
+            for c in item["drift"]["changes"])
+        lines.append(
+            f"  ⚠ {FROZEN_CONTRACT_DRIFT} Strategy {sid} kind={enc(item['drift']['kind'])} "
+            f"reference_source={item['reference_source']} "
+            f"first_contract_id={enc(item.get('first_contract_id'))} — {changes}")
+    if not drifted:
+        lines.append(f"  ✓ no {FROZEN_CONTRACT_DRIFT}")
+    safe = [""] + [_sanitize_line_text(line, limit=4000) for line in lines]
+    safe.append("AUDIT_FROZEN_REFERENCE_SUMMARY=" + json.dumps({
+        "reference_sources": dict(sorted(counts.items())),
+        FROZEN_CONTRACT_DRIFT: sorted(drifted),
+    }, separators=(",", ":"), sort_keys=True, ensure_ascii=True))
+    return safe
+
+
+def print_frozen_reference(info: Mapping[int, Mapping]) -> None:
+    try:
+        for line in render_frozen_reference_lines(info):
+            print(line)
+    except Exception as exc:  # noqa: BLE001 - never block AUDIT_VERDICT
+        print(f"frozen_reference: {_format_reader_error('render failed', exc)}", file=sys.stderr)
+
+
 def hydrate_operator_disable_evidence(db, target_date, log_info):
     """Read committed operator actions and bound each disable by reactivation.
 
@@ -11239,6 +11387,12 @@ def main() -> int:
         )
     finally:
         db.close()
+
+    # #1901 GAP-1: every downstream reference (backtest re-run, evidence
+    # context) uses the seat's FIRST persisted executable contract, never the
+    # mutable current winner row. Drift is reported, not silently picked.
+    strats, frozen_reference_info = load_frozen_reference(strats)
+    print_frozen_reference(frozen_reference_info)
 
     # V4.1.16: BROKER-ORPHAN PREFLIGHT (CRITICAL)
     # Live-poll CrossTrade /positions. Any open broker position counts as an
