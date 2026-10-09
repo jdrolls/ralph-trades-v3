@@ -221,6 +221,17 @@ def _unrealized_dll_breached(
     unrealized_pnl: float,
     daily_loss_limit: Optional[float],
 ) -> bool:
+    """True when realized + unrealized P&L has consumed the daily loss limit.
+
+    #2142 price basis: every DLL *decision* (this helper, the protective
+    flatten, can_trade, the dispatch recheck) uses ``daily_pnl`` (booked
+    NT/CrossTrade fills) plus ``unrealized_pnl`` marked off the IBKR ``.v.0``
+    bar close (``_update_position_prices``), independent of a frozen NT sim
+    feed. Booked P&L stays NT-fill truth. When a protective flatten books far
+    less loss than triggered it, the trigger-time loss is what consumed the
+    day's DLL: the #2143 latch row is the durable record and the close is
+    flagged ``dll_flatten_basis_divergence``. See docs/GOTCHAS.md #127.
+    """
     if daily_loss_limit is None or daily_loss_limit <= 0:
         return False
     return (daily_pnl + unrealized_pnl) <= -daily_loss_limit
@@ -14740,6 +14751,9 @@ class StrategyExecutor:
                     "daily_pnl=%.2f unrealized=%.2f limit=%.2f — flattening",
                     _s.id, _s.daily_pnl, _s.unrealized_pnl, _s.daily_loss_limit,
                 )
+                # #2142: trigger-time loss on the IBKR .v.0 basis, compared in
+                # memory after the close to what the ledger actually booked.
+                _trigger_unrealized = _s.unrealized_pnl
                 _ct_instr = _s.live_instrument_id or _s.instrument_id
                 self._flatten_pending.add(_s.id)
                 try:
@@ -14754,6 +14768,7 @@ class StrategyExecutor:
                         _exit = float(_bars.iloc[-1]["Close"]) if not _bars.empty else 0.0
                         _exit, _verified_exit = self._flatten_booking_price(_s, _exit)
                         _s._last_closed_position_id = None
+                        _s._last_close_booking = None
                         if self._close_position(
                             _s, _exit, _EXIT_KIND_FLATTEN, _verified_exit,
                         ):
@@ -14764,6 +14779,11 @@ class StrategyExecutor:
                             # next seat's flatten is not delayed.
                             self._queue_dll_close_reason_stamp(
                                 _s, getattr(_s, "_last_closed_position_id", None),
+                            )
+                            # #2142: observe-only, sync, never raises — flags a
+                            # booking far under the trigger-time IBKR-mark loss.
+                            self._check_dll_flatten_basis_divergence(
+                                _s, _ct_instr, _trigger_unrealized,
                             )
                     else:
                         # V4.1.16: DLL-triggered flatten failed at the broker.
@@ -14787,6 +14807,82 @@ class StrategyExecutor:
                     )
                 finally:
                     self._flatten_pending.discard(_s.id)
+
+    def _check_dll_flatten_basis_divergence(
+        self, strategy: LiveStrategy, instrument: str, trigger_unrealized: float,
+    ) -> None:
+        """#2142: flag a protective DLL flatten that booked materially LESS loss
+        than the IBKR-mark loss that triggered it (frozen NT sim feed, 2026-10-08
+        sid 1315: trigger -620, booked -10).
+
+        Threshold: booked - trigger > max(2 ticks x qty x point_value, 10% of the
+        DLL limit) — two ticks absorbs normal exit slippage on small limits, 10%
+        of the limit keeps tiny-tick instruments from flagging noise.
+
+        Observe-only and synchronous: reads the in-memory booking
+        ``_close_position`` recorded for the exact row it closed, logs a WARNING
+        and schedules an ``alert_fires`` row via non-blocking ``record_fire``.
+        No DB I/O, never raises, never alters the close, the #2143 latch, or any
+        gate. No Telegram send: the row is for the audit / FT-bench consumers.
+        """
+        try:
+            booking = getattr(strategy, "_last_close_booking", None)
+            if not isinstance(booking, dict):
+                return
+            pos_id = getattr(strategy, "_last_closed_position_id", None)
+            if pos_id is None or booking.get("position_id") != pos_id:
+                return
+            booked = float(booking["realized_pnl"])
+            trigger = float(trigger_unrealized)
+            limit = float(getattr(strategy, "daily_loss_limit", 0.0) or 0.0)
+            qty = abs(float(booking.get("quantity") or 0.0))
+            tick_value = (
+                float(getattr(strategy, "tick_size", 0.0) or 0.0)
+                * float(getattr(strategy, "point_value", 0.0) or 0.0)
+            )
+            threshold = max(2.0 * tick_value * qty, 0.10 * limit)
+            delta = booked - trigger
+            if not (math.isfinite(delta) and delta > threshold):
+                return
+            entry_px = booking.get("entry_price")
+            exit_px = booking.get("exit_price")
+            log.warning(
+                "dll_flatten_basis_divergence: strategy_id=%d instrument=%s pos_id=%s "
+                "trigger_unrealized=%.2f booked_pnl=%.2f delta=%.2f limit=%.2f "
+                "threshold=%.2f entry=%s exit=%s exit_source=%s — booked loss far "
+                "under the IBKR-mark trigger loss; NT feed likely frozen. The "
+                "#2143 latch holds the trigger-time DLL consumption (#2142).",
+                strategy.id, instrument, pos_id, trigger, booked, delta, limit,
+                threshold, entry_px, exit_px, booking.get("exit_source"),
+            )
+            record_fire(
+                "dll_flatten_basis_divergence", str(strategy.id),
+                severity=SEVERITY_WARNING,
+                delivery_action=ACTION_DROP,
+                delivered=False,
+                message=(
+                    f"DLL flatten basis divergence sid={strategy.id} {instrument}: "
+                    f"trigger {trigger:.2f} vs booked {booked:.2f}"
+                ),
+                payload={
+                    "strategy_id": strategy.id,
+                    "instrument": instrument,
+                    "position_id": pos_id,
+                    "trigger_unrealized": round(trigger, 2),
+                    "booked_pnl": round(booked, 2),
+                    "delta": round(delta, 2),
+                    "limit": limit,
+                    "threshold": round(threshold, 2),
+                    "entry_price": entry_px,
+                    "exit_price": exit_px,
+                    "exit_source": booking.get("exit_source"),
+                },
+            )
+        except Exception as e:  # noqa: BLE001 — observe-only; must never break a flatten
+            log.warning(
+                "dll_flatten_basis_divergence_check_failed: strategy_id=%s error_type=%s",
+                getattr(strategy, "id", None), type(e).__name__,
+            )
 
     async def _run_heartbeat_time_exit(self) -> None:
         """Per-tick heartbeat time-exit (extracted from run() for #1639)."""
@@ -19759,6 +19855,9 @@ class StrategyExecutor:
             if bars.empty:
                 continue
 
+            # #2142: this IBKR .v.0 bar close is the canonical DLL decision
+            # basis (not the NT sim feed, which can freeze); booked realized
+            # P&L stays NT-fill truth. See _unrealized_dll_breached, GOTCHAS #127.
             current_price = float(bars.iloc[-1]["Close"])
             quantity = pos.quantity  # Signed: positive=long, negative=short
 
@@ -23644,6 +23743,16 @@ class StrategyExecutor:
         # protective flatten can attribute THAT row (and only it) off-path.
         try:
             strategy._last_closed_position_id = int(pos.id)
+            # #2142: in-memory booking of that same row for the DLL flatten's
+            # basis-divergence check (no DB I/O).
+            strategy._last_close_booking = {
+                "position_id": int(pos.id),
+                "entry_price": float(entry_price),
+                "exit_price": float(exit_price),
+                "quantity": quantity,
+                "realized_pnl": realized_pnl,
+                "exit_source": exit_source,
+            }
         except Exception:  # noqa: BLE001 — attribution must never affect a close
             pass
 
