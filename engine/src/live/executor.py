@@ -1168,6 +1168,163 @@ _COPY_ENTRY_REJECT_POLL_INTERVAL_S = 1.0
 # remain the authoritative lower bound, so this does not re-halt old incidents.
 _COPY_ENTRY_REJECT_RECOVERY_LOOKBACK_S = 7 * 24 * 60 * 60
 _COPY_REJECT_UNKNOWN_SOURCE_TRADE = "unknown-source-follower-reject"
+# #2122: per-follower post-entry watcher. The Apex Copier copies ORDERS, not
+# positions: a follower whose copied protective stop is Rejected is never closed
+# by the master's bracket exit, so the watcher pages as soon as it sees one. A
+# 2s poll over 90s is at most 45 bounded local reads per follower per entry.
+_COPY_FOLLOWER_WATCH_WINDOW_S = 90.0
+_COPY_FOLLOWER_WATCH_POLL_INTERVAL_S = 2.0
+# Forward horizon for the nt_* reads (matches the #1854/#2020 matchers).
+_COPY_FOLLOWER_LOOKUP_HORIZON_S = 120.0
+# Master/follower fills further apart than this are not paired for divergence.
+_COPY_FOLLOWER_FILL_PAIR_WINDOW_S = 10.0
+# A CRITICAL "stop through market" divergence also needs at least this many
+# adverse ticks, so a tight-SL seat's ordinary slippage cannot page CRITICAL.
+_COPY_FILL_DIVERGENCE_CRITICAL_MIN_TICKS = 4.0
+# Bounded retries for a copy-follower alert whose Telegram send failed, spread
+# across the watch window so a multi-second Telegram outage cannot exhaust them:
+# delays (watch-clock seconds) after attempt N -> attempts at ~0s/10s/30s/60s.
+_COPY_FOLLOWER_ALERT_RETRY_DELAYS_S = (10.0, 20.0, 30.0)
+_COPY_FOLLOWER_ALERT_MAX_ATTEMPTS = len(_COPY_FOLLOWER_ALERT_RETRY_DELAYS_S) + 1
+# Protective-stop lifecycle (prod nt_order_events states, 7d sample 2026-10-08:
+# Initialized, Submitted, Accepted, Working, Filled, PartFilled, CancelPending,
+# CancelSubmitted, Cancelled, Rejected, ChangePending, ChangeSubmitted).
+# LIVE: the stop is resting at the broker and protects its remaining quantity.
+# PartFilled stays live — the unfilled remainder still protects.
+_COPY_FOLLOWER_STOP_LIVE_STATES = ("Working", "Accepted", "PartFilled")
+# NOT PROTECTING: Filled/Cancelled/Rejected are terminal. A pending cancel is
+# treated as not protecting too — the conservative choice that pages.
+_COPY_FOLLOWER_STOP_NOT_PROTECTING_STATES = (
+    "Rejected", "Reject", "Cancelled", "Filled", "CancelPending", "CancelSubmitted",
+)
+
+
+def _copy_fill_gap_ticks(
+    master_fill, follower_fill, action: str, tick_size,
+) -> Optional[tuple[float, float]]:
+    """#2122: ``(abs_ticks, adverse_ticks)`` between a master and follower fill.
+
+    ``adverse_ticks`` is signed toward the copied protective stop: for a long
+    (``Buy``) a follower fill BELOW the master fill moves the master-priced stop
+    closer to the follower's market; for a short it is a follower fill ABOVE.
+    When ``adverse_ticks >= sl_ticks`` the copied stop sits through the market
+    and the broker rejects it (2026-10-08 NG: 142 adverse ticks vs SL 106).
+    Returns None on any unusable input.
+    """
+    try:
+        m = float(master_fill)
+        f = float(follower_fill)
+        t = float(tick_size)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(m) and math.isfinite(f) and math.isfinite(t)):
+        return None
+    if m <= 0 or f <= 0 or t <= 0 or action not in ("Buy", "Sell"):
+        return None
+    raw = (m - f) / t
+    adverse = raw if action == "Buy" else -raw
+    return abs(raw), adverse
+
+
+def _classify_copy_fill_divergence(
+    abs_ticks: float, adverse_ticks: float, sl_ticks, warn_ticks: float,
+    critical_sl_fraction: float,
+) -> Optional[str]:
+    """#2122: ``"critical"`` / ``"warning"`` / None for a copy fill gap.
+
+    CRITICAL: the adverse gap reaches ``critical_sl_fraction`` of the
+    dispatched SL (and the absolute floor) — the copied stop is likely at or
+    through the follower's market. WARNING: the gap strictly exceeds
+    ``warn_ticks`` — the master's sim fill is not the real market.
+    """
+    try:
+        sl = float(sl_ticks or 0)
+    except (TypeError, ValueError):
+        sl = 0.0
+    if (
+        sl > 0
+        and adverse_ticks >= _COPY_FILL_DIVERGENCE_CRITICAL_MIN_TICKS
+        and adverse_ticks >= critical_sl_fraction * sl
+    ):
+        return "critical"
+    if abs_ticks > warn_ticks:
+        return "warning"
+    return None
+
+
+def _fmt_px(value) -> str:
+    try:
+        return f"{float(value):g}"
+    except (TypeError, ValueError):
+        return "n/a"
+
+
+def _format_naked_follower_alert(
+    *, follower_account: str, master_account: str, strategy_id: int,
+    strategy_name: str, instrument: str, action: str, follower_fill,
+    master_fill, stop_price, reason, order_name, tick_size, open_qty=None,
+    protected_qty=None,
+) -> str:
+    """#2122: CRITICAL naked-follower page body (HTML-escaped)."""
+    esc = lambda v: html.escape(str(v), quote=True)  # noqa: E731
+    side = "LONG" if action == "Buy" else "SHORT"
+    if open_qty is not None:
+        try:
+            side = f"{side} x{int(open_qty)} (copied entry"
+            if protected_qty:
+                side += f", only {int(protected_qty)} covered by a working stop"
+            side += ")"
+        except (TypeError, ValueError):
+            pass
+    gap = _copy_fill_gap_ticks(master_fill, follower_fill, action, tick_size)
+    if master_fill is None:
+        master_line = "master fill not yet booked"
+    else:
+        master_line = f"master fill {_fmt_px(master_fill)}"
+        if gap is not None:
+            master_line += f" (gap {gap[0]:.0f} ticks)"
+    reason_text = esc(reason) if reason else "no reason text from NT exporter"
+    return (
+        "🚨 <b>Ralph COPY FOLLOWER NAKED</b>\n\n"
+        f"Follower <b>{esc(follower_account)}</b> holds a {side} "
+        f"<b>{esc(instrument)}</b> copied from master <b>{esc(master_account)}</b> "
+        f"(strategy {strategy_id} {esc(strategy_name)}) and its copied protective "
+        f"stop was <b>REJECTED</b>.\n"
+        f"Follower fill {_fmt_px(follower_fill)} vs {master_line}.\n"
+        f"Rejected stop {_fmt_px(stop_price)} (order name {esc(order_name or 'n/a')}): "
+        f"{reason_text}.\n\n"
+        "<b>Follower is NAKED — no protective stop; flatten manually.</b> The copier "
+        "will NOT close it when the master exits via its bracket. (#2122)"
+    )
+
+
+def _format_copy_fill_divergence_alert(
+    *, level: str, follower_account: str, master_account: str, strategy_id: int,
+    strategy_name: str, instrument: str, action: str, follower_fill, master_fill,
+    abs_ticks: float, adverse_ticks: float, sl_ticks,
+) -> str:
+    """#2122: master-vs-follower fill divergence body (HTML-escaped)."""
+    esc = lambda v: html.escape(str(v), quote=True)  # noqa: E731
+    head = (
+        "🚨 <b>Ralph COPY FILL DIVERGENCE — stop likely through market</b>"
+        if level == "critical"
+        else "⚠️ <b>Ralph copy fill divergence</b>"
+    )
+    side = "LONG" if action == "Buy" else "SHORT"
+    tail = (
+        "The copied stop is priced off the master fill; verify the follower's "
+        "protective stop is WORKING or flatten manually."
+        if level == "critical"
+        else "Master sim fill does not match the real market; P&L basis is suspect."
+    )
+    return (
+        f"{head}\n\n"
+        f"{side} <b>{esc(instrument)}</b> strategy {strategy_id} {esc(strategy_name)}\n"
+        f"Master <b>{esc(master_account)}</b> fill {_fmt_px(master_fill)} vs follower "
+        f"<b>{esc(follower_account)}</b> fill {_fmt_px(follower_fill)}: "
+        f"{abs_ticks:.0f} ticks ({adverse_ticks:+.0f} toward the stop, SL {esc(sl_ticks)} ticks).\n"
+        f"{tail} (#2122)"
+    )
 
 # #577: grace floor (seconds) for the exit-window anchor. When THIS position's real
 # entry fill cannot be matched in nt_executions (or fails the price-identity gate),
@@ -2449,6 +2606,9 @@ class StrategyExecutor:
         # #2020/#2023: retain native follower rejection evidence. Persisted
         # incident records do not control current entry permission.
         self._copy_entry_reject_watchers: set["asyncio.Task[None]"] = set()
+        # #2122: strong refs for the per-follower naked-stop / fill-divergence
+        # watchers (alert-only; GC guard like the sets above).
+        self._copy_follower_watchers: set["asyncio.Task[None]"] = set()
         self._copy_entry_reject_recovery_enabled = True
         # #1379: retain copy-aware post-master-flatten reconciliation tasks.
         self._copy_reconcile_tasks: set["asyncio.Task[None]"] = set()
@@ -7110,6 +7270,12 @@ class StrategyExecutor:
                     ))
                     self._copy_entry_reject_watchers.add(_reject_task)
                     _reject_task.add_done_callback(self._copy_entry_reject_watchers.discard)
+                # #2122: page a NAKED follower (copied stop rejected) and a
+                # master/follower fill divergence. Alert-only; never gates.
+                self._spawn_copy_follower_watchers(
+                    strategy, instrument, action, _since_ts, str(order_db_id),
+                    _dispatch_sl_ticks,
+                )
             # V4.1.15: Post-send fast poll for CrossTrade to catch tight-SL trades
             # that open and close inside one regular (5s) poll cycle. Addresses
             # 2026-04-21 s54 Tradeify-1 miss where trade opened at T and SL'd at
@@ -8673,6 +8839,546 @@ class StrategyExecutor:
         return {
             "event_id": row[0], "order_id": row[1], "order_action": row[2],
             "order_type": row[3], "nt_time": row[4], "native_reason": row[5],
+        }
+
+    def _spawn_copy_follower_watchers(
+        self, strategy: LiveStrategy, instrument: str, action: str,
+        since_ts: datetime, source_trade_id: str, sl_ticks,
+    ) -> None:
+        """#2122: one bounded, non-blocking watcher per follower of this seat."""
+        followers = getattr(strategy, "follower_accounts", None)
+        if not isinstance(followers, (list, tuple)):
+            return
+        watchers = self.__dict__.setdefault("_copy_follower_watchers", set())
+        for follower in followers:
+            if not isinstance(follower, str) or not follower.strip():
+                continue
+            task = asyncio.create_task(self._watch_copy_follower_protection(
+                strategy, instrument, action, since_ts, follower.strip(),
+                source_trade_id, sl_ticks,
+            ))
+            watchers.add(task)
+            task.add_done_callback(watchers.discard)
+
+    def _copy_follower_settings(self) -> tuple[float, float]:
+        """#2122: (warn_ticks, critical_sl_fraction); safe defaults on any error."""
+        try:
+            from src.config import get_settings
+            s = get_settings()
+            return (
+                float(getattr(s, "ralph_copy_fill_divergence_warn_ticks", 20.0)),
+                float(getattr(s, "ralph_copy_fill_divergence_critical_sl_fraction", 0.5)),
+            )
+        except Exception:  # noqa: BLE001 — alerting thresholds must never break the watch
+            return 20.0, 0.5
+
+    async def _watch_copy_follower_protection(
+        self, strategy: LiveStrategy, instrument: str, action: str,
+        since_ts: datetime, follower_account: str, source_trade_id: str, sl_ticks,
+    ) -> None:
+        """#2122: page a NAKED copy follower and a master/follower fill divergence.
+
+        The Apex Copier copies ORDERS, not positions. On 2026-10-08 (NG) the sim
+        masters filled 142 ticks away from the real followers on stale sim data,
+        the copied stop (priced off the master fill) sat through the follower's
+        market, both brokers REJECTED it, and because the master later exited via
+        its own bracket stop (no ``Close`` order to copy) the followers were left
+        long with no stop for ~28 min. Nothing paged.
+
+        For one follower, poll the local NT feed for a bounded window:
+          * Precondition for everything: a follower fill (``nt_executions``) on
+            the same contract ROOT and entry side inside the forward window —
+            evidence the follower actually holds the copied position.
+          * NAKED: a Rejected protective stop on the follower account, same
+            root, any order name (the copier's leg can be named ``External``),
+            any/no ``native_reason`` -> CRITICAL page, once per position.
+          * DIVERGENCE: once the master position is booked, compare its
+            ``avg_entry_price`` to the follower fill (paired within ±10s);
+            WARNING past the configured tick threshold, CRITICAL when the
+            adverse gap reaches the configured SL fraction. Marks the master
+            position ``entry_suspect`` (observe-only audit flag, #564).
+
+        Alert-only: never flattens, never gates entries. ``entry_v0_mark`` is NOT
+        used as a fallback — it is the ``.v.0`` continuous mark (basis risk, e.g.
+        gold) fed by the same IBKR feed whose freeze caused this incident (#2115).
+        Never raises into the event loop.
+        """
+        base_symbol = instrument.replace(".v.0", "")
+        subject = f"{strategy.id}:{follower_account}:{source_trade_id}"
+        master_account = str(getattr(strategy, "broker_account_name", "") or "")
+        strategy_name = str(
+            getattr(self, "_strategy_names", {}).get(
+                strategy.strategy_type_id, strategy.strategy_type_id,
+            )
+        )
+        tick_size = getattr(strategy, "tick_size", None)
+        # Each alert is done once DELIVERED or deliberately SUPPRESSED (forward-
+        # test seat, Telegram mode gate, no transport, dedup by an earlier fire),
+        # or after _COPY_FOLLOWER_ALERT_MAX_ATTEMPTS failed sends. A failed send
+        # is retried on a later poll after _COPY_FOLLOWER_ALERT_RETRY_DELAYS_S
+        # (watch-clock seconds, so the schedule is deterministic).
+        naked = {"type": "copy_follower_naked", "attempts": 0, "done": False, "next_at": 0.0}
+        divergence = {"type": "copy_fill_divergence", "attempts": 0, "done": False,
+                      "next_at": 0.0, "evaluated": False, "pending": None}
+        naked_suppressed_logged = False
+        lookup_warned = False
+        waited_s = 0.0
+        try:
+            while waited_s < _COPY_FOLLOWER_WATCH_WINDOW_S:
+                try:
+                    state = await asyncio.to_thread(
+                        self._lookup_copy_follower_state,
+                        follower_account, base_symbol, action, since_ts, strategy.id,
+                    )
+                except Exception as e:  # noqa: BLE001
+                    if not lookup_warned:
+                        log.warning(
+                            "copy_follower_watch_lookup_error: strategy_id=%d follower=%s "
+                            "instrument=%s error=%s — naked-follower page unavailable for "
+                            "this read; follower_divergence remains the backstop (#2122)",
+                            strategy.id, follower_account, instrument, type(e).__name__,
+                        )
+                        lookup_warned = True
+                    state = None
+                fill = (state or {}).get("follower_fill")
+                if fill is not None:
+                    master = state.get("master_position")
+                    master_fill = master.get("avg_entry_price") if master else None
+                    rejected = state.get("rejected_stop")
+                    if not naked["done"] and rejected is not None:
+                        # Only live protective stops covering the WHOLE copied
+                        # entry suppress. "Follower looks flat" never does:
+                        # execution history cannot prove flat (fail toward
+                        # paging). Partial cover still pages.
+                        if state.get("protective_stop_working"):
+                            if not naked_suppressed_logged:
+                                log.info(
+                                    "copy_follower_naked_suppressed: strategy_id=%d follower=%s "
+                                    "instrument=%s entry_qty=%s protected_qty=%s "
+                                    "rejected_order_id=%s (#2122)",
+                                    strategy.id, follower_account, instrument,
+                                    state.get("follower_entry_qty"),
+                                    state.get("protected_qty"),
+                                    rejected.get("order_id"),
+                                )
+                                naked_suppressed_logged = True
+                        elif waited_s >= naked["next_at"]:
+                            if naked["attempts"] == 0:
+                                log.critical(
+                                    "copy_follower_naked: strategy_id=%d master=%s follower=%s "
+                                    "instrument=%s follower_fill=%s master_fill=%s stop_price=%s "
+                                    "order_name=%s native_reason=%s entry_qty=%s "
+                                    "protected_qty=%s (#2122)",
+                                    strategy.id, master_account, follower_account, instrument,
+                                    fill.get("price"), master_fill, rejected.get("stop_price"),
+                                    rejected.get("order_name"), rejected.get("native_reason"),
+                                    state.get("follower_entry_qty"), state.get("protected_qty"),
+                                )
+                            await self._attempt_copy_follower_alert(
+                                strategy, naked, subject, waited_s, SEVERITY_CRITICAL,
+                                _format_naked_follower_alert(
+                                    follower_account=follower_account,
+                                    master_account=master_account,
+                                    strategy_id=strategy.id, strategy_name=strategy_name,
+                                    instrument=instrument, action=action,
+                                    follower_fill=fill.get("price"), master_fill=master_fill,
+                                    stop_price=rejected.get("stop_price"),
+                                    reason=rejected.get("native_reason"),
+                                    order_name=rejected.get("order_name"), tick_size=tick_size,
+                                    open_qty=state.get("follower_entry_qty"),
+                                    protected_qty=state.get("protected_qty"),
+                                ),
+                            )
+                    if not divergence["evaluated"] and master is not None:
+                        divergence["evaluated"] = True
+                        divergence["pending"] = await self._evaluate_copy_fill_divergence(
+                            strategy, instrument, action, follower_account,
+                            master_account, strategy_name, master, fill, sl_ticks,
+                        )
+                        if divergence["pending"] is None:
+                            divergence["done"] = True
+                        else:
+                            divergence["mark_pos_id"] = master.get("id")
+                    if (
+                        divergence["pending"] is not None and not divergence["done"]
+                        and waited_s >= divergence["next_at"]
+                    ):
+                        await self._attempt_copy_follower_alert(
+                            strategy, divergence, subject, waited_s, *divergence["pending"],
+                        )
+                    if divergence.get("mark_pos_id") is not None and divergence["attempts"]:
+                        # Observe-only #564 audit flag, marked once and only
+                        # after the page went out: bounded, never raises.
+                        pos_id, divergence["mark_pos_id"] = divergence["mark_pos_id"], None
+                        try:
+                            await asyncio.to_thread(
+                                self._mark_copy_divergence_suspect, strategy.id, pos_id,
+                            )
+                        except Exception as e:  # noqa: BLE001 — never stop the watch
+                            log.warning(
+                                "copy_fill_divergence_suspect_mark_failed: strategy_id=%d "
+                                "pos_id=%s error=%s (#2122)",
+                                strategy.id, pos_id, type(e).__name__,
+                            )
+                if naked["done"] and divergence["done"]:
+                    return
+                await asyncio.sleep(_COPY_FOLLOWER_WATCH_POLL_INTERVAL_S)
+                waited_s += _COPY_FOLLOWER_WATCH_POLL_INTERVAL_S
+            log.debug(
+                "copy_follower_watch_complete: strategy_id=%d follower=%s instrument=%s "
+                "naked_done=%s naked_attempts=%d divergence_evaluated=%s divergence_done=%s",
+                strategy.id, follower_account, instrument, naked["done"],
+                naked["attempts"], divergence["evaluated"], divergence["done"],
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 — watcher must never break dispatch
+            log.warning(
+                "copy_follower_watch_error: strategy_id=%d follower=%s instrument=%s error=%s",
+                strategy.id, follower_account, instrument, type(e).__name__,
+            )
+
+    async def _attempt_copy_follower_alert(
+        self, strategy: LiveStrategy, alert: dict, subject: str, now_s: float,
+        severity: str, msg: str,
+    ) -> None:
+        """#2122: one bounded delivery attempt; updates ``alert`` in place.
+
+        ``now_s`` is the watcher's own clock; after a failure the next attempt
+        is not before ``now_s + _COPY_FOLLOWER_ALERT_RETRY_DELAYS_S[n-1]``.
+
+        Dedup (``should_fire``) is consulted only on the FIRST attempt: it
+        records the fire before transport, so consulting it again would turn a
+        failed send into a silent drop. Every attempt writes its own
+        ``record_fire`` row inside ``_notify_copy_follower_alert``.
+        """
+        try:
+            status = await self._notify_copy_follower_alert(
+                strategy, alert["type"], subject, severity, msg,
+                check_dedup=alert["attempts"] == 0,
+            )
+        except Exception as e:  # noqa: BLE001 — a send error is a failed attempt
+            log.warning(
+                "copy_follower_alert_send_error: alert=%s subject=%s error=%s (#2122)",
+                alert["type"], subject, type(e).__name__,
+            )
+            status = "failed"
+        alert["attempts"] += 1
+        if status == "failed" and alert["attempts"] < _COPY_FOLLOWER_ALERT_MAX_ATTEMPTS:
+            alert["next_at"] = now_s + _COPY_FOLLOWER_ALERT_RETRY_DELAYS_S[alert["attempts"] - 1]
+        if status != "failed" or alert["attempts"] >= _COPY_FOLLOWER_ALERT_MAX_ATTEMPTS:
+            alert["done"] = True
+            if status == "failed":
+                log.error(
+                    "copy_follower_alert_undelivered: alert=%s subject=%s attempts=%d (#2122)",
+                    alert["type"], subject, alert["attempts"],
+                )
+
+    async def _evaluate_copy_fill_divergence(
+        self, strategy: LiveStrategy, instrument: str, action: str,
+        follower_account: str, master_account: str,
+        strategy_name: str, master: dict, fill: dict, sl_ticks,
+    ) -> Optional[tuple[str, str]]:
+        """#2122 Ask 1: compare the booked master fill with the follower fill.
+
+        Returns ``(severity, message)`` when an alert is due (after marking the
+        master position ``entry_suspect`` once), else None.
+        """
+        opened_at = master.get("opened_at")
+        fill_time = fill.get("nt_time")
+        if isinstance(opened_at, datetime) and isinstance(fill_time, datetime):
+            a = opened_at if opened_at.tzinfo else opened_at.replace(tzinfo=timezone.utc)
+            b = fill_time if fill_time.tzinfo else fill_time.replace(tzinfo=timezone.utc)
+            if abs((a - b).total_seconds()) > _COPY_FOLLOWER_FILL_PAIR_WINDOW_S:
+                log.info(
+                    "copy_fill_divergence_unpaired: strategy_id=%d follower=%s "
+                    "master_opened_at=%s follower_fill_at=%s — outside ±%.0fs (#2122)",
+                    strategy.id, follower_account, opened_at, fill_time,
+                    _COPY_FOLLOWER_FILL_PAIR_WINDOW_S,
+                )
+                return None
+        gap = _copy_fill_gap_ticks(
+            master.get("avg_entry_price"), fill.get("price"), action,
+            getattr(strategy, "tick_size", None),
+        )
+        if gap is None:
+            return None
+        abs_ticks, adverse_ticks = gap
+        warn_ticks, crit_frac = self._copy_follower_settings()
+        level = _classify_copy_fill_divergence(
+            abs_ticks, adverse_ticks, sl_ticks, warn_ticks, crit_frac,
+        )
+        if level is None:
+            return None
+        log.warning(
+            "copy_fill_divergence: level=%s strategy_id=%d master=%s follower=%s "
+            "instrument=%s master_fill=%s follower_fill=%s abs_ticks=%.1f "
+            "adverse_ticks=%.1f sl_ticks=%s (#2122)",
+            level, strategy.id, master_account, follower_account, instrument,
+            master.get("avg_entry_price"), fill.get("price"), abs_ticks,
+            adverse_ticks, sl_ticks,
+        )
+        # The entry_suspect mark is done by the watcher AFTER the first send
+        # attempt, in a bounded transaction, so a locked live_positions row can
+        # never delay or block this page.
+        return (
+            SEVERITY_CRITICAL if level == "critical" else SEVERITY_WARNING,
+            _format_copy_fill_divergence_alert(
+                level=level, follower_account=follower_account,
+                master_account=master_account, strategy_id=strategy.id,
+                strategy_name=strategy_name, instrument=instrument, action=action,
+                follower_fill=fill.get("price"),
+                master_fill=master.get("avg_entry_price"),
+                abs_ticks=abs_ticks, adverse_ticks=adverse_ticks, sl_ticks=sl_ticks,
+            ),
+        )
+
+    async def _notify_copy_follower_alert(
+        self, strategy: LiveStrategy, alert_type: str, subject_id: str,
+        severity: str, msg: str, *, check_dedup: bool = True,
+    ) -> str:
+        """#2122: deduped, mode-gated, audited Telegram send.
+
+        Returns ``"delivered"``, ``"suppressed"`` (forward-test seat, dedup by an
+        earlier fire, Telegram mode gate, no transport configured — retrying
+        cannot change the outcome) or ``"failed"`` (transport attempted and not
+        confirmed — the caller may retry with ``check_dedup=False``, because
+        ``should_fire`` already recorded this fire on the first attempt).
+        Every outcome writes exactly one ``alert_fires`` row.
+        """
+        if not _should_alert_for_strategy(strategy):
+            record_fire(
+                alert_type, subject_id, severity=severity,
+                delivery_action=ACTION_DROP, delivered=False,
+                outcome=OUTCOME_EXPECTED_SUPPRESSED,
+            )
+            return "suppressed"
+        if check_dedup:
+            from src.live._alert_dedup import should_fire
+            if not await should_fire(alert_type, subject_id, window_minutes=240):
+                record_fire(
+                    alert_type, subject_id, severity=severity,
+                    delivery_action=ACTION_DROP, delivered=False,
+                )
+                return "suppressed"
+        if suppress_if_gated(alert_type, subject_id, severity=severity, message=msg):
+            return "suppressed"
+        from src.config import get_settings
+        settings = get_settings()
+        if not settings.telegram_bot_token or not settings.telegram_chat_id:
+            record_fire(
+                alert_type, subject_id, severity=severity,
+                delivery_action=ACTION_DROP, delivered=False, message=msg,
+            )
+            return "suppressed"
+        delivered = False
+        try:
+            delivered = bool(await self._send_telegram(msg, severity=severity))
+        finally:
+            record_fire(
+                alert_type, subject_id, severity=severity,
+                delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+            )
+        return "delivered" if delivered else "failed"
+
+    def _lookup_copy_follower_state(
+        self, follower_account: str, base_symbol: str, action: str, since_ts,
+        strategy_id: int,
+    ) -> dict:
+        """#2122: one bounded read of the follower's post-entry evidence.
+
+        Returns ``{"follower_fill", "rejected_stop", "master_position"}`` (each a
+        dict or None) plus ``follower_entry_qty`` / ``protected_qty`` /
+        ``protective_stop_working`` (stops cover the whole entry), read only
+        when a rejected stop exists. Instrument identity is the #898 collision-safe ROOT
+        (``split_part`` first-token equality — NG never matches NGX), account
+        match is case-insensitive, and every nt_* read is forward-only from the
+        pre-send clock, so a Rithmic reconnect replaying an OLD execution cannot
+        match. The rejected-stop read deliberately has NO ``order_name`` filter:
+        the copier's protective leg may arrive as ``External``. When no follower
+        fill exists the dependent reads are skipped. DB errors propagate to the
+        watcher (warned once there). Called via ``asyncio.to_thread``.
+        """
+        from datetime import timedelta
+        from sqlalchemy import text
+
+        empty = {"follower_fill": None, "rejected_stop": None, "master_position": None}
+        if not follower_account or action not in ("Buy", "Sell"):
+            return empty
+        root = instrument_root(base_symbol)
+        if not root:
+            return empty
+        since_aware = since_ts if since_ts.tzinfo else since_ts.replace(tzinfo=timezone.utc)
+        since_naive = since_aware.astimezone(timezone.utc).replace(tzinfo=None)
+        end_t = since_aware + timedelta(seconds=_COPY_FOLLOWER_LOOKUP_HORIZON_S)
+        side = "Long" if action == "Buy" else "Short"
+        with get_db() as db:
+            db.execute(text("SET LOCAL statement_timeout = '250ms'"))
+            fill_row = db.execute(text("""
+                SELECT price, quantity, nt_time, order_id, instrument
+                  FROM nt_executions
+                 WHERE LOWER(account) = LOWER(:account)
+                   AND split_part(instrument, ' ', 1) = :root
+                   AND side = :side
+                   AND nt_time >= :since_ts AND nt_time <= :end_t
+                 ORDER BY nt_time ASC
+                 LIMIT 1
+            """), {
+                "account": follower_account, "root": root, "side": side,
+                "since_ts": since_aware, "end_t": end_t,
+            }).fetchone()
+            if fill_row is None:
+                return empty
+            reject_row = db.execute(text("""
+                SELECT order_id, order_action, order_type, order_name, stop_price,
+                       nt_time, native_reason, instrument
+                  FROM nt_order_events
+                 WHERE LOWER(account) = LOWER(:account)
+                   AND split_part(instrument, ' ', 1) = :root
+                   AND order_state IN ('Rejected', 'Reject')
+                   AND order_type IN ('StopMarket', 'StopLimit', 'Stop')
+                   AND ((:action = 'Buy' AND order_action IN ('Sell', 'SellShort'))
+                        OR (:action = 'Sell' AND order_action IN ('BuyToCover', 'Buy')))
+                   AND nt_time >= :since_ts AND nt_time <= :end_t
+                 ORDER BY nt_time ASC
+                 LIMIT 1
+            """), {
+                "account": follower_account, "root": root, "action": action,
+                "since_ts": since_aware, "end_t": end_t,
+            }).fetchone()
+            exposure_row = None
+            if reject_row is not None:
+                # NO "follower is flat" suppression: execution sums are
+                # incomplete history (truncated lookback, missing/late rows) and
+                # can never PROVE flat, and there is no cheap authoritative
+                # follower position read (CrossTrade REST positions are
+                # rate-budgeted and can lag to a false flat, #1854). A rare false
+                # page after a fast manual flatten is acceptable; a missed naked
+                # page is not. Only working-stop cover suppresses.
+                #
+                # entry_qty = the copied entry's follower fill quantity: entry-
+                # side executions on this root in the forward window,
+                # de-duplicated by execution_id (Rithmic replay). Over-counting
+                # only demands more cover, i.e. fails toward paging.
+                #
+                # protected_qty = remaining quantity of LIVE protective stops,
+                # scoped to THIS lifecycle (events at/after the pre-send clock —
+                # NT/broker order ids recycle across sessions). An order is live
+                # when it has a Working/Accepted/PartFilled event in the window
+                # and no not-protecting event (Filled/Cancelled/Rejected/pending
+                # cancel) in the window — per-order_id, because NT rows for one
+                # order arrive out of order. Remaining = quantity of its latest
+                # live event minus its own fills in nt_executions (same order_id
+                # namespace, de-duplicated). nt_order_events carries no filled
+                # qty, so a NULL quantity counts as 0: unknown never protects.
+                exposure_row = db.execute(text("""
+                    SELECT
+                      (SELECT COALESCE(SUM(x.quantity), 0)
+                         FROM (
+                           SELECT DISTINCT ON (COALESCE(execution_id, 'id:' || id::text))
+                                  quantity
+                             FROM nt_executions
+                            WHERE LOWER(account) = LOWER(:account)
+                              AND split_part(instrument, ' ', 1) = :root
+                              AND side = :entry_side
+                              AND nt_time >= :since_ts AND nt_time <= :end_t
+                            ORDER BY COALESCE(execution_id, 'id:' || id::text)
+                         ) x
+                      ) AS follower_entry_qty,
+                      (SELECT COALESCE(SUM(GREATEST(
+                                COALESCE(l.qty, 0) - COALESCE(f.filled, 0), 0)), 0)
+                         FROM (
+                           SELECT DISTINCT ON (w.order_id) w.order_id, w.quantity AS qty
+                             FROM nt_order_events w
+                            WHERE LOWER(w.account) = LOWER(:account)
+                              AND split_part(w.instrument, ' ', 1) = :root
+                              AND w.order_type IN ('StopMarket', 'StopLimit', 'Stop')
+                              AND ((:action = 'Buy' AND w.order_action IN ('Sell', 'SellShort'))
+                                   OR (:action = 'Sell' AND w.order_action IN ('BuyToCover', 'Buy')))
+                              AND w.order_state = ANY(CAST(:live_states AS text[]))
+                              AND w.nt_time >= :since_ts
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM nt_order_events t
+                                   WHERE LOWER(t.account) = LOWER(w.account)
+                                     AND t.order_id = w.order_id
+                                     AND t.nt_time >= :since_ts
+                                     AND t.order_state = ANY(CAST(:not_protecting AS text[]))
+                              )
+                            ORDER BY w.order_id, w.nt_time DESC, w.id DESC
+                         ) l
+                         LEFT JOIN LATERAL (
+                           SELECT SUM(fx.quantity) AS filled
+                             FROM (
+                               SELECT DISTINCT ON (COALESCE(execution_id, 'id:' || id::text))
+                                      quantity
+                                 FROM nt_executions
+                                WHERE LOWER(account) = LOWER(:account)
+                                  AND order_id = l.order_id
+                                  AND nt_time >= :since_ts
+                                ORDER BY COALESCE(execution_id, 'id:' || id::text)
+                             ) fx
+                         ) f ON TRUE
+                      ) AS protected_qty
+                """), {
+                    "account": follower_account, "root": root, "action": action,
+                    "entry_side": side, "since_ts": since_aware, "end_t": end_t,
+                    "live_states": list(_COPY_FOLLOWER_STOP_LIVE_STATES),
+                    "not_protecting": list(_COPY_FOLLOWER_STOP_NOT_PROTECTING_STATES),
+                }).fetchone()
+            # A master closed by a fast bracket exit is still valid divergence
+            # evidence (its avg_entry_price is the copied basis), so no
+            # closed_at filter — the opened_at window ties it to this dispatch.
+            master_row = db.execute(text("""
+                SELECT id, avg_entry_price, opened_at
+                  FROM live_positions
+                 WHERE live_strategy_id = :sid
+                   AND opened_at >= :since_naive - INTERVAL '5 seconds'
+                 ORDER BY id DESC
+                 LIMIT 1
+            """), {"sid": strategy_id, "since_naive": since_naive}).fetchone()
+        entry_qty = (
+            int(exposure_row.follower_entry_qty)
+            if exposure_row is not None and exposure_row.follower_entry_qty is not None
+            else None
+        )
+        protected_qty = (
+            int(exposure_row.protected_qty)
+            if exposure_row is not None and exposure_row.protected_qty is not None
+            else 0
+        )
+        return {
+            "follower_entry_qty": entry_qty,
+            "protected_qty": protected_qty,
+            # Covered only when live stops cover the WHOLE copied entry; an
+            # unknown entry qty never counts as covered (fail toward paging).
+            "protective_stop_working": (
+                entry_qty is not None and entry_qty > 0 and protected_qty >= entry_qty
+            ),
+            "follower_fill": {
+                "price": float(fill_row.price) if fill_row.price is not None else None,
+                "quantity": fill_row.quantity,
+                "nt_time": fill_row.nt_time,
+                "order_id": fill_row.order_id,
+                "instrument": fill_row.instrument,
+            },
+            "rejected_stop": None if reject_row is None else {
+                "order_id": reject_row.order_id,
+                "order_action": reject_row.order_action,
+                "order_type": reject_row.order_type,
+                "order_name": reject_row.order_name,
+                "stop_price": reject_row.stop_price,
+                "nt_time": reject_row.nt_time,
+                "native_reason": reject_row.native_reason,
+                "instrument": reject_row.instrument,
+            },
+            "master_position": None if master_row is None else {
+                "id": master_row.id,
+                "avg_entry_price": (
+                    float(master_row.avg_entry_price)
+                    if master_row.avg_entry_price is not None else None
+                ),
+                "opened_at": master_row.opened_at,
+            },
         }
 
     def _lookup_rejected_stop_event(
@@ -23823,6 +24529,32 @@ class StrategyExecutor:
                 "stale_fill_suspect_mark_failed: strategy_id=%d pos_id=%d error=%s "
                 "(entry_suspect column missing pre-migration?) — alarm already logged (#564)",
                 strategy_id, pos_id, str(_mark_e),
+            )
+
+    def _mark_copy_divergence_suspect(self, strategy_id: int, pos_id: int) -> None:
+        """#2122: bounded ``entry_suspect`` mark for a copy fill divergence.
+
+        Runs on the per-follower watcher, so it must never stall: its own
+        transaction with ``lock_timeout`` 250ms / ``statement_timeout`` 500ms (a
+        locked ``live_positions`` row gives up instead of waiting), and any
+        error is logged and swallowed. Observe-only audit flag; the alert has
+        already been sent by the time this runs.
+        """
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                db.execute(text("SET LOCAL lock_timeout = '250ms'"))
+                db.execute(text("SET LOCAL statement_timeout = '500ms'"))
+                db.execute(
+                    text("UPDATE live_positions SET entry_suspect = TRUE WHERE id = :id"),
+                    {"id": pos_id},
+                )
+        except Exception as e:  # noqa: BLE001 — an audit mark must never break the watch
+            log.warning(
+                "copy_fill_divergence_suspect_mark_failed: strategy_id=%d pos_id=%s "
+                "error=%s — alert already sent (#2122)",
+                strategy_id, pos_id, type(e).__name__,
             )
 
     async def _warmup_position_state(self) -> None:
