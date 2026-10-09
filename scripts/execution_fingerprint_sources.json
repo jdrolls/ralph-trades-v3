@@ -1,0 +1,351 @@
+{
+  "schema": "execution-fingerprint-sources/v1",
+  "description": "Maps each scripts/archetype_verify.py EXECUTION_FINGERPRINT_COMPONENTS entry to the functions that implement it, with a normalized-AST sha256 recorded at recorded_version. Maintained by scripts/execution_fingerprint_guard.py (record|check|diff-since); enforced by engine/tests/test_1901_fingerprint_drift_guard.py. See docs/EXECUTION_PARITY.md (Execution fingerprint drift guard).",
+  "normalization": "ast.parse; drop docstrings, bare log/logger/logging expression statements, type annotations and expression ctx; version-stable JSON walk omitting None/empty fields; sha256.",
+  "excluded_from_execution_components": [
+    {
+      "path": "engine/src/backtest/execution_profile.py",
+      "symbol": null,
+      "reason": "Cost/fill model identity (#1900). Cost-only changes re-price evidence; they do not change which orders the executor sends, so they must not reset execution certification."
+    },
+    {
+      "path": "engine/src/live/session.py",
+      "symbol": "session_slippage_multiplier",
+      "reason": "Cost-model input (slippage multiplier), not order timing."
+    },
+    {
+      "path": "scripts/execution_verify.py",
+      "symbol": "decide_execution_verdict",
+      "reason": "Verdict classifier thresholds; classifier-only changes must not reset execution certification (#1901 item 6)."
+    },
+    {
+      "path": "scripts/execution_verify.py",
+      "symbol": "classify_trade_tier",
+      "reason": "Tier classifier tolerance; classifier-only."
+    },
+    {
+      "path": "scripts/execution_verify.py",
+      "symbol": "accumulate_window",
+      "reason": "Window aggregation of classified tiers; classifier-only."
+    }
+  ],
+  "components": {
+    "executor_order_translation": {
+      "recorded_version": "cross_trade_executor/v4.1",
+      "sources": [
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor.execute_signal",
+          "sha256": "sha256:d8f7ae80b4fc619156e4db46c36660250febc0620e0b10921a0d3d987afe8186"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._register_pending_next_bar_entry",
+          "sha256": "sha256:0bf34fb58745d47e746e61c3945fbb5484b1f4c6146c082b921f6b034e79938d"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._process_pending_next_bar_entries",
+          "sha256": "sha256:4e2cb3dad7d8511025ec5fed52f50ea0c805d142a7f6b25524d8c1de62cbc271"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._send_order_now",
+          "sha256": "sha256:93a3a4c100a23dfc781af109cda33c29af886f0a94156c59fc29bb4aa6557553"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._execute_crosstrade",
+          "sha256": "sha256:a0b918b9722385bd073c0ccf4765f6e2546fc75b40c921fc82ecf4c6073697b4"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._resolve_crosstrade_order_format",
+          "sha256": "sha256:4aeba6649a67a819e807e2a902a2a80d1385951919956a98f082918b4153f32a"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._crosstrade_limit_eligible",
+          "sha256": "sha256:45d2163463e16b22e4540985f854fb65fbdaf57c20c7a1aa68cf72c1b43f3ef7"
+        }
+      ],
+      "acknowledgments": []
+    },
+    "strategy_signal_adapter": {
+      "recorded_version": "strategy_signal_adapter/v1",
+      "sources": [
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor.generate_signal",
+          "sha256": "sha256:99fd867f65f55246f809ed13367ce53b332530def867c4167ec235330b089e45"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._get_strategy_module",
+          "sha256": "sha256:8018df5e080dab4cca218fc63bd61b87a3d8188a769b4d39f402b516edce6a42"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_resample_live_bars_with_coverage",
+          "sha256": "sha256:6b6bd763af94d5fc2f1fce71769547330250f527e6922f365476f85ce585726d"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_drop_incomplete_trailing_bucket",
+          "sha256": "sha256:293d99b30e0f151cb461a8ea99344756b8c833494ffed0328a0c5fa7a32bf429"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_eval_frame_index",
+          "sha256": "sha256:ffdabbe84d5bb003189a76739075a02525859da3b98398739ae82c0ad0805a65"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_completed_input_unchanged",
+          "sha256": "sha256:bb84a771d37a75904eee4f9e280364e3183ac9b58c6f4c734b008d0b3bf49269"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_signal_window_bar_limit",
+          "sha256": "sha256:ec1965503a53b82d3d7eac89d17caeb13a7bd2310589bfde9f36726fa4b2430c"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_count_actionable_signals",
+          "sha256": "sha256:4e7e3f8e04d0ef98814103dfe416723088f8a6c7996172a4a54a8ffda32899a8"
+        }
+      ],
+      "acknowledgments": []
+    },
+    "crosstrade_route_protocol_order_type": {
+      "recorded_version": "crosstrade_webhook/v4.1:json:market_limit_stop",
+      "sources": [
+        {
+          "path": "engine/src/crosstrade/trading.py",
+          "symbol": "CrossTradeTrader._build_signal",
+          "sha256": "sha256:95dde7b1cd55221d63b1e6eab84631f60acbc033f3628ce7712202799115df0b"
+        },
+        {
+          "path": "engine/src/crosstrade/trading.py",
+          "symbol": "CrossTradeTrader.place_bracket",
+          "sha256": "sha256:7b1dd2bdf4e276b921a9d073567af0415339632103d0a7f92b49568a71b64b85"
+        },
+        {
+          "path": "engine/src/crosstrade/trading.py",
+          "symbol": "CrossTradeTrader.place_limit_bracket",
+          "sha256": "sha256:ec85caae95e16f4865ced73e260c039fba0283ef7ff4d98b15d3ffa095e79e30"
+        },
+        {
+          "path": "engine/src/crosstrade/trading.py",
+          "symbol": "CrossTradeTrader.place_order",
+          "sha256": "sha256:86d89cdded8cb501fdd3ec78569a87df180621c21dbd4a7b7cb636454c82c2e0"
+        }
+      ],
+      "acknowledgments": []
+    },
+    "bracket_sizing_quantity": {
+      "recorded_version": "bracket_sizing/v1",
+      "sources": [
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor.load_strategies",
+          "sha256": "sha256:8e07ede00f0fc80ed8e4c20f5cc329d2c54411f6e6903b65ccef3e87c58964f9"
+        }
+      ],
+      "acknowledgments": []
+    },
+    "timing_session": {
+      "recorded_version": "session_gate/v1",
+      "sources": [
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "grain_session_close",
+          "sha256": "sha256:61ad92a8631e6f7cc777df8bf946b623b155e631aa96c2bf52bf880a682b2ef6"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "is_grain_instrument",
+          "sha256": "sha256:11f7bdfc906f82087b82c19df55bf1a89f3ba569054980ec064366e7fc888c99"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "grain_exit_segment_close",
+          "sha256": "sha256:607a07a3d43757ba805ba4bb829451fa203c0180906436558da0bed9ffd6da5e"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "cme_exit_market_status",
+          "sha256": "sha256:3cf4bfc831824ea0e76a36ab0e9f3d8e93fd4c390dff18ddd4ed04f0cbd59cff"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "cme_exit_market_open",
+          "sha256": "sha256:bed3b8d1e2cf7c773d7c38b531ca717286089c8635a482fc7389ddac2718b2fa"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "instrument_market_open",
+          "sha256": "sha256:f292d906d42fb38688f44735e8a90464a70223b3113551cd82cb07b57106ecce"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "cme_exit_segment_close",
+          "sha256": "sha256:3f4de1a651b9a0ae8f824035d6e677c09a92fa15375b28f9beab474a452be6fd"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "cme_exit_send_status",
+          "sha256": "sha256:648aba9bd954f710e2deb5319f470ba6c535c00c255ccb39be245f76d2c2e62a"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "cme_exit_send_safe",
+          "sha256": "sha256:6d7df6f21b86ba57daa8e52bfedc4da4858cdd630b4b8cdf211110125bf21980"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "grain_can_enter",
+          "sha256": "sha256:e68e787cff369af2b137677fa7e922a875eb683f0e4b1e88f5c884363b0faf9b"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "SessionConfig.is_active",
+          "sha256": "sha256:65b87e1f50a60e5524df1923f0d58fedd766734c3916bf695d39a8cd6209eb55"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "SessionConfig.should_flatten",
+          "sha256": "sha256:91d4f0c127355cd1b44049678bc2c6e66667f16f4c8dca6d9169df32c409cf63"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "SessionConfig.can_enter",
+          "sha256": "sha256:7d958aa1c569f71a12b161041daca6fd8783c234a575b5c0688b8ee0d28ca489"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "SessionConfig.minutes_until_close",
+          "sha256": "sha256:2c818c701d9fcda144bacc6598b267061a62618a567fced694508089d26c0e6f"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "get_session_config",
+          "sha256": "sha256:61667afb9ca746428d090fcb43a11d53b9540390b283511bdd7cf70210f3202c"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "session_name_to_config",
+          "sha256": "sha256:ed888d004cf9bac1815f424bfde95570198b8116bf72d05e4b683aee55e53853"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "et_in_window",
+          "sha256": "sha256:94cb7705745aecae4db785182bf53e8976449c37ad359d1cf05c0631235235f7"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "in_cme_maintenance_halt",
+          "sha256": "sha256:b4ab67445a24a8f3a52240fd0d199f2b419711c18779dd9d8edf8807b7071f94"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "cme_globex_open",
+          "sha256": "sha256:ec76dc3401fe312b4e9e40fbfcc8adbb4224d30f8c3a9ec5116ecdf1960ea336"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "session_date",
+          "sha256": "sha256:ef91aede3b578acb15e69c466a9718ad301eb4f0a1113bad924b9053a9b7c7ae"
+        }
+      ],
+      "acknowledgments": []
+    },
+    "instrument_contract_mapping_roll": {
+      "recorded_version": "instrument_roll_mapping/v1",
+      "sources": [
+        {
+          "path": "engine/src/crosstrade/trading.py",
+          "symbol": "_third_friday",
+          "sha256": "sha256:08715701e7370dbc5587de587d0c272c80bfb0309062a5843c73169facff4b45"
+        },
+        {
+          "path": "engine/src/crosstrade/trading.py",
+          "symbol": "_get_front_month_mmyy",
+          "sha256": "sha256:19863a5f98aa95deebea0c072918aba8b753ed494b7acb405e077709b7d2a117"
+        },
+        {
+          "path": "engine/src/crosstrade/trading.py",
+          "symbol": "_instrument_for_nt",
+          "sha256": "sha256:3e76459d7c436eafd2bd11a25488b4d711af3ac4735432e4cb7597d4c23ee254"
+        },
+        {
+          "path": "engine/src/crosstrade/trading.py",
+          "symbol": "CrossTradeTrader._instrument_for_nt",
+          "sha256": "sha256:09cd9486ff402380df295acb3bedad95d7cdb8ff69b735e2d3b3759fb5cae21f"
+        },
+        {
+          "path": "engine/src/crosstrade/trading.py",
+          "symbol": "CrossTradeTrader._base_symbol",
+          "sha256": "sha256:a5c873ae4169d319e6fde43a2326be6a9dfb2d6d4b609d66ed224764fd8cd2b1"
+        },
+        {
+          "path": "engine/src/config.py",
+          "symbol": "MINI_INSTRUMENT_MAP",
+          "sha256": "sha256:782e83a3551139603a9719ac90c9951624d7a5e1fee9544dee66be2e9483ef3f"
+        }
+      ],
+      "acknowledgments": []
+    },
+    "fill_reconstruction_pnl_comparison": {
+      "recorded_version": "execution_verify_reconstruction/v1",
+      "sources": [
+        {
+          "path": "scripts/execution_verify.py",
+          "symbol": "_norm_side",
+          "sha256": "sha256:3cc020d12b676e22946694c8ba6872f2d899e47c0de5427d428327beafecfe87"
+        },
+        {
+          "path": "scripts/execution_verify.py",
+          "symbol": "_expected_contract_qty",
+          "sha256": "sha256:25618e9a38c584ad730106ca3658faa3ef50e4764044f421bb36568136645f21"
+        },
+        {
+          "path": "scripts/execution_verify.py",
+          "symbol": "_build_session_pairs",
+          "sha256": "sha256:2cbb62852eee57b7977d456c40df4640904e2a2c8ba7d809cfe3a79bd3087112"
+        },
+        {
+          "path": "scripts/execution_verify.py",
+          "symbol": "_bracket_ticks_from_params",
+          "sha256": "sha256:88663e65fd8ed8d4bdc763ee6f761a2ab5e1687632bb1b09a143b1ac28f04e12"
+        },
+        {
+          "path": "scripts/execution_verify.py",
+          "symbol": "_bracket_leg",
+          "sha256": "sha256:568a491d43851b293f1b7042876e491946f993939ec63f70c33707bb7d8ad1e6"
+        },
+        {
+          "path": "scripts/execution_verify.py",
+          "symbol": "classify_bracket_flip",
+          "sha256": "sha256:c4b785d8065c65040d234f2e7e92b80a078bcdc8a4e99ddd5fcdda219ea564eb"
+        },
+        {
+          "path": "scripts/execution_verify.py",
+          "symbol": "_resolve_exit_model",
+          "sha256": "sha256:86ac46f051e28c6cc40aeeb293d99fdcf60cbc6b73b90f2c5728356cbd68a5d7"
+        },
+        {
+          "path": "scripts/execution_verify.py",
+          "symbol": "_load_live_roundtrips",
+          "sha256": "sha256:cff2f60c5cc24069b39ea48fef9471cdff22a6455cf60f46b1503d5a3e2461a0"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._compute_bracket_exit_price",
+          "sha256": "sha256:468d9513583549530b70e0507c959e35a039e16f2791274bdeaed9c04c285729"
+        }
+      ],
+      "acknowledgments": []
+    }
+  }
+}
