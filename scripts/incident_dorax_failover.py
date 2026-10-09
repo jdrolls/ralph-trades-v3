@@ -24,7 +24,7 @@ from incident_responder import (
 
 DORAX_OWNER_ID = "dorax"
 ESCALATION_EVENT_VERSION = "dorax-escalation-v1"
-BUZZ_IDENTITY_LENGTH = 64
+IDENTITY_LENGTH = 64
 MAX_IDEMPOTENCY_KEY_LENGTH = 256
 _EVENT_FIELDS = frozenset({
     "event_version",
@@ -199,11 +199,11 @@ def _canonical_uuid(value: Any) -> str | None:
         return None
 
 
-def _valid_buzz_identity(value: Any) -> bool:
-    """Accept exactly the canonical lowercase hexadecimal Buzz identity shape."""
+def _valid_identity(value: Any) -> bool:
+    """Accept exactly the canonical 64-char lowercase hexadecimal identity shape."""
     return (
         type(value) is str
-        and len(value) == BUZZ_IDENTITY_LENGTH
+        and len(value) == IDENTITY_LENGTH
         and all(character in _HEX_CHARACTERS for character in value)
     )
 
@@ -231,13 +231,13 @@ def derive_escalation_idempotency_key(
         raise ValueError("invalid_event_id")
     if _canonical_uuid(incident_id) is None:
         raise ValueError("invalid_incident_id")
-    if not _valid_buzz_identity(alert_thread_event_id):
+    if not _valid_identity(alert_thread_event_id):
         raise ValueError("invalid_alert_thread_event_id")
     if not _valid_idempotency_key(proposal_idempotency_key):
         raise ValueError("invalid_proposal_idempotency_key")
-    if not _valid_buzz_identity(author_pubkey):
+    if not _valid_identity(author_pubkey):
         raise ValueError("invalid_author_pubkey")
-    if not _valid_buzz_identity(target_pubkey):
+    if not _valid_identity(target_pubkey):
         raise ValueError("invalid_target_pubkey")
     material = "\x1f".join((
         ESCALATION_EVENT_VERSION,
@@ -285,11 +285,11 @@ def _event_identity(event: Any) -> tuple[str, str, str, str, str, str, str] | No
     if (
         event_id is None
         or incident_id is None
-        or not _valid_buzz_identity(alert_thread_event_id)
+        or not _valid_identity(alert_thread_event_id)
         or not _valid_idempotency_key(proposal_key)
         or not _valid_idempotency_key(escalation_key)
-        or not _valid_buzz_identity(author)
-        or not _valid_buzz_identity(target)
+        or not _valid_identity(author)
+        or not _valid_identity(target)
     ):
         return None
     return event_id, incident_id, alert_thread_event_id, proposal_key, escalation_key, author, target
@@ -388,8 +388,8 @@ class DoraXFailoverCoordinator:
             "escalation_key": escalation_key,
         }
         if (
-            not _valid_buzz_identity(request.trusted_responder_pubkey)
-            or not _valid_buzz_identity(request.trusted_dorax_pubkey)
+            not _valid_identity(request.trusted_responder_pubkey)
+            or not _valid_identity(request.trusted_dorax_pubkey)
         ):
             return _invalid_evidence("invalid_trusted_identity", **evidence_identity)
         if request.trusted_responder_pubkey == request.trusted_dorax_pubkey:
@@ -404,7 +404,7 @@ class DoraXFailoverCoordinator:
             return _invalid_evidence(
                 "invalid_dorax_mention", **evidence_identity, authenticated=True,
             )
-        if not _valid_buzz_identity(request.expected_alert_thread_event_id):
+        if not _valid_identity(request.expected_alert_thread_event_id):
             return _invalid_evidence(
                 "invalid_expected_alert_thread_event_id", **evidence_identity,
                 authenticated=True, mentioned=True,

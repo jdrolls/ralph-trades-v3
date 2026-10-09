@@ -9,26 +9,28 @@ TIMER="$SYSTEMD_DIR/ralph-incident-responder.timer"
 FAILURE_HANDLER="$SYSTEMD_DIR/ralph-incident-responder-onfailure@.service"
 MANIFEST="$SYSTEMD_DIR/UNITS_MANIFEST.tsv"
 SMOKE_AUDIT="$REPO_ROOT/scripts/smoke-audit-timers.sh"
-CONSUMER="$REPO_ROOT/scripts/incident_buzz_consumer.py"
 CONTROL_PLANE="$REPO_ROOT/scripts/incident_control_plane.py"
 PROVISIONER="$REPO_ROOT/scripts/provision_incident_control_plane.py"
 ROLE_MIGRATION="$REPO_ROOT/scripts/migrate_2026-08-14_incident_responder_role.sql"
 ROLE_INTEGRATION_TEST="$REPO_ROOT/scripts/test_incident_responder_role_migration.py"
+# Historical migration only: Buzz intake code was removed in #2121, the applied
+# migration stays in history (no revoke migration is part of that change).
 BUZZ_MIGRATION="$REPO_ROOT/scripts/migrate_2026-08-14_incident_responder_buzz_intake.sql"
-BUZZ_INTEGRATION_TEST="$REPO_ROOT/scripts/test_incident_responder_buzz_intake_migration.py"
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 ok() { printf '  ✓ %s\n' "$*"; }
 
-[[ -f "$SERVICE" && -f "$TIMER" && -f "$FAILURE_HANDLER" && -f "$CONSUMER" && -f "$CONTROL_PLANE" && -f "$PROVISIONER" ]] || fail "responder units, control plane, provisioning helper, and Buzz consumer must live in the deploy plane"
+[[ -f "$SERVICE" && -f "$TIMER" && -f "$FAILURE_HANDLER" && -f "$CONTROL_PLANE" && -f "$PROVISIONER" ]] || fail "responder units, control plane, and provisioning helper must live in the deploy plane"
+for retired in "$REPO_ROOT/scripts/incident_buzz_consumer.py" "$REPO_ROOT/scripts/incident_buzz_intake.py"; do
+    [[ ! -e "$retired" ]] || fail "$(basename "$retired") was removed with Buzz (#2121) and must not return"
+done
 grep -Fqx '# #1614 active discovery monitoring-only control plane; no remediation is executed.' "$SERVICE" || fail "service comment must identify the active discovery monitoring-only control plane"
 grep -Fqx "# #1584 active discovery responder's install-only, non-recursive failure handler; notification-only with no remediation." "$FAILURE_HANDLER" || fail "failure handler comment must identify the active discovery install-only non-recursive handler"
 [[ "$(stat -c '%a' "$REPO_ROOT/scripts/incident_responder_service.py")" == "755" ]] || fail "runner must be executable (0755)"
-[[ "$(stat -c '%a' "$CONSUMER")" == "755" ]] || fail "Buzz consumer must be executable (0755)"
 [[ "$(stat -c '%a' "$0")" == "755" ]] || fail "deploy harness must be executable (0755)"
 [[ "$(stat -c '%a' "$SMOKE_AUDIT")" == "755" ]] || fail "smoke audit must remain executable (0755)"
-[[ -f "$ROLE_MIGRATION" && -f "$ROLE_INTEGRATION_TEST" && -f "$BUZZ_MIGRATION" && -f "$BUZZ_INTEGRATION_TEST" ]] || fail "responder migrations and owned integration tests are required"
-for non_executable in "$SERVICE" "$TIMER" "$FAILURE_HANDLER" "$MANIFEST" "$CONTROL_PLANE" "$PROVISIONER" "$REPO_ROOT/scripts/__tests__/test_incident_responder_service.py" "$REPO_ROOT/scripts/__tests__/test_incident_buzz_consumer.py" "$REPO_ROOT/scripts/__tests__/test_incident_control_plane.py" "$REPO_ROOT/scripts/__tests__/test_incident_control_plane_provision.py" "$ROLE_MIGRATION" "$ROLE_INTEGRATION_TEST" "$BUZZ_MIGRATION" "$BUZZ_INTEGRATION_TEST"; do
+[[ -f "$ROLE_MIGRATION" && -f "$ROLE_INTEGRATION_TEST" && -f "$BUZZ_MIGRATION" ]] || fail "responder migrations and owned integration tests are required"
+for non_executable in "$SERVICE" "$TIMER" "$FAILURE_HANDLER" "$MANIFEST" "$CONTROL_PLANE" "$PROVISIONER" "$REPO_ROOT/scripts/__tests__/test_incident_responder_service.py" "$REPO_ROOT/scripts/__tests__/test_incident_control_plane.py" "$REPO_ROOT/scripts/__tests__/test_incident_control_plane_provision.py" "$ROLE_MIGRATION" "$ROLE_INTEGRATION_TEST" "$BUZZ_MIGRATION"; do
     [[ "$(stat -c '%a' "$non_executable")" == "644" ]] || fail "$(basename "$non_executable") must be non-executable (0644)"
 done
 timer_reason='#1614 monitoring-only responder/control plane: trusted intake, containment, leases; no remediation authority'
@@ -57,7 +59,7 @@ if grep -q 'engine/.env' "$SERVICE"; then
 fi
 grep -Fqx 'Environment=RALPH_RESPONDER_OWNER_ID=ralph-responder' "$SERVICE" || fail "service must declare exact responder identity"
 if grep -q '^Environment=RALPH_RESPONDER_BUZZ_ENV=' "$SERVICE"; then
-    fail "service must not enable Buzz intake (retired, issue #1747)"
+    fail "service must not reference Buzz intake (retired #1747, removed #2121)"
 fi
 grep -Fqx 'Environment=RALPH_INCIDENT_CONTROL_ENV=%h/live/ralph-trades-v3/engine/.incident-control-plane.env' "$SERVICE" || fail "service must require the dedicated mode-0600 control-plane config"
 grep -Fqx 'Environment=RALPH_RESPONDER_PROVIDER_STATE_FILE=%h/live/ralph-trades-v3/engine/.incident-responder-provider-state' "$SERVICE" || fail "service must read a host-local provider-state file each cycle"

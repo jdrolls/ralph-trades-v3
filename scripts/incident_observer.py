@@ -112,10 +112,6 @@ class PostgreSQLAdapter(IncidentStore, Protocol):
     """PostgreSQL persistence capability for the incident lifecycle."""
 
 
-class BuzzAdapter(Protocol):
-    def publish(self, message: str) -> None: ...
-
-
 class SSHServiceAdapter(Protocol):
     def run_service_command(self, host: str, command: str) -> str: ...
 
@@ -158,7 +154,6 @@ class ScenarioAdapters:
     """Highest-level seam; runner receives all capabilities but uses only store."""
 
     incident_store: PostgreSQLAdapter
-    buzz: BuzzAdapter
     ssh_services: SSHServiceAdapter
     broker: BrokerAdapter
     windows: WindowsAdapter
@@ -524,7 +519,6 @@ def _db_connect() -> Any:
 def _forbidden_adapters(store: IncidentStore) -> ScenarioAdapters:
     return ScenarioAdapters(
         incident_store=store,
-        buzz=ForbiddenOperationalAdapter("buzz"),
         ssh_services=ForbiddenOperationalAdapter("ssh_services"),
         broker=ForbiddenOperationalAdapter("broker"),
         windows=ForbiddenOperationalAdapter("windows"),

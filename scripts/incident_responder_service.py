@@ -13,14 +13,8 @@ import os
 import stat
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
-from incident_buzz_consumer import (
-    BuzzConsumerReport,
-    consume_trusted_buzz,
-    load_responder_buzz_config,
-)
 from incident_control_plane import (
     ControlPlaneConfigurationError,
     ControlPlaneStateError,
@@ -33,7 +27,6 @@ from incident_lease import (
     MIN_TTL_SECONDS,
     IncidentLeaseCoordinator,
 )
-from incident_observer import AlertFire, MonitoringOnlyRunner, PostgresIncidentStore, _forbidden_adapters
 from incident_remediation import Disposition, RemediationRequest, RemediationProposal, dispatch_remediation
 from incident_responder import MonitoringOnlyResponderCoordinator, ResponderCycleEvidence, ResponderCycleRequest
 
@@ -177,41 +170,6 @@ def _responder_db_connect() -> Any:
     )
 
 
-def lookup_durable_fire(connection_factory: Callable[[], Any], alert_event_id: str) -> AlertFire | None:
-    """Read exactly one pre-existing durable fire without accepting prose input."""
-    sql = "SELECT id, fired_at, payload FROM alert_fires WHERE payload->>'alert_event_id' = %s ORDER BY id ASC LIMIT 2"
-    with connection_factory() as conn:
-        with conn.cursor() as cur:
-            cur.execute(sql, (alert_event_id,))
-            rows = cur.fetchall()
-    if len(rows) > 1:
-        raise ResponderServiceShapeError("durable alert event identity is ambiguous")
-    if not rows:
-        return None
-    row = tuple(rows[0])
-    if len(row) != 3 or type(row[0]) is not int:
-        raise ResponderServiceShapeError("durable alert fire has invalid shape")
-    return AlertFire(row[0], row[1], row[2])
-
-
-def consume_buzz(connection_factory: Callable[[], Any]) -> BuzzConsumerReport:
-    """Consume trusted Buzz through the existing immediate-intake seam.
-
-    A ``None`` config means Buzz intake is retired on this host; the cycle
-    records the disabled state and keeps its database work live.
-    """
-    config = load_responder_buzz_config()
-    if config is None:
-        return BuzzConsumerReport(state="disabled")
-    store = PostgresIncidentStore(connection_factory)
-    runner = MonitoringOnlyRunner(_forbidden_adapters(store))
-    return consume_trusted_buzz(
-        config,
-        lookup_fire=lambda alert_event_id: lookup_durable_fire(connection_factory, alert_event_id),
-        intake_immediately=runner.intake_immediately,
-    )
-
-
 def collect_candidates(connection_factory: Callable[[], Any], limit: int) -> list[Candidate]:
     """Read the bounded latest-attempt candidate set without reshaping it."""
     with connection_factory() as conn:
@@ -249,23 +207,6 @@ def reconstruct_proposal(candidate: Candidate) -> RemediationProposal:
     if _canonical_json(details) != _canonical_json(result.as_details()):
         raise ResponderServiceShapeError("persisted proposal is not canonical")
     return result.proposal
-
-
-def _evidence_payload(evidence: list[ResponderCycleEvidence], buzz: BuzzConsumerReport) -> dict[str, Any]:
-    return {
-        "activation_mode": ACTIVATION_MODE,
-        "buzz": {
-            "accepted_count": buzz.accepted_count,
-            "events_seen": buzz.events_seen,
-            "pages": buzz.pages,
-            "rejected_count": buzz.rejected_count,
-            "would_execute": False,
-        },
-        "count": len(evidence),
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "would_execute": False,
-        "cycles": [item.as_dict() for item in evidence],
-    }
 
 
 def run(
@@ -351,15 +292,11 @@ def main(
         ttl_seconds = int(args.ttl_seconds)
         factory = connection_factory if connection_factory is not None else _responder_db_connect
         control_config = load_control_plane_config()
-        buzz_config = load_responder_buzz_config()
         evidence = MonitoringControlPlane(factory, control_config).run(
-            buzz_config=buzz_config,
-            consume_buzz=consume_buzz,
             run_responder=run,
             limit=limit,
             ttl_seconds=ttl_seconds,
             provider_available=_provider_available_from_environment(),
-            now=lambda: datetime.now(timezone.utc).timestamp(),
         )
         print(render_evidence(evidence))
         return 0

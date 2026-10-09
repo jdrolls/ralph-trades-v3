@@ -236,7 +236,7 @@ def test_missing_or_malformed_explicit_mention_is_denied_before_lease(mutate):
     "g" * 64,
     "é" * 64,
 ])
-def test_noncanonical_buzz_event_pubkeys_are_denied_before_lease(event_field, bad_pubkey):
+def test_noncanonical_event_pubkeys_are_denied_before_lease(event_field, bad_pubkey):
     incident_id, proposal = proposal_for_event()
     lease = RecordingLeaseCapability()
     evidence = coordinate(
@@ -258,7 +258,7 @@ def test_noncanonical_buzz_event_pubkeys_are_denied_before_lease(event_field, ba
     "g" * 64,
     "é" * 64,
 ])
-def test_noncanonical_trusted_buzz_pubkeys_are_denied_before_lease(trusted_field, bad_pubkey):
+def test_noncanonical_trusted_pubkeys_are_denied_before_lease(trusted_field, bad_pubkey):
     lease = RecordingLeaseCapability()
     evidence = coordinate(lease, valid_request(**{trusted_field: bad_pubkey}))
 
