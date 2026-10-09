@@ -42,6 +42,11 @@ from src.live.signal_evidence import (
 )
 from src.live.execution_ledger import ShadowExecutionLedger
 from src.live._containment_audit import ContainmentAudit
+from src.live.execution_contract import (
+    loaded_view_from_strategy,
+    recording_enabled as execution_contract_recording_enabled,
+    schedule_contract_recording,
+)
 from src.live._loop_timing import LoopTiming
 from src.live.copy_episode import (
     INCIDENT_STATES as COPY_EPISODE_INCIDENT_STATES,
@@ -3594,6 +3599,9 @@ class StrategyExecutor:
 
         log.info("strategies_loaded: count=%d", len(self.strategies))
         self._persist_runtime_acknowledgements()
+        # #1901: append-only frozen execution contract evidence. Scheduled off
+        # the event loop on a dedicated thread; never gates or alters trading.
+        self._schedule_execution_contract_recording()
 
         # #708: exit-fill attribution collision guard. `_lookup_broker_exit_fill_price`
         # matches nt_executions rows by account + base-instrument + close-side + time,
@@ -3879,6 +3887,49 @@ class StrategyExecutor:
                 "runtime_strategy_acknowledgement_failed: loaded=%d error=%s",
                 len(self.strategies), type(exc).__name__,
             )
+
+    def _schedule_execution_contract_recording(self) -> None:
+        """#1901: record each loaded seat's frozen execution contract.
+
+        The executable view is captured HERE, synchronously, from the exact
+        in-memory LiveStrategy objects just loaded; only that frozen snapshot is
+        handed to the background writer (its own NullPool connection on a
+        dedicated thread). Evidence only: never gates or alters trading, never
+        raises, and tolerates partially constructed executors.
+        """
+        try:
+            # Disabled means zero work on the event loop: no snapshot capture.
+            if not execution_contract_recording_enabled():
+                return
+            strategies = list(getattr(self, "strategies", None) or [])
+            if not strategies:
+                return
+            broker = getattr(self, "broker", "crosstrade") or "crosstrade"
+            try:
+                from src.config import get_settings as _gs
+                buffer_ticks = max(0, int(_gs().ralph_crosstrade_limit_buffer_ticks))
+            except Exception:  # noqa: BLE001 - mirrors _execute_crosstrade fallback
+                buffer_ticks = 4
+            views = []
+            for strat in strategies:
+                try:
+                    order_format = (
+                        self._resolve_crosstrade_order_format(strat)
+                        if broker == "crosstrade" else "atomic"
+                    )
+                    views.append(loaded_view_from_strategy(
+                        strat, broker=broker, order_format=order_format,
+                        limit_buffer_ticks=buffer_ticks,
+                    ))
+                except Exception as exc:  # noqa: BLE001
+                    log.warning(
+                        "execution_contract_snapshot_failed: strategy_id=%s error=%s",
+                        getattr(strat, "id", "?"), type(exc).__name__,
+                    )
+            if views:
+                schedule_contract_recording(views)
+        except Exception as exc:  # noqa: BLE001 - evidence write only
+            log.warning("execution_contract_schedule_failed: error=%s", type(exc).__name__)
 
     async def _maybe_reload_strategies(self) -> None:
         """Check if enabled strategies changed in DB and reload if needed."""
