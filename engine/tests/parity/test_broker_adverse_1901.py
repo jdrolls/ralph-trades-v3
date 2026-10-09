@@ -58,7 +58,7 @@ async def test_real_reconciler_reproduces_the_healthy_replay(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-async def _late_ack(monkeypatch, caplog, delay):
+async def _late_ack(monkeypatch, caplog, delay, settings_env=None):
     bt0, _r, _d = await replay(_mr_case(), monkeypatch)
     victim = bt0[2]
     decision = victim.entry_bar - ONE_MIN
@@ -71,16 +71,19 @@ async def _late_ack(monkeypatch, caplog, delay):
                        live.strategy.current_position)
 
     caplog.set_level(logging.INFO, logger="src.live.executor")
-    bt, result, diffs, live = await replay_live(_mr_case(), monkeypatch, on_step=_hook, real_reconcile=True)
+    case = _mr_case(settings_env=settings_env or {})
+    bt, result, diffs, live = await replay_live(case, monkeypatch, on_step=_hook, real_reconcile=True)
     assert live.store.unexpected == [], live.store.unexpected[:3]
     return victim, decision, seen, bt, result, diffs, live
 
 
 @pytest.mark.asyncio
 async def test_late_ack_holds_the_seat_without_a_duplicate_and_is_reconciled_when_it_lands(monkeypatch, caplog):
-    victim, decision, seen, _bt, result, diffs, _live = await _late_ack(monkeypatch, caplog, 3)
+    """Fill 2 bars late: the native execution is 119 s after the live_orders row,
+    inside production's 120 s order/fill identity window, so it is bookable."""
+    victim, decision, seen, _bt, result, diffs, _live = await _late_ack(monkeypatch, caplog, 2)
     late = next(t for t in result.trades if t.technical == "late_ack")
-    assert late.entry_bar == victim.entry_bar + 3 * ONE_MIN
+    assert late.entry_bar == victim.entry_bar + 2 * ONE_MIN
     # No duplicate entry while the first webhook was unacknowledged.
     assert len(_places(result, since=decision, until=late.exit_bar)) == 1
     # Production holds the seat: the pre-send unconfirmed-entry quarantine is
@@ -98,8 +101,48 @@ async def test_late_ack_holds_the_seat_without_a_duplicate_and_is_reconciled_whe
     # Technical, not a strategy match or a strategy diff.
     strategy_diffs, technical_diffs = H.split_diffs(diffs, result)
     assert strategy_diffs == [], strategy_diffs[:6]
-    assert f"MISSING_LIVE entry_bar={victim.entry_bar}" in technical_diffs[0]
-    assert any(d.startswith(f"EXTRA_LIVE entry_bar={late.entry_bar}") for d in technical_diffs)
+    assert technical_diffs == [d for d in diffs if f"entry_bar={victim.entry_bar}" in d
+                               or f"entry_bar={late.entry_bar}" in d] and len(technical_diffs) == 2
+    # The observed hold is exactly webhook → booked fill.
+    assert H.containment_intervals(result) == [(decision, late.entry_bar)]
+
+
+@pytest.mark.asyncio
+async def test_fill_outside_the_120s_identity_window_is_never_booked_and_stays_contained(monkeypatch, caplog):
+    """Fill 3 bars late (179 s after the live_orders row): production's
+    ``_lookup_bound_entry_fills`` answers ``live_order_identity_mismatch``, so the
+    real exposure is never attributed to the order. The seat stays quarantined,
+    reconcile pages the unledgered broker position without closing it, and NT's
+    own bracket closes it — all technical, nothing counted as a strategy trade."""
+    victim, decision, _seen, _bt, result, diffs, live = await _late_ack(monkeypatch, caplog, 3)
+    assert "live_order_identity_mismatch" in caplog.text
+    assert "entry_fill_identity_unresolved" in caplog.text
+    assert len(_places(result, since=decision)) == 1
+    assert not [t for t in result.trades if t.entry_bar >= victim.entry_bar]
+    assert live.store.orphan_quarantined_at is not None and len(live.ex._pending_orders) == 1
+    assert "reconcile_orphan_flatten_suppressed_unresolved_quarantine" in caplog.text
+    assert any(p["kind"] == "reconcile_mismatch" for p in result.recorder.pages)
+    assert [o for o in result.orders if o.command != "place"] == [], "no automatic close"
+    assert any(e["kind"] == "unbooked_broker_exit" for e in result.technical)
+    strategy_diffs, technical_diffs = H.split_diffs(diffs, result)
+    assert strategy_diffs == [], strategy_diffs[:6]
+    assert technical_diffs and all(d.startswith("MISSING_LIVE") for d in technical_diffs)
+
+
+@pytest.mark.asyncio
+async def test_sol_probe_mechanics_differences_are_never_excused_by_a_containment(monkeypatch, caplog):
+    """Sol r1 probe: a late acknowledgement must not launder later (or concurrent)
+    order-type differences. Under the #750 limit-format override every trade has
+    a market→limit mismatch; all of them stay strategy diffs."""
+    victim, _decision, _seen, _bt, result, diffs, _live = await _late_ack(
+        monkeypatch, caplog, 2, settings_env=LIMIT_AB)
+    strategy_diffs, technical_diffs = H.split_diffs(diffs, result)
+    mechanics = [d for d in diffs if d.startswith("MISMATCH") and _mismatch_names([d]) & H.MECHANICS_FIELDS]
+    assert mechanics, "fixture must carry order-type differences"
+    assert all(d in strategy_diffs for d in mechanics)
+    assert not [d for d in technical_diffs if d.startswith("MISMATCH")]
+    # Only the affected trip (missed backtest entry + the late live entry) is technical.
+    assert {H._diff_entry_bar(d) for d in technical_diffs} == {victim.entry_bar, victim.entry_bar + 2 * ONE_MIN}
 
 
 @pytest.mark.asyncio
@@ -236,9 +279,14 @@ async def test_oco_over_fill_observed_reversed_is_paged_and_never_a_strategy_exi
     assert trip.exit_reason == "OPEN", "the over-filled trip must not be booked as a strategy exit"
     assert len(_places(result, since=target.entry_bar + ONE_MIN)) == 0
     assert [o for o in result.orders if o.command != "place"] == []
+    assert trip.technical == "oco_over_fill"
     strategy_diffs, technical_diffs = H.split_diffs(diffs, result)
-    assert strategy_diffs == [], strategy_diffs[:6]
-    assert any(f"entry_bar={target.entry_bar}" in d for d in technical_diffs)
+    # The over-filled trip's exit differences are technical. Production did NOT
+    # contain the seat (no quarantine — D8), so any backtest entry it misses
+    # afterwards stays a visible strategy diff instead of being excused.
+    assert technical_diffs and all(f"entry_bar={target.entry_bar}" in d for d in technical_diffs)
+    assert not [h for h in H.containment_intervals(result) if h[1] > target.entry_bar]
+    assert all(d.startswith("MISSING_LIVE") for d in strategy_diffs), strategy_diffs[:6]
 
 
 # ---------------------------------------------------------------------------
@@ -295,3 +343,61 @@ async def test_marketable_limit_ab_entry_is_detected_as_an_order_type_difference
     assert _mismatch_names(diffs) == {"order_type", "limit_price"}, diffs[:6]
     assert not [d for d in diffs if not d.startswith("MISMATCH")]
     assert len([d for d in diffs if " order_type:" in d]) == len(result.trades)
+
+
+
+# ---------------------------------------------------------------------------
+# Native identity: the REAL _lookup_bound_entry_fills rejects foreign evidence
+# ---------------------------------------------------------------------------
+
+
+def _identity_fixture(monkeypatch, **native):
+    import contextlib
+    from datetime import datetime
+
+    import src.live.executor as ex_mod
+
+    store = H.SeatStore(seat_id=1901, strategy_type="mr", instrument_id="NQ.v.0", params={})
+    clock = H.ReplayClock(pd.Timestamp("2026-10-06 12:00:00"))
+    broker = H.FakeNinjaTrader(tick_size=0.25, fill_model=H.declared_fill_model("NQ"), clock=clock)
+    ex = H.build_executor(monkeypatch, store=store, feed=H.FakeFeed({}), broker=broker,
+                          recorder=H.LiveRecorder(), real_reconcile=True)
+    db = H.FakeDB(store)
+
+    @contextlib.contextmanager
+    def _get_db():
+        yield db
+
+    monkeypatch.setattr(ex_mod, "get_db", _get_db)
+    created = datetime(2026, 10, 6, 12, 0, 2)
+    store.live_orders[7] = {"id": 7, "live_strategy_id": 1901, "contract_symbol": "NQ.v.0", "action": "Buy",
+                            "quantity": 1, "effective_account": "SimRalph-Parity", "created_at": created,
+                            "broker_seq": 1, "status": "Sent"}
+    nf = {"bar": pd.Timestamp("2026-10-06 12:01"), "price": 20000.0, "qty": 1, "side": 1,
+          "nt_time": datetime(2026, 10, 6, 12, 0, 3), "instrument": "NQ 12-26", "account": "SimRalph-Parity"}
+    nf.update(native)
+    broker.native_fills[1] = nf
+    return ex, store
+
+
+@pytest.mark.parametrize("call, native, status", [
+    ({}, {}, "matched"),
+    ({}, {"account": "SimRalph-Other"}, "live_order_identity_mismatch"),  # execution on a foreign account
+    ({}, {"instrument": "ES 12-26"}, "live_order_identity_mismatch"),     # wrong contract root
+    ({}, {"side": -1}, "live_order_identity_mismatch"),                   # wrong side/action
+    ({"action": "Sell"}, {}, "live_order_identity_mismatch"),             # caller action ≠ order action
+    ({"expected_quantity": 2}, {}, "live_order_identity_mismatch"),       # quantity ≠ submitted order
+    ({}, {"qty": 2}, "incomplete_quantity"),                              # native qty ≠ order qty
+    ({"expected_strategy_id": 1902}, {}, "unmatched"),                    # another seat's order
+    ({"account": "SimRalph-Other"}, {}, "live_order_identity_mismatch"),  # caller account ≠ order account
+    ({}, {"nt_time": __import__("datetime").datetime(2026, 10, 6, 12, 3, 1)}, "live_order_identity_mismatch"),
+])
+def test_real_native_identity_rejects_foreign_evidence(monkeypatch, call, native, status):
+    """Sol r1: the replay's native evidence goes through production's own
+    account / contract / side / quantity / strategy / 120 s-window predicates."""
+    ex, _store = _identity_fixture(monkeypatch, **native)
+    args = {"order_db_id": 7, "account": "SimRalph-Parity", "base_symbol": "NQ", "action": "Buy",
+            "expected_quantity": 1, "expected_strategy_id": 1901}
+    args.update(call)
+    got = ex._lookup_bound_entry_fills(**args)
+    assert got["status"] == status, got

@@ -1230,6 +1230,7 @@ class ReplayResult:
     executor: Any
     strategy: Any
     technical: list = field(default_factory=list)   # technical faults (never strategy trades)
+    holds: list = field(default_factory=list)       # (label, seat held by quarantine) per tick
 
 
 class LiveReplay:
@@ -1261,6 +1262,7 @@ class LiveReplay:
         self.real_reconcile = real_reconcile
         self.technical: list[dict] = []
         self._last_reconcile: Optional[pd.Timestamp] = None
+        self.holds: list[tuple[pd.Timestamp, bool]] = []
 
     async def start(self, at_label: pd.Timestamp) -> None:
         """(Re)start an executor process with bars visible through ``at_label``."""
@@ -1333,6 +1335,7 @@ class LiveReplay:
         if outcome.signal is not None:
             self._last_signal_bar = pd.Timestamp(outcome.signal.get("_bar_time"))
         self.ticks.append((label, outcome))
+        self.holds.append((label, self.strategy.orphan_quarantined_at is not None))
         return outcome
 
     async def _step_fills_real(self, label: pd.Timestamp, bar) -> None:
@@ -1353,7 +1356,11 @@ class LiveReplay:
         await self._real_fill_pass(label)
         for fill in self.broker.process_brackets(label, bar):
             if fill["kind"] == "reversal":
-                continue  # not flat: the real reconciler owns what happens next
+                # Not flat: the real reconciler owns what happens next. The trip
+                # it hit is the affected trade of this fault.
+                if self._open is not None:
+                    self._open.technical = "oco_over_fill"
+                continue
             await self._book(fill, label)
 
     async def _real_fill_pass(self, label: pd.Timestamp) -> None:
@@ -1514,7 +1521,7 @@ class LiveReplay:
                               "order_db_id": p.get("order_db_id")})
         return ReplayResult(trades, list(self.broker.orders), list(self.ticks),
                             list(self.broker.events), self.recorder, self.ex, self.strategy,
-                            technical=technical)
+                            technical=technical, holds=list(self.holds))
 
 
 def _configure_settings(monkeypatch, env: dict) -> None:
@@ -1630,44 +1637,59 @@ def _diff_entry_bar(d: str) -> Optional[pd.Timestamp]:
     return pd.Timestamp(" ".join(d.split("entry_bar=")[1].split(" ")[:2]))
 
 
-def _session_day_end(ts: pd.Timestamp) -> pd.Timestamp:
-    """17:00 ET of the CME session day containing ``ts`` (tz-naive UTC)."""
-    et = pd.Timestamp(ts).tz_localize(UTC).tz_convert(ET)
-    day = et.normalize() + (pd.Timedelta(days=1) if et.hour >= 17 else pd.Timedelta(0))
-    return (day + pd.Timedelta(hours=17)).tz_convert(UTC).tz_localize(None)
+# Order mechanics are compared on every trade and are NEVER excused by a fault.
+MECHANICS_FIELDS = {"order_type", "limit_price", "sl_order_type", "tp_order_type",
+                    "entry_price", "sl_price", "tp_price"}
 
 
-def technical_windows(result: "ReplayResult") -> list[tuple[pd.Timestamp, pd.Timestamp, str]]:
-    """Intervals during which the seat's trades are attributable to a technical fault.
+def containment_intervals(result: "ReplayResult") -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+    """OBSERVED holds: from the first tick production had the seat quarantined
+    (``orphan_quarantined_at`` set by the real unconfirmed-entry / orphan gate)
+    to the first tick it was released, or the end of the replay.
 
-    A window opens at the backtest entry bar the faulted order was meant to
-    fill (or the fault bar). Faults production contains by quarantining the
-    seat (unresolved entry, restart with an unresolved entry, OCO over-fill
-    orphan) are open-ended: the seat stays held until an operator acts.
-    A late acknowledgement that production DID reconcile closes at the end of
-    that session day: the displaced trip shifts the seat's exit schedule and so
-    its later entries (flat gate, #2173 exit-bar guard) — path dependence that
-    the session close (forced flat on both sides) resets. The following session
-    day must then match the backtest exactly.
-    """
-    last = result.ticks[-1][0] if result.ticks else pd.Timestamp.max
-    out = []
-    for ev in result.technical:
-        start = pd.Timestamp(ev.get("decision_entry_bar") or ev["at"]).floor("min")
-        end = last
-        if ev["kind"] == "late_ack_booked":
-            end = min(last, _session_day_end(start))
-        out.append((start, end, ev["kind"]))
-    return out
+    Every healthy entry is held between its webhook and its booked fill; such a
+    hold is released by booking an untagged live trade and never qualifies. A
+    hold qualifies only when a recorded technical fault happened at or before
+    its end and it was not released by an ordinary booking."""
+    faults = [pd.Timestamp(ev.get("decision_entry_bar") or ev["at"]).floor("min") for ev in result.technical]
+    spans, start, prev = [], None, None
+    for lbl, held in result.holds:
+        if held and start is None:
+            start = lbl
+        if not held and start is not None:
+            spans.append((start, lbl))
+            start = None
+        prev = lbl
+    if start is not None:
+        spans.append((start, prev))
+    healthy_release = {t.entry_bar for t in result.trades if not t.technical}
+    return [(a, b) for a, b in spans if b not in healthy_release and any(f <= b for f in faults)]
 
 
 def split_diffs(diffs: list[str], result: "ReplayResult") -> tuple[list[str], list[str]]:
-    """(strategy_diffs, technical_diffs): a diff whose entry bar falls inside a
-    technical window is attributed to that fault, never to the strategy."""
-    windows = technical_windows(result)
+    """(strategy_diffs, technical_diffs).
+
+    A diff is technical only when it belongs to the AFFECTED trade:
+      * MISSING_LIVE for a backtest entry inside an observed containment hold
+        (the seat could not trade because production held it);
+      * EXTRA_LIVE / non-mechanics MISMATCH of a live trip the harness tagged
+        with a technical fault (late-acknowledged or over-filled trip).
+    Mechanics differences (order type, limit price, bracket leg types, entry /
+    bracket prices) and anything outside a hold stay strategy diffs.
+    """
+    holds = containment_intervals(result)
+    tagged = {t.entry_bar for t in result.trades if t.technical}
     strategy, technical = [], []
     for d in diffs:
         bar = _diff_entry_bar(d)
-        hit = bar is not None and any(a <= bar <= b for a, b, _k in windows)
+        kind = d.split(" ")[0]
+        field_name = d.split(" ")[3].rstrip(":") if kind == "MISMATCH" else None
+        if kind == "MISSING_LIVE":
+            hit = bar is not None and any(a <= bar <= b for a, b in holds)
+        elif kind == "EXTRA_LIVE":
+            hit = bar in tagged
+        else:
+            hit = bar in tagged and field_name not in MECHANICS_FIELDS
         (technical if hit else strategy).append(d)
     return strategy, technical
+

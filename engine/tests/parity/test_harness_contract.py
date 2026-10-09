@@ -168,6 +168,7 @@ REAL_RECONCILE_UNSTUBBED = (
     "_quarantine_orphan", "_reconcile_positions", "_create_position", "_preflight_ct_entry_booking",
     "_pending_entry_open_position_match", "_resolve_entry_fill_price", "_lookup_broker_fill_time",
     "_try_nt_entry_only_recovery", "_try_nt_execution_recovery", "_close_position",
+    "_lookup_bound_entry_fills",
 )
 
 
