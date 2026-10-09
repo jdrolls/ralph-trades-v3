@@ -634,6 +634,45 @@ _POST_SESSION_FLATTEN_ALERT_AFTER = 3
 # one-minute session-flatten window.  It is observational work, so defer it;
 # the next tick owns the risk-reducing flatten attempt.
 _SESSION_FLATTEN_RECONCILE_GUARD_MINUTES = 1
+
+# #2134: restart-orphaned native-rejection quarantine sweep. The #2113 release
+# costs two strict CrossTrade reads per attempt, so bound the attempts per pass
+# and back a seat off after any attempt that did not release.
+_NATIVE_REJECTION_SWEEP_INTERVAL_S = 60.0
+_NATIVE_REJECTION_SWEEP_MAX_ATTEMPTS = 2
+_NATIVE_REJECTION_SWEEP_BACKOFF_S = 600.0
+_NATIVE_REJECTION_SWEEP_STATEMENT_TIMEOUT = "2s"
+_NATIVE_REJECTION_SWEEP_LOCK_TIMEOUT = "250ms"
+# #2134 review: every synchronous DB stage of the #2113 release (identity +
+# evidence, late-evidence recheck, quarantine clear) runs off the event loop
+# under these bounds; a timeout fails closed (quarantine retained).
+_NATIVE_REJECTION_RELEASE_STATEMENT_TIMEOUT = PRE_SEND_STATEMENT_TIMEOUT
+_NATIVE_REJECTION_RELEASE_LOCK_TIMEOUT = PRE_SEND_LOCK_TIMEOUT
+# #2134 round 4: monotonic gate re-assert rewrites while the runtime gate moves
+# under it; past this many rounds the item is queued for the sweep retry.
+_ORPHAN_GATE_REASSERT_MAX_ROUNDS = 3
+
+
+class _OrphanGateHold:
+    """#2134: idempotent holder for a per-seat orphan-gate lock.
+
+    Lets ``_send_order_now`` release the lock right before the HTTP send while
+    a ``finally`` guarantees it is never leaked on an early return/exception.
+    """
+
+    def __init__(self, lock: "asyncio.Lock"):
+        self._lock = lock
+        self._held = False
+
+    async def acquire(self) -> None:
+        if not self._held:
+            await self._lock.acquire()
+            self._held = True
+
+    def release(self) -> None:
+        if self._held:
+            self._held = False
+            self._lock.release()
 # Emergency close webhooks are bounded so a large fleet is not serially delayed
 # past the session deadline while still avoiding an unbounded broker burst.
 # #2106: the cap gates only the PRE-SEND phase (gates, preflight, the
@@ -6921,94 +6960,30 @@ class StrategyExecutor:
         async def _unwind_pre_send_quarantine(reason: str) -> None:
             if _quarantine_acquired_at is None or _crosstrade_send_started:
                 return
-            await asyncio.to_thread(
+            # #2134: a cancel must not drop the seat's gate lock while this
+            # unwind can still commit; wait for it, then propagate.
+            _r, error, cancel = await StrategyExecutor._offload_through_cancel(
                 self._unwind_unconfirmed_entry_quarantine, strategy, _quarantine_acquired_at, reason,
             )
+            if cancel is not None:
+                raise cancel
+            if error is not None:
+                raise error
 
-        for attempt in range(1, 3):
-            _order_format_used = None
-            # #1943: do not create an unresolved-entry quarantine for a row that
-            # is already disabled or ineligible.  The shared DB function is
-            # re-read again immediately before the broker call below because a
-            # disable/revoke may race this preparation work.
-            if self._entry_authorization_required(strategy):
-                entry_allowed, authorization_revision = self._entry_eligibility_snapshot(
-                    strategy.id, strategy.configuration_fingerprint
-                )
-            else:
-                entry_allowed, authorization_revision = True, getattr(strategy, "authorization_revision", 0)
-            if not entry_allowed:
-                log.warning(
-                    "entry_dispatch_suppressed: strategy_id=%d reason=authorization_gate",
-                    strategy.id,
-                )
-                return
-            expected_revision = getattr(strategy, "authorization_revision", 0)
-            if authorization_revision != expected_revision:
-                log.warning(
-                    "entry_dispatch_suppressed: strategy_id=%d "
-                    "reason=authorization_revision_changed loaded=%s current=%s",
-                    strategy.id, expected_revision, authorization_revision,
-                )
-                return
-            if authorization_revision is not None:
-                strategy.authorization_revision = authorization_revision
-            if self.broker == "crosstrade":
-                # #2134: a stale/unregistered dispatcher lease would refuse the
-                # reservation below. Check it BEFORE claiming the quarantine so
-                # a lease outage never strands a flat seat quarantined.
-                if not self._dispatcher_lease_fresh():
-                    log.critical(
-                        "ct_entry_dispatch_blocked_dispatcher_lease: strategy_id=%d instrument=%s",
-                        strategy.id, instrument,
-                    )
-                    await _unwind_pre_send_quarantine("dispatcher_lease_stale")
-                    return
-                # Persist the entry gate BEFORE the fire-and-forget webhook.
-                # A process crash after an accepted send must restart into a
-                # quarantined seat rather than treat the broker outcome as flat.
-                quarantine_preexisting = strategy.orphan_quarantined_at is not None
-                if not await asyncio.to_thread(self._quarantine_unconfirmed_entry, strategy, instrument, 0):
-                    log.critical(
-                        "ct_entry_dispatch_blocked_unpersisted_gate: strategy_id=%d instrument=%s",
-                        strategy.id, instrument,
-                    )
-                    await _unwind_pre_send_quarantine("quarantine_gate_unpersisted")
-                    return
-                if not quarantine_preexisting and _quarantine_acquired_at is None:
-                    _quarantine_acquired_at = strategy.orphan_quarantined_at
-                _order_format_used = self._resolve_crosstrade_order_format(strategy)
-                if _order_format_used == "limit" and not self._crosstrade_limit_eligible(
-                    _dispatch_tp_ticks, _dispatch_sl_ticks, entry_price, getattr(strategy, "tick_size", None),
-                ):
-                    _order_format_used = "atomic"
-
-                # #1660 Phase 1 shadow-only evidence. This schedules a bounded
-                # writer immediately before normal ENTRY dispatch, but never awaits
-                # it or treats it as durable-before-send. The Phase 0 FK anchors the
-                # actual DB insert to existing post-dispatch live_orders persistence.
-                if shadow_intent is None:
-                    try:
-                        execution_ledger = self._shadow_execution_ledger()
-                        shadow_intent = execution_ledger.begin_intent(
-                            source_account=str(getattr(strategy, "broker_account_name", "") or ""),
-                            canonical_contract=instrument,
-                            requested_action=action,
-                            requested_quantity=quantity,
-                        )
-                        # #1659 uses this immutable local ID to join settled
-                        # source/follower observations without claiming it is a
-                        # NinjaTrader-native order identifier.
-                        strategy.current_execution_intent_id = str(shadow_intent.id)
-                    except Exception as exc:
-                        log.warning(
-                            "execution_ledger_intent_schedule_isolated: strategy_id=%s error=%s",
-                            getattr(strategy, "id", "?"), type(exc).__name__,
-                        )
-
-                # #1943: final fail-closed check at the order-dispatch boundary.
-                # Existing-position management uses separate close paths and
-                # never reaches this entry-only gate.
+        # #2134: the seat's orphan-gate lock is only taken on the CrossTrade
+        # claim path; the finally guarantees it is never leaked by an early
+        # return or exception before the send.
+        _gate_hold = (
+            _OrphanGateHold(StrategyExecutor._orphan_gate_lock_for(self, strategy))
+            if self.broker == "crosstrade" else None
+        )
+        try:
+            for attempt in range(1, 3):
+                _order_format_used = None
+                # #1943: do not create an unresolved-entry quarantine for a row that
+                # is already disabled or ineligible.  The shared DB function is
+                # re-read again immediately before the broker call below because a
+                # disable/revoke may race this preparation work.
                 if self._entry_authorization_required(strategy):
                     entry_allowed, authorization_revision = self._entry_eligibility_snapshot(
                         strategy.id, strategy.configuration_fingerprint
@@ -7017,186 +6992,298 @@ class StrategyExecutor:
                     entry_allowed, authorization_revision = True, getattr(strategy, "authorization_revision", 0)
                 if not entry_allowed:
                     log.warning(
-                        "entry_dispatch_suppressed: strategy_id=%d reason=authorization_changed",
+                        "entry_dispatch_suppressed: strategy_id=%d reason=authorization_gate",
                         strategy.id,
                     )
-                    await _unwind_pre_send_quarantine("authorization_changed")
                     return
-                if authorization_revision != getattr(strategy, "authorization_revision", 0):
+                expected_revision = getattr(strategy, "authorization_revision", 0)
+                if authorization_revision != expected_revision:
                     log.warning(
                         "entry_dispatch_suppressed: strategy_id=%d "
-                        "reason=authorization_revision_changed_at_dispatch loaded=%s current=%s",
-                        strategy.id, getattr(strategy, "authorization_revision", 0),
-                        authorization_revision,
+                        "reason=authorization_revision_changed loaded=%s current=%s",
+                        strategy.id, expected_revision, authorization_revision,
                     )
-                    await _unwind_pre_send_quarantine("authorization_revision_changed_at_dispatch")
                     return
+                if authorization_revision is not None:
+                    strategy.authorization_revision = authorization_revision
+                if self.broker == "crosstrade":
+                    # #2134 (gap1+gap2): serialize this seat's async gate transitions.
+                    # Held from the claim through reservation/auth rechecks to either
+                    # the unwind or the start of the HTTP send (released below), so a
+                    # native-rejection release or gate re-assert never interleaves with
+                    # a claim/unwind. Waits only behind an in-progress transition on
+                    # this same seat (a seat being released is quarantined anyway).
+                    await _gate_hold.acquire()
+                    # #2134: a stale/unregistered dispatcher lease would refuse the
+                    # reservation below. Check it BEFORE claiming the quarantine so
+                    # a lease outage never strands a flat seat quarantined.
+                    if not self._dispatcher_lease_fresh():
+                        log.critical(
+                            "ct_entry_dispatch_blocked_dispatcher_lease: strategy_id=%d instrument=%s",
+                            strategy.id, instrument,
+                        )
+                        await _unwind_pre_send_quarantine("dispatcher_lease_stale")
+                        return
+                    # Persist the entry gate BEFORE the fire-and-forget webhook.
+                    # A process crash after an accepted send must restart into a
+                    # quarantined seat rather than treat the broker outcome as flat.
+                    quarantine_preexisting = strategy.orphan_quarantined_at is not None
+                    # #2134: the claim is a gate write under the seat lock; a
+                    # cancel waits for it, unwinds what THIS call claimed (no
+                    # webhook was sent), and only then propagates.
+                    claimed, claim_error, claim_cancel = await StrategyExecutor._offload_through_cancel(
+                        self._quarantine_unconfirmed_entry, strategy, instrument, 0,
+                    )
+                    if claim_error is not None:
+                        raise claim_error
+                    if claim_cancel is not None:
+                        if claimed and not quarantine_preexisting and _quarantine_acquired_at is None:
+                            _quarantine_acquired_at = strategy.orphan_quarantined_at
+                        await _unwind_pre_send_quarantine("cancelled_before_send")
+                        raise claim_cancel
+                    if not claimed:
+                        log.critical(
+                            "ct_entry_dispatch_blocked_unpersisted_gate: strategy_id=%d instrument=%s",
+                            strategy.id, instrument,
+                        )
+                        await _unwind_pre_send_quarantine("quarantine_gate_unpersisted")
+                        return
+                    if not quarantine_preexisting and _quarantine_acquired_at is None:
+                        _quarantine_acquired_at = strategy.orphan_quarantined_at
+                    _order_format_used = self._resolve_crosstrade_order_format(strategy)
+                    if _order_format_used == "limit" and not self._crosstrade_limit_eligible(
+                        _dispatch_tp_ticks, _dispatch_sl_ticks, entry_price, getattr(strategy, "tick_size", None),
+                    ):
+                        _order_format_used = "atomic"
 
-                # #2134: durable pre-dispatch reservation, written synchronously
-                # (PRE_SEND-bounded) for EVERY attempt immediately before the
-                # webhook. Unlike the shadow intent it is never dropped: a failed
-                # write blocks the dispatch exactly like the quarantine gate, so
-                # the native-rejection linker can prove shared-seat co-tenants
-                # had no in-flight entry dispatch.
-                try:
-                    reserved = await asyncio.to_thread(
-                        self._reserve_entry_dispatch, strategy,
-                        instrument=instrument, action=action, quantity=quantity,
-                        execution_intent_id=(
-                            str(shadow_intent.id) if shadow_intent is not None else None
-                        ),
-                        attempt=attempt,
-                    )
-                except Exception as exc:  # noqa: BLE001 — unknown write outcome blocks send
-                    log.critical(
-                        "entry_dispatch_reservation_failed: strategy_id=%s error_type=%s",
-                        getattr(strategy, "id", "?"), type(exc).__name__,
-                    )
-                    reserved = False
-                if not reserved:
-                    log.critical(
-                        "ct_entry_dispatch_blocked_unreserved: strategy_id=%d instrument=%s attempt=%d",
-                        strategy.id, instrument, attempt,
-                    )
-                    # Safe to unwind even when the reservation INSERT timed out
-                    # with an unknown commit outcome: either way no webhook was
-                    # sent by this call, so the seat is provably flat from this
-                    # dispatch. A committed-but-unacknowledged reservation only
-                    # makes the linker more conservative (extra co-tenant row).
-                    await _unwind_pre_send_quarantine("reservation_refused")
-                    return
+                    # #1660 Phase 1 shadow-only evidence. This schedules a bounded
+                    # writer immediately before normal ENTRY dispatch, but never awaits
+                    # it or treats it as durable-before-send. The Phase 0 FK anchors the
+                    # actual DB insert to existing post-dispatch live_orders persistence.
+                    if shadow_intent is None:
+                        try:
+                            execution_ledger = self._shadow_execution_ledger()
+                            shadow_intent = execution_ledger.begin_intent(
+                                source_account=str(getattr(strategy, "broker_account_name", "") or ""),
+                                canonical_contract=instrument,
+                                requested_action=action,
+                                requested_quantity=quantity,
+                            )
+                            # #1659 uses this immutable local ID to join settled
+                            # source/follower observations without claiming it is a
+                            # NinjaTrader-native order identifier.
+                            strategy.current_execution_intent_id = str(shadow_intent.id)
+                        except Exception as exc:
+                            log.warning(
+                                "execution_ledger_intent_schedule_isolated: strategy_id=%s error=%s",
+                                getattr(strategy, "id", "?"), type(exc).__name__,
+                            )
 
-                _crosstrade_send_started = True
-                try:
-                    result = await self._execute_crosstrade(
-                        strategy, action, quantity, _dispatch_tp_ticks, _dispatch_sl_ticks, instrument,
-                        entry_price=entry_price, order_format=_order_format_used,
-                    )
-                except Exception as exc:
+                    # #1943: final fail-closed check at the order-dispatch boundary.
+                    # Existing-position management uses separate close paths and
+                    # never reaches this entry-only gate.
+                    if self._entry_authorization_required(strategy):
+                        entry_allowed, authorization_revision = self._entry_eligibility_snapshot(
+                            strategy.id, strategy.configuration_fingerprint
+                        )
+                    else:
+                        entry_allowed, authorization_revision = True, getattr(strategy, "authorization_revision", 0)
+                    if not entry_allowed:
+                        log.warning(
+                            "entry_dispatch_suppressed: strategy_id=%d reason=authorization_changed",
+                            strategy.id,
+                        )
+                        await _unwind_pre_send_quarantine("authorization_changed")
+                        return
+                    if authorization_revision != getattr(strategy, "authorization_revision", 0):
+                        log.warning(
+                            "entry_dispatch_suppressed: strategy_id=%d "
+                            "reason=authorization_revision_changed_at_dispatch loaded=%s current=%s",
+                            strategy.id, getattr(strategy, "authorization_revision", 0),
+                            authorization_revision,
+                        )
+                        await _unwind_pre_send_quarantine("authorization_revision_changed_at_dispatch")
+                        return
+
+                    # #2134: durable pre-dispatch reservation, written synchronously
+                    # (PRE_SEND-bounded) for EVERY attempt immediately before the
+                    # webhook. Unlike the shadow intent it is never dropped: a failed
+                    # write blocks the dispatch exactly like the quarantine gate, so
+                    # the native-rejection linker can prove shared-seat co-tenants
+                    # had no in-flight entry dispatch.
+                    try:
+                        reserved, reserve_error, reserve_cancel = (
+                            await StrategyExecutor._offload_through_cancel(
+                                self._reserve_entry_dispatch, strategy,
+                                instrument=instrument, action=action, quantity=quantity,
+                                execution_intent_id=(
+                                    str(shadow_intent.id) if shadow_intent is not None else None
+                                ),
+                                attempt=attempt,
+                            )
+                        )
+                    except Exception as exc:  # noqa: BLE001 — unknown write outcome blocks send
+                        reserved, reserve_error, reserve_cancel = False, exc, None
+                    if reserve_cancel is not None:
+                        # The reservation write has finished either way and no
+                        # webhook was sent: unwind this call's claim, then propagate.
+                        await _unwind_pre_send_quarantine("cancelled_before_send")
+                        raise reserve_cancel
+                    if reserve_error is not None:
+                        log.critical(
+                            "entry_dispatch_reservation_failed: strategy_id=%s error_type=%s",
+                            getattr(strategy, "id", "?"), type(reserve_error).__name__,
+                        )
+                        reserved = False
+                    if not reserved:
+                        log.critical(
+                            "ct_entry_dispatch_blocked_unreserved: strategy_id=%d instrument=%s attempt=%d",
+                            strategy.id, instrument, attempt,
+                        )
+                        # Safe to unwind even when the reservation INSERT timed out
+                        # with an unknown commit outcome: either way no webhook was
+                        # sent by this call, so the seat is provably flat from this
+                        # dispatch. A committed-but-unacknowledged reservation only
+                        # makes the linker more conservative (extra co-tenant row).
+                        await _unwind_pre_send_quarantine("reservation_refused")
+                        return
+
+                    _crosstrade_send_started = True
+                    # Never hold the seat's gate lock across the HTTP send.
+                    _gate_hold.release()
+                    try:
+                        result = await self._execute_crosstrade(
+                            strategy, action, quantity, _dispatch_tp_ticks, _dispatch_sl_ticks, instrument,
+                            entry_price=entry_price, order_format=_order_format_used,
+                        )
+                    except Exception as exc:
+                        if execution_ledger is not None and shadow_intent is not None:
+                            execution_ledger.record_transport(
+                                shadow_intent, outcome="Exception", error=exc
+                            )
+                            execution_ledger.resolve_live_order(shadow_intent, None)
+                        raise
                     if execution_ledger is not None and shadow_intent is not None:
                         execution_ledger.record_transport(
-                            shadow_intent, outcome="Exception", error=exc
+                            shadow_intent,
+                            outcome=getattr(result, "status", "Unknown"),
+                            error=getattr(result, "error", None),
                         )
-                        execution_ledger.resolve_live_order(shadow_intent, None)
-                    raise
-                if execution_ledger is not None and shadow_intent is not None:
-                    execution_ledger.record_transport(
-                        shadow_intent,
-                        outcome=getattr(result, "status", "Unknown"),
-                        error=getattr(result, "error", None),
-                    )
-            else:
-                # #1943: the fallback broker has the same fresh entry gate as
-                # CrossTrade.  Exit/position-management methods do not call
-                # this entry dispatch loop.
-                if self._entry_authorization_required(strategy):
-                    entry_allowed, authorization_revision = self._entry_eligibility_snapshot(
-                        strategy.id, strategy.configuration_fingerprint
-                    )
                 else:
-                    entry_allowed, authorization_revision = True, getattr(strategy, "authorization_revision", 0)
-                if not entry_allowed:
+                    # #1943: the fallback broker has the same fresh entry gate as
+                    # CrossTrade.  Exit/position-management methods do not call
+                    # this entry dispatch loop.
+                    if self._entry_authorization_required(strategy):
+                        entry_allowed, authorization_revision = self._entry_eligibility_snapshot(
+                            strategy.id, strategy.configuration_fingerprint
+                        )
+                    else:
+                        entry_allowed, authorization_revision = True, getattr(strategy, "authorization_revision", 0)
+                    if not entry_allowed:
+                        log.warning(
+                            "entry_dispatch_suppressed: strategy_id=%d reason=authorization_changed",
+                            strategy.id,
+                        )
+                        return
+                    if authorization_revision != getattr(strategy, "authorization_revision", 0):
+                        log.warning(
+                            "entry_dispatch_suppressed: strategy_id=%d "
+                            "reason=authorization_revision_changed_at_dispatch loaded=%s current=%s",
+                            strategy.id, getattr(strategy, "authorization_revision", 0),
+                            authorization_revision,
+                        )
+                        return
+                    result = await self._execute_tradovate(strategy, action, quantity, _dispatch_tp_ticks, _dispatch_sl_ticks)
+
+                if getattr(result, "status", "") != "Rejected":
+                    break
+
+                err = getattr(result, "error", "") or ""
+                if not (
+                    attempt == 1
+                    and self.broker == "crosstrade"
+                    and _is_transient_quote_error(err)
+                    and not _is_stop_through_market_error(err)
+                ):
+                    break
+
+                # #1307: this error is emitted during CrossTrade/NT front-month lookup,
+                # before an order reaches the exchange, so retrying cannot double-submit
+                # a partially accepted bracket. Asynchronous NT rejections bypass this
+                # synchronous path (#658); reconciliation remains their backstop.
+                await asyncio.sleep(_TRANSIENT_QUOTE_RETRY_DELAY_S)
+                fresh_price: Optional[float] = None
+                try:
+                    _fresh_bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+                    if not _fresh_bars.empty:
+                        fresh_price = float(_fresh_bars.iloc[-1]["Close"])
+                except Exception as _e:
+                    log.debug("entry_price_estimate_failed: strategy_id=%d err=%s", strategy.id, str(_e))
+
+                elapsed = (datetime.now(MT) - sent_time).total_seconds()
+                refusal_action: Optional[str] = None
+                refusal_reason: Optional[str] = None
+                if not _transient_retry_within_age(elapsed):
+                    refusal_action = "refused_stale"
+                    refusal_reason = "stale_signal"
+                elif fresh_price is None:
+                    refusal_action = "refused_price_unavailable"
+                    refusal_reason = "price_unavailable"
+                elif not _transient_retry_price_guard_ok(
+                    original_entry_price, fresh_price, sl_ticks, getattr(strategy, "tick_size", None),
+                ):
+                    refusal_action = "refused_price_moved"
+                    refusal_reason = "price_moved"
+
+                if refusal_action is not None:
                     log.warning(
-                        "entry_dispatch_suppressed: strategy_id=%d reason=authorization_changed",
-                        strategy.id,
+                        "transient_quote_retry_refused: strategy_id=%d instrument=%s "
+                        "reason=%s elapsed_s=%.2f orig_price=%s fresh_price=%s error=%s",
+                        strategy.id, instrument, refusal_reason, elapsed, original_entry_price,
+                        fresh_price, err,
                     )
-                    return
-                if authorization_revision != getattr(strategy, "authorization_revision", 0):
-                    log.warning(
-                        "entry_dispatch_suppressed: strategy_id=%d "
-                        "reason=authorization_revision_changed_at_dispatch loaded=%s current=%s",
-                        strategy.id, getattr(strategy, "authorization_revision", 0),
-                        authorization_revision,
+                    self._record_rejection_event(
+                        event_type="entry_rejection_retry",
+                        strategy_id=strategy.id,
+                        instrument=instrument,
+                        reason=err,
+                        action_taken=refusal_action,
                     )
-                    return
-                result = await self._execute_tradovate(strategy, action, quantity, _dispatch_tp_ticks, _dispatch_sl_ticks)
+                    break
 
-            if getattr(result, "status", "") != "Rejected":
-                break
-
-            err = getattr(result, "error", "") or ""
-            if not (
-                attempt == 1
-                and self.broker == "crosstrade"
-                and _is_transient_quote_error(err)
-                and not _is_stop_through_market_error(err)
-            ):
-                break
-
-            # #1307: this error is emitted during CrossTrade/NT front-month lookup,
-            # before an order reaches the exchange, so retrying cannot double-submit
-            # a partially accepted bracket. Asynchronous NT rejections bypass this
-            # synchronous path (#658); reconciliation remains their backstop.
-            await asyncio.sleep(_TRANSIENT_QUOTE_RETRY_DELAY_S)
-            fresh_price: Optional[float] = None
-            try:
-                _fresh_bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
-                if not _fresh_bars.empty:
-                    fresh_price = float(_fresh_bars.iloc[-1]["Close"])
-            except Exception as _e:
-                log.debug("entry_price_estimate_failed: strategy_id=%d err=%s", strategy.id, str(_e))
-
-            elapsed = (datetime.now(MT) - sent_time).total_seconds()
-            refusal_action: Optional[str] = None
-            refusal_reason: Optional[str] = None
-            if not _transient_retry_within_age(elapsed):
-                refusal_action = "refused_stale"
-                refusal_reason = "stale_signal"
-            elif fresh_price is None:
-                refusal_action = "refused_price_unavailable"
-                refusal_reason = "price_unavailable"
-            elif not _transient_retry_price_guard_ok(
-                original_entry_price, fresh_price, sl_ticks, getattr(strategy, "tick_size", None),
-            ):
-                refusal_action = "refused_price_moved"
-                refusal_reason = "price_moved"
-
-            if refusal_action is not None:
-                log.warning(
-                    "transient_quote_retry_refused: strategy_id=%d instrument=%s "
-                    "reason=%s elapsed_s=%.2f orig_price=%s fresh_price=%s error=%s",
-                    strategy.id, instrument, refusal_reason, elapsed, original_entry_price,
-                    fresh_price, err,
-                )
+                retry_order_db_id = None
+                try:
+                    # Preserve the rejected pre-placement attempt in the audit trail.
+                    retry_order_db_id = self._record_order(
+                        strategy,
+                        signal,
+                        result,
+                        entry_timing_mode=mode,
+                        decision_fingerprint=decision_fingerprint,
+                    )
+                except Exception as e:
+                    log.error("record_order_failed: strategy_id=%d error=%s", strategy.id, str(e))
+                finally:
+                    if execution_ledger is not None and shadow_intent is not None:
+                        execution_ledger.resolve_live_order(shadow_intent, retry_order_db_id)
                 self._record_rejection_event(
                     event_type="entry_rejection_retry",
                     strategy_id=strategy.id,
                     instrument=instrument,
                     reason=err,
-                    action_taken=refusal_action,
+                    action_taken="retry_attempted",
                 )
-                break
-
-            retry_order_db_id = None
-            try:
-                # Preserve the rejected pre-placement attempt in the audit trail.
-                retry_order_db_id = self._record_order(
-                    strategy,
-                    signal,
-                    result,
-                    entry_timing_mode=mode,
-                    decision_fingerprint=decision_fingerprint,
+                log.warning(
+                    "transient_quote_retry: strategy_id=%d instrument=%s attempt=%d "
+                    "elapsed_s=%.2f orig_price=%s fresh_price=%s error=%s",
+                    strategy.id, instrument, attempt + 1, elapsed, original_entry_price,
+                    fresh_price, err,
                 )
-            except Exception as e:
-                log.error("record_order_failed: strategy_id=%d error=%s", strategy.id, str(e))
-            finally:
-                if execution_ledger is not None and shadow_intent is not None:
-                    execution_ledger.resolve_live_order(shadow_intent, retry_order_db_id)
-            self._record_rejection_event(
-                event_type="entry_rejection_retry",
-                strategy_id=strategy.id,
-                instrument=instrument,
-                reason=err,
-                action_taken="retry_attempted",
-            )
-            log.warning(
-                "transient_quote_retry: strategy_id=%d instrument=%s attempt=%d "
-                "elapsed_s=%.2f orig_price=%s fresh_price=%s error=%s",
-                strategy.id, instrument, attempt + 1, elapsed, original_entry_price,
-                fresh_price, err,
-            )
-            # Rebuild a marketable limit bracket from the post-delay quote.
-            entry_price = fresh_price
+                # Rebuild a marketable limit bracket from the post-delay quote.
+                entry_price = fresh_price
+        finally:
+            if _gate_hold is not None:
+                _gate_hold.release()
 
         # A synchronous rejection is terminal at the broker, so it releases the
         # pre-dispatch outcome gate. Unknown and successful acknowledgements remain
@@ -17432,6 +17519,76 @@ class StrategyExecutor:
             )
             self._spawn_orphan_recovery(s, ct_instrument)
 
+    @staticmethod
+    def _bump_orphan_gate_generation(strategy: Any) -> None:
+        """#2134: advance the seat's gate generation on every gate event.
+
+        ``_clear_orphan_state_offloaded`` / ``_release_native_rejected_entry``
+        snapshot it before awaiting; any change means a quarantine-relevant
+        event ran concurrently, so the clear must not report a release.
+        """
+        try:
+            strategy._orphan_gate_generation = int(getattr(strategy, "_orphan_gate_generation", 0) or 0) + 1
+        except Exception:  # noqa: BLE001 — a frozen/slotted test double must not break quarantine
+            pass
+
+    @staticmethod
+    def _orphan_gate_generation(strategy: Any) -> int:
+        return int(getattr(strategy, "_orphan_gate_generation", 0) or 0)
+
+    @staticmethod
+    def _orphan_gate_lock_for(executor: Any, strategy: Any) -> "asyncio.Lock":
+        """#2134 (gap1+gap2 interaction): the seat's async gate-transition lock.
+
+        Serializes every ASYNC orphan-gate transition on one seat: the whole
+        native-rejection release (checks, clear, restore, dedup ack), durable
+        gate re-asserts and their retries, and the entry-dispatch section from
+        the unconfirmed-entry claim through reservation/auth rechecks to either
+        the unwind or the start of the HTTP send. Synchronous writers
+        (``_quarantine_orphan``) cannot await it; the gate generation covers
+        them. Stored in the executor's ``__dict__`` and reached through the
+        class so lightweight test harnesses need no extra attributes; keyed by
+        running loop so a lock is never shared across event loops.
+        """
+        locks = vars(executor).setdefault("_orphan_gate_locks", {})
+        loop = asyncio.get_running_loop()
+        key = int(strategy.id)
+        entry = locks.get(key)
+        if entry is None or entry[0] is not loop:
+            entry = (loop, asyncio.Lock())
+            locks[key] = entry
+        return entry[1]
+
+    @staticmethod
+    async def _offload_through_cancel(fn, *args, **kwargs) -> tuple:
+        """#2134: run a gate write in a worker thread that a cancel cannot orphan.
+
+        ``asyncio.to_thread`` work keeps running after its awaiting task is
+        cancelled, so a bare ``await`` lets the caller drop the seat's gate lock
+        while the write can still commit (Sol: ``['reassert', 'clear']``). This
+        awaits the worker under ``asyncio.shield`` and keeps waiting through any
+        number of cancellations until it has finished. Returns
+        ``(result, error, cancel)``: the worker's result (or None), its exception
+        (or None), and the first ``CancelledError`` observed (or None). Callers
+        reconcile while still holding the lock, then re-raise ``cancel``.
+        """
+        fut = asyncio.ensure_future(asyncio.to_thread(fn, *args, **kwargs))
+        cancel: Optional[BaseException] = None
+        while not fut.done():
+            try:
+                await asyncio.shield(fut)
+            except asyncio.CancelledError as exc:
+                if fut.cancelled():
+                    raise  # the loop itself is tearing the worker task down
+                if cancel is None:
+                    cancel = exc
+            except BaseException:  # noqa: BLE001 — the worker's error is read below
+                break
+        if fut.cancelled():
+            raise cancel or asyncio.CancelledError()
+        error = fut.exception()
+        return (None if error is not None else fut.result()), error, cancel
+
     def _quarantine_unconfirmed_entry(
         self, strategy: LiveStrategy, ct_instrument: str, order_db_id: int,
     ) -> bool:
@@ -17443,6 +17600,9 @@ class StrategyExecutor:
         deliberately does not start orphan flatten recovery: Ralph has no confirmed
         broker position to flatten.
         """
+        # #2134: any gate event (including this re-entry no-op) invalidates an
+        # in-flight offloaded quarantine clear for this seat.
+        StrategyExecutor._bump_orphan_gate_generation(strategy)
         if strategy.orphan_quarantined_at is not None:
             return True
 
@@ -17531,6 +17691,9 @@ class StrategyExecutor:
             return False
         if strategy.orphan_quarantined_at == acquired_at:
             strategy.orphan_quarantined_at = None
+        # #2134: an unwind is a gate transition too. Callers hold the seat's gate
+        # lock; the bump additionally invalidates any non-lock observer.
+        StrategyExecutor._bump_orphan_gate_generation(strategy)
         log.warning(
             "unconfirmed_entry_quarantine_unwound: strategy_id=%d reason=%s — no webhook was sent",
             strategy.id, reason,
@@ -17775,6 +17938,9 @@ class StrategyExecutor:
         """
         from sqlalchemy import text
 
+        # #2134: every call (including idempotent re-entry that writes nothing)
+        # invalidates an in-flight offloaded quarantine clear for this seat.
+        StrategyExecutor._bump_orphan_gate_generation(strategy)
         if suppress_recovery:
             # A session closeposition may already have cancelled the seat's
             # OCO while its market close was rejected or its fill proof failed.
@@ -17816,15 +17982,24 @@ class StrategyExecutor:
         elif suppress_recovery:
             # An earlier non-suppressed quarantine may predate an ambiguous
             # close. Upgrade the durable gate even when quarantine already exists.
+            # #2134 round 4: this write is MONOTONIC and unconditional on the
+            # row's current quarantine. The former `AND orphan_quarantined_at IS
+            # NOT NULL` precondition (#2026) only kept "suppressed implies
+            # quarantined" — COALESCE preserves that invariant by setting the
+            # quarantine in the same write — but it silently matched zero rows
+            # whenever a concurrent clear had just committed, losing the gate.
+            # A strengthen-only write cannot be undone by any ordering.
             try:
                 with get_db() as db:
                     result = db.execute(
                         text("""
                             UPDATE live_strategies
-                            SET orphan_recovery_suppressed = TRUE
-                            WHERE id = :id AND orphan_quarantined_at IS NOT NULL
+                            SET orphan_quarantined_at = COALESCE(orphan_quarantined_at, :ts),
+                                orphan_recovery_suppressed = TRUE
+                            WHERE id = :id
                         """),
-                        {"id": strategy.id},
+                        {"id": strategy.id,
+                         "ts": strategy.orphan_quarantined_at or datetime.utcnow()},
                     )
                 if getattr(result, "rowcount", 0) != 1:
                     log.critical(
@@ -18831,6 +19006,439 @@ class StrategyExecutor:
                 "alert_dedup_acknowledge_inline_failed: strategy_id=%d error_type=%s",
                 strategy.id, type(e).__name__,
             )
+
+    def _persist_orphan_clear_bounded(self, strategy_id: int) -> bool:
+        """#2134: the ``_clear_orphan_state`` quarantine UPDATE, bounded, off-loop.
+
+        Same conditional UPDATE (never clears a recovery-suppressed row). Runs
+        in a worker thread; touches no in-memory state. Returns True only when
+        exactly one row was cleared; any error or timeout returns False.
+        """
+        from sqlalchemy import text
+
+        try:
+            with get_db_bounded(
+                statement_timeout=_NATIVE_REJECTION_RELEASE_STATEMENT_TIMEOUT,
+                lock_timeout=_NATIVE_REJECTION_RELEASE_LOCK_TIMEOUT,
+            ) as db:
+                result = db.execute(
+                    text("""
+                        UPDATE live_strategies
+                        SET orphan_quarantined_at = NULL,
+                            orphan_recovery_suppressed = FALSE
+                        WHERE id = :id
+                          AND orphan_recovery_suppressed = FALSE
+                    """),
+                    {"id": int(strategy_id)},
+                )
+            if getattr(result, "rowcount", None) != 1:
+                log.critical(
+                    "orphan_clear_not_confirmed: strategy_id=%d; runtime latch retained",
+                    strategy_id,
+                )
+                return False
+            return True
+        except Exception as e:  # noqa: BLE001 — an unconfirmed clear keeps the latch
+            log.error(
+                "orphan_clear_persist_failed: strategy_id=%d error_type=%s",
+                strategy_id, type(e).__name__,
+            )
+            return False
+
+    def _ack_orphan_dedup_bounded(self, strategy_id: int) -> None:
+        """#2134: the ``_clear_orphan_state`` alert_dedup ack DELETE, bounded, off-loop."""
+        from sqlalchemy import text
+
+        try:
+            with get_db_bounded(
+                statement_timeout=_NATIVE_REJECTION_RELEASE_STATEMENT_TIMEOUT,
+                lock_timeout=_NATIVE_REJECTION_RELEASE_LOCK_TIMEOUT,
+            ) as db:
+                db.execute(
+                    text(
+                        "DELETE FROM alert_dedup "
+                        "WHERE alert_type IN ('orphan_quarantine', 'orphan_recovery_exhausted') "
+                        "AND (subject_id = :s OR subject_id LIKE :prefix)"
+                    ),
+                    {"s": str(strategy_id), "prefix": f"{strategy_id}:%"},
+                )
+        except Exception as e:  # noqa: BLE001 — same swallow semantics as the sync path
+            log.warning(
+                "alert_dedup_acknowledge_inline_failed: strategy_id=%d error_type=%s",
+                strategy_id, type(e).__name__,
+            )
+
+    def _orphan_gate_disturbed(
+        self, strategy: Any, generation: int, quarantined_before: Any,
+    ) -> Optional[str]:
+        """#2134: why a clear/release must not report success, or None.
+
+        Structural check over everything that can happen on the event loop
+        while a release/clear awaits: any gate event (generation bump from
+        ``_quarantine_orphan`` / ``_quarantine_unconfirmed_entry``, including
+        idempotent re-entry), any suppression latch, a different quarantine
+        timestamp, or a nonzero runtime position.
+        """
+        if (
+            getattr(strategy, "orphan_recovery_suppressed", False)
+            or getattr(strategy, "_session_close_recovery_suppressed", False)
+        ):
+            return "suppressed"
+        if StrategyExecutor._orphan_gate_generation(strategy) != generation:
+            return "gate_generation_changed"
+        if int(getattr(strategy, "current_position", 0) or 0) != 0:
+            return "position_nonzero"
+        current = getattr(strategy, "orphan_quarantined_at", None)
+        if current is not None and current != quarantined_before:
+            return "requarantined"
+        return None
+
+    async def _restore_orphan_gate(
+        self, strategy: Any, quarantined_before: Any, reason: str,
+    ) -> None:
+        """#2134: keep/restore the runtime quarantine and durably re-assert it."""
+        if getattr(strategy, "orphan_quarantined_at", None) is None:
+            strategy.orphan_quarantined_at = quarantined_before or datetime.utcnow()
+        log.critical(
+            "orphan_clear_deferred_gate_disturbed: strategy_id=%d reason=%s — runtime "
+            "quarantine retained; re-asserting durable gate",
+            strategy.id, reason,
+        )
+        # Callers (the release and its clear) already hold the seat's gate lock.
+        await self._reassert_orphan_gate_locked(strategy, reason)
+
+    async def _clear_orphan_state_offloaded(
+        self, strategy: LiveStrategy, *, gate_generation: Optional[int] = None,
+        quarantined_before: Any = None, ctx: Optional[dict] = None,
+    ) -> bool:
+        """#2134: ``_clear_orphan_state`` with its DB writes off the event loop.
+
+        Same semantics as the synchronous method: suppressed seats are never
+        cleared; the in-memory latch is dropped only after the conditional
+        UPDATE confirms exactly one row; the alert_dedup ack is awaited (not
+        fire-and-forget) so it lands before this returns. The DB writes run in
+        worker threads under bounded timeouts; every in-memory mutation stays
+        on the event loop.
+
+        #2134 review round 2 — clear vs. concurrent (re)quarantine. The loop
+        runs other work while the UPDATE is in flight, including
+        ``_quarantine_orphan``:
+        - its write commits BEFORE our UPDATE: our ``WHERE
+          orphan_recovery_suppressed = FALSE`` matches nothing (PostgreSQL
+          re-evaluates it after the row lock), so the clear is unconfirmed
+          and the durable gate stands;
+        - its write lands AFTER our UPDATE committed: its suppression upgrade
+          (``WHERE orphan_quarantined_at IS NOT NULL``) matches nothing, so
+          the durable gate would be lost. We therefore compare the runtime
+          state against the pre-clear snapshot and, if a suppression or a
+          (re)quarantine latched meanwhile, durably re-assert it before
+          returning (retried by the sweep until it persists).
+
+        #2134 review round 3 — structural, not case-by-case: the snapshot is
+        the seat's gate generation (bumped by every ``_quarantine_orphan`` /
+        ``_quarantine_unconfirmed_entry`` call, even no-op re-entry) plus the
+        quarantine timestamp. ANY generation change, suppression, different
+        timestamp, or nonzero position after the worker returns keeps the
+        runtime quarantine, re-asserts it durably, and returns False. Callers
+        may pass an earlier snapshot (the release passes its start-of-release
+        snapshot) so events during their own awaits are covered too.
+
+        Returns True only when the seat was cleared with no gate disturbance.
+        """
+        if (
+            getattr(strategy, "orphan_recovery_suppressed", False)
+            or getattr(strategy, "_session_close_recovery_suppressed", False)
+        ):
+            log.critical(
+                "orphan_clear_deferred_ambiguous_close_requires_operator: strategy_id=%d",
+                strategy.id,
+            )
+            return False
+        sid = int(strategy.id)
+        if gate_generation is None:
+            gate_generation = StrategyExecutor._orphan_gate_generation(strategy)
+            quarantined_before = getattr(strategy, "orphan_quarantined_at", None)
+        disturbed = self._orphan_gate_disturbed(strategy, gate_generation, quarantined_before)
+        if disturbed is not None:
+            # Already disturbed before we touch the DB: nothing to undo.
+            log.warning(
+                "orphan_clear_refused_gate_disturbed: strategy_id=%d reason=%s", sid, disturbed,
+            )
+            return False
+
+        # #2134: a cancel must not release the seat's gate lock while this
+        # clear can still commit. Wait for the worker, reconcile under the
+        # lock, and only then re-raise the cancellation.
+        if ctx is not None:
+            # From here on the durable row may be weakened by THIS release; the
+            # release wrapper's single exit reconciles any non-released exit.
+            ctx["clear_attempted"] = True
+        try:
+            confirmed, error, cancel = await StrategyExecutor._offload_through_cancel(
+                self._persist_orphan_clear_bounded, sid,
+            )
+        except Exception as e:  # noqa: BLE001 — failure to schedule keeps the latch
+            confirmed, error, cancel = False, e, None
+        if cancel is not None:
+            # The worker has finished. Reconciliation is NOT done here: the
+            # release wrapper's single exit (``_reconcile_unreleased_exit``)
+            # runs it for every non-released exit, under the seat lock.
+            if error is None and confirmed:
+                log.critical(
+                    "orphan_clear_cancelled_after_commit: strategy_id=%d — release exit will reconcile",
+                    sid,
+                )
+            raise cancel
+        if error is not None:
+            log.error(
+                "orphan_clear_persist_failed: strategy_id=%d error_type=%s",
+                sid, type(error).__name__,
+            )
+            return False
+        if not confirmed:
+            return False
+        disturbed = self._orphan_gate_disturbed(strategy, gate_generation, quarantined_before)
+        if disturbed is not None:
+            # A gate event ran on the loop while our committed UPDATE was in
+            # flight; its own write may have matched no row. Restore the gate.
+            await self._restore_orphan_gate(strategy, quarantined_before, disturbed)
+            return False
+        strategy.orphan_quarantined_at = None
+        strategy.orphan_recovery_suppressed = False
+        if hasattr(strategy, "_session_close_recovery_suppressed"):
+            delattr(strategy, "_session_close_recovery_suppressed")
+        if hasattr(self, "_orphan_retry_state"):
+            self._orphan_retry_state.pop(sid, None)
+        if hasattr(self, "_recovery_tasks"):
+            self._recovery_tasks.pop(sid, None)
+        try:
+            _ack, ack_error, ack_cancel = await StrategyExecutor._offload_through_cancel(
+                self._ack_orphan_dedup_bounded, sid,
+            )
+        except Exception as e:  # noqa: BLE001 — same swallow semantics as the sync path
+            ack_error, ack_cancel = e, None
+        if ack_error is not None:
+            log.warning(
+                "alert_dedup_acknowledge_inline_failed: strategy_id=%d error_type=%s",
+                sid, type(ack_error).__name__,
+            )
+        if ack_cancel is not None:
+            # Durable and runtime are both cleared and consistent; the ack has
+            # finished. Propagate the cancellation (not reported as a release).
+            raise ack_cancel
+        return True
+
+    def _persist_orphan_gate_bounded(self, strategy_id: int, quarantined_at, suppressed: bool) -> bool:
+        """#2134: durably (re)assert a quarantine/suppression gate, bounded, off-loop.
+
+        Never weakens the row: keeps any existing quarantine timestamp and ORs
+        the suppression flag. Returns True only when exactly one row was
+        written; any error or timeout returns False (caller re-queues).
+        """
+        from sqlalchemy import text
+
+        try:
+            with get_db_bounded(
+                statement_timeout=_NATIVE_REJECTION_RELEASE_STATEMENT_TIMEOUT,
+                lock_timeout=_NATIVE_REJECTION_RELEASE_LOCK_TIMEOUT,
+            ) as db:
+                result = db.execute(
+                    text("""
+                        UPDATE live_strategies
+                        SET orphan_quarantined_at = COALESCE(orphan_quarantined_at, :ts),
+                            orphan_recovery_suppressed = orphan_recovery_suppressed OR :suppressed
+                        WHERE id = :id
+                    """),
+                    {"id": int(strategy_id), "ts": quarantined_at, "suppressed": bool(suppressed)},
+                )
+            return getattr(result, "rowcount", None) == 1
+        except Exception as e:  # noqa: BLE001 — caller re-queues on any failure
+            log.critical(
+                "orphan_gate_reassert_failed: strategy_id=%d error_type=%s",
+                strategy_id, type(e).__name__,
+            )
+            return False
+
+    def _revert_orphan_gate_write_bounded(
+        self, strategy_id: int, quarantined_at, suppressed: bool,
+    ) -> Optional[int]:
+        """#2134: compare-and-clear exactly a gate value this executor re-asserted.
+
+        Used only when the runtime gate is clean but an earlier re-assert of
+        ours may have left the row stronger. Clears the row only if it still
+        equals what we wrote (timestamp AND suppression), so any other writer's
+        gate is never touched. Returns the rowcount, or None on any error.
+        """
+        from sqlalchemy import text
+
+        try:
+            with get_db_bounded(
+                statement_timeout=_NATIVE_REJECTION_RELEASE_STATEMENT_TIMEOUT,
+                lock_timeout=_NATIVE_REJECTION_RELEASE_LOCK_TIMEOUT,
+            ) as db:
+                result = db.execute(
+                    text("""
+                        UPDATE live_strategies
+                        SET orphan_quarantined_at = NULL,
+                            orphan_recovery_suppressed = FALSE
+                        WHERE id = :id
+                          AND orphan_quarantined_at = :written_at
+                          AND orphan_recovery_suppressed = :written_suppressed
+                    """),
+                    {"id": int(strategy_id), "written_at": quarantined_at,
+                     "written_suppressed": bool(suppressed)},
+                )
+            return int(getattr(result, "rowcount", 0) or 0)
+        except Exception as e:  # noqa: BLE001 — caller keeps the item queued
+            log.critical(
+                "orphan_gate_revert_failed: strategy_id=%d error_type=%s",
+                strategy_id, type(e).__name__,
+            )
+            return None
+
+    def _queue_orphan_gate_repersist(self, strategy: LiveStrategy, reason: str) -> None:
+        """#2134: remember a gate whose durable state is not yet reconciled."""
+        if not hasattr(self, "_orphan_gate_repersist"):
+            self._orphan_gate_repersist: dict[int, LiveStrategy] = {}
+        self._orphan_gate_repersist[int(strategy.id)] = strategy
+        log.critical(
+            "orphan_gate_reassert_pending: strategy_id=%d reason=%s — runtime latch retained; "
+            "durable gate will be reconciled until it persists",
+            strategy.id, reason,
+        )
+
+    async def _reassert_orphan_gate(self, strategy: LiveStrategy, reason: str) -> bool:
+        """#2134: re-assert under the seat's gate lock (never waits for it).
+
+        If another async gate transition holds the seat, the item is queued and
+        the sweep retries next pass.
+        """
+        lock = StrategyExecutor._orphan_gate_lock_for(self, strategy)
+        if lock.locked():
+            pending = getattr(self, "_orphan_gate_repersist", None)
+            if not pending or int(strategy.id) not in pending:
+                self._queue_orphan_gate_repersist(strategy, f"{reason}:gate_lock_busy")
+            return False
+        async with lock:
+            return await self._reassert_orphan_gate_locked(strategy, reason)
+
+    async def _reassert_orphan_gate_locked(self, strategy: LiveStrategy, reason: str) -> bool:
+        """#2134: restore the durable gate from the runtime latch (off-loop, bounded).
+
+        Caller holds the seat's orphan-gate lock.
+
+        Uses the CURRENT runtime state, so a later legitimate clear (runtime
+        no longer quarantined or suppressed) simply drops the pending item.
+        On failure the item stays queued for ``_retry_orphan_gate_repersists``.
+
+        #2134 round 4 — loop until stable. The runtime state is snapshotted
+        before each (monotonic, strengthen-only) write; after the worker
+        returns it is compared again. If the gate generation, suppression, or
+        quarantine timestamp moved while the write was in flight, write again
+        with the latest state (bounded rounds; past the cap the item is
+        queued). The queue item is removed only after a write whose snapshot
+        still equals the runtime state, i.e. the persisted gate covers it.
+
+        #2134 (gap1+gap2 interaction) — never leave the DB stronger than the
+        runtime gate without a queued item. If the runtime gate is (or became)
+        clean while an earlier write of ours may still be in the row, that
+        exact write is compare-and-cleared; if the revert cannot be confirmed
+        the item stays queued with the written value remembered.
+        """
+        sid = int(strategy.id)
+        written_values: dict = vars(self).setdefault("_orphan_gate_last_written", {})
+
+        def _state() -> tuple:
+            return (
+                StrategyExecutor._orphan_gate_generation(strategy),
+                bool(
+                    getattr(strategy, "orphan_recovery_suppressed", False)
+                    or getattr(strategy, "_session_close_recovery_suppressed", False)
+                ),
+                getattr(strategy, "orphan_quarantined_at", None),
+            )
+
+        def _drop_pending() -> None:
+            pending = getattr(self, "_orphan_gate_repersist", None)
+            if pending is not None:
+                pending.pop(sid, None)
+            written_values.pop(sid, None)
+
+        for _round in range(_ORPHAN_GATE_REASSERT_MAX_ROUNDS):
+            written = _state()
+            _generation, suppressed, quarantined_at = written
+            if quarantined_at is None and not suppressed:
+                last = written_values.get(sid)
+                if last is not None:
+                    reverted, _error, cancel = await StrategyExecutor._offload_through_cancel(
+                        self._revert_orphan_gate_write_bounded, sid, last[0], last[1],
+                    )
+                    if cancel is not None:
+                        # The revert has finished (or failed); keep the item so
+                        # the next retry re-verifies, then propagate the cancel.
+                        if reverted:
+                            written_values.pop(sid, None)
+                        self._queue_orphan_gate_repersist(strategy, f"{reason}:cancelled")
+                        raise cancel
+                    if reverted is None:
+                        self._queue_orphan_gate_repersist(strategy, f"{reason}:revert_pending")
+                        return False
+                    log.warning(
+                        "orphan_gate_reassert_reverted: strategy_id=%d reason=%s rowcount=%d "
+                        "— runtime gate is clean; our own write compare-and-cleared",
+                        sid, reason, reverted,
+                    )
+                    if _state() != written:
+                        continue  # the gate moved during the revert; re-evaluate
+                _drop_pending()
+                return True
+            if quarantined_at is None:
+                # Suppression without a timestamp still needs a durable quarantine.
+                quarantined_at = datetime.utcnow()
+            try:
+                ok, error, cancel = await StrategyExecutor._offload_through_cancel(
+                    self._persist_orphan_gate_bounded, sid, quarantined_at, suppressed,
+                )
+            except Exception as e:  # noqa: BLE001 — re-queue on any failure
+                ok, error, cancel = False, e, None
+            if error is not None:
+                log.critical(
+                    "orphan_gate_reassert_failed: strategy_id=%d error_type=%s",
+                    sid, type(error).__name__,
+                )
+                ok = False
+            if cancel is not None:
+                # The write has finished; remember what landed, keep the item
+                # queued for the next retry to re-verify, then propagate.
+                if ok:
+                    written_values[sid] = (quarantined_at, suppressed)
+                self._queue_orphan_gate_repersist(strategy, f"{reason}:cancelled")
+                raise cancel
+            if not ok:
+                self._queue_orphan_gate_repersist(strategy, reason)
+                return False
+            written_values[sid] = (quarantined_at, suppressed)
+            if _state() == written:
+                _drop_pending()
+                log.warning(
+                    "orphan_gate_reasserted: strategy_id=%d reason=%s suppressed=%s",
+                    sid, reason, suppressed,
+                )
+                return True
+            log.warning(
+                "orphan_gate_reassert_state_moved: strategy_id=%d reason=%s round=%d — rewriting",
+                sid, reason, _round + 1,
+            )
+        self._queue_orphan_gate_repersist(strategy, f"{reason}:unstable")
+        return False
+
+    async def _retry_orphan_gate_repersists(self) -> None:
+        """#2134: retry queued durable gate re-asserts (called every sweep pass)."""
+        pending = getattr(self, "_orphan_gate_repersist", None)
+        if not pending:
+            return
+        for strategy in list(pending.values()):
+            await self._reassert_orphan_gate(strategy, "retry")
 
     @staticmethod
     def _crosstrade_limit_eligible(
@@ -22321,11 +22929,18 @@ class StrategyExecutor:
         lifecycle events for the native ID, and any execution on the seat
         account/root from created_at-120s through NOW. Returns None when the
         read fails (callers refuse release).
+
+        #2134: synchronous and bounded (statement/lock timeouts). The async
+        release runs it via ``asyncio.to_thread`` so a stalled DB cannot block
+        the event loop; a timeout is a failed read and refuses release.
         """
         from sqlalchemy import text
 
         try:
-            with get_db() as db:
+            with get_db_bounded(
+                statement_timeout=_NATIVE_REJECTION_RELEASE_STATEMENT_TIMEOUT,
+                lock_timeout=_NATIVE_REJECTION_RELEASE_LOCK_TIMEOUT,
+            ) as db:
                 row = db.execute(text("""
                     SELECT
                       (SELECT COUNT(*) FROM nt_executions ne
@@ -22357,8 +22972,162 @@ class StrategyExecutor:
             )
             return None
 
+    def _native_rejection_identity_and_evidence(
+        self, order_db_id: int, strategy_id: int, account: str, root: str,
+    ) -> Optional[tuple]:
+        """#2113 identity + zero-fill evidence proof for a native-rejection release.
+
+        Returns ``(native_order_id, intent_created_at)`` only when the strict
+        identity and zero-fill evidence hold; ``None`` otherwise. Raises on any
+        DB error. #2134: synchronous and bounded (statement/lock timeouts) so
+        the async release runs it via ``asyncio.to_thread``; a stalled DB never
+        blocks the event loop and a timeout raises (fail closed). Reads no
+        in-memory executor state, so it is safe off the loop.
+        """
+        from sqlalchemy import text
+
+        with get_db_bounded(
+            statement_timeout=_NATIVE_REJECTION_RELEASE_STATEMENT_TIMEOUT,
+            lock_timeout=_NATIVE_REJECTION_RELEASE_LOCK_TIMEOUT,
+        ) as db:
+            identities = db.execute(text("""
+                SELECT ei.native_order_id, ei.finality_state, ei.source_account,
+                       lo.status, lo.live_strategy_id, lo.created_at
+                  FROM execution_intents ei
+                  JOIN live_orders lo ON lo.id = ei.live_order_id
+                 WHERE lo.id = :order_id
+            """), {"order_id": int(order_db_id)}).fetchall()
+            if len(identities) != 1:
+                return None
+            identity = identities[0]
+            native_order_id = str(identity.native_order_id or "").strip()
+            if (
+                not native_order_id or native_order_id == "0"
+                or identity.finality_state != "rejected"
+                or identity.status != "Rejected"
+                or int(identity.live_strategy_id) != int(strategy_id)
+                or str(identity.source_account or "").strip().casefold() != account.casefold()
+                or identity.created_at is None
+            ):
+                return None
+            evidence = db.execute(text("""
+                SELECT
+                  (SELECT COUNT(*) FROM nt_executions ne
+                    WHERE ne.matched_order_id = :order_id
+                       OR (ne.order_id = :native_order_id
+                           AND LOWER(BTRIM(ne.account)) = LOWER(BTRIM(:account)))) AS executions,
+                  (SELECT COUNT(*) FROM nt_order_events e
+                    WHERE e.order_id = :native_order_id
+                      AND LOWER(BTRIM(e.account)) = LOWER(BTRIM(:account))
+                      AND LOWER(BTRIM(e.order_state)) IN
+                          ('filled', 'fill', 'partfilled', 'partfill', 'partiallyfilled')) AS fill_events,
+                  (SELECT COUNT(*) FROM nt_order_events e
+                    WHERE e.order_id = :native_order_id
+                      AND LOWER(BTRIM(e.account)) = LOWER(BTRIM(:account))
+                      AND LOWER(BTRIM(e.order_state)) IN ('rejected', 'reject')) AS rejection_events,
+                  (SELECT COUNT(*) FROM live_positions p
+                    WHERE p.live_strategy_id = :strategy_id
+                      AND p.closed_at IS NULL) AS open_positions,
+                  (SELECT COUNT(*) FROM nt_executions ne
+                    WHERE LOWER(BTRIM(ne.account)) = LOWER(BTRIM(:account))
+                      AND UPPER(split_part(BTRIM(ne.instrument), ' ', 1)) = :root
+                      AND ne.nt_time BETWEEN
+                          (CAST(:created_at AS timestamp) AT TIME ZONE 'UTC') - INTERVAL '120 seconds'
+                          AND (CAST(:created_at AS timestamp) AT TIME ZONE 'UTC') + INTERVAL '450 seconds'
+                  ) AS seat_fills
+            """), {
+                "order_id": int(order_db_id), "native_order_id": native_order_id,
+                "account": account, "strategy_id": int(strategy_id), "root": root,
+                "created_at": identity.created_at,
+            }).fetchone()
+        if (
+            evidence is None
+            or int(evidence.executions or 0) != 0
+            or int(evidence.fill_events or 0) != 0
+            or int(evidence.rejection_events or 0) < 1
+            or int(evidence.open_positions or 0) != 0
+            or int(evidence.seat_fills or 0) != 0
+        ):
+            return None
+        return native_order_id, identity.created_at
+
     async def _release_native_rejected_entry(self, pending: dict) -> bool:
+        """#2113/#2134: the native-rejection release, serialized per seat.
+
+        Holds the seat's gate lock for the WHOLE release (first pre-clear check
+        through the final check, any restore, and the dedup ack), so no async
+        gate transition on the seat (entry claim/unwind, re-assert) can
+        interleave. Never waits for the lock: if a gate transition is already
+        in progress on the seat this attempt reports "not released" and the
+        caller retries next pass, so the main loop is never stalled behind it.
+        """
+        strategy = pending.get("strategy")
+        if strategy is None:
+            return False
+        lock = StrategyExecutor._orphan_gate_lock_for(self, strategy)
+        if lock.locked():
+            log.info(
+                "native_rejection_release_deferred: strategy_id=%s reason=gate_lock_busy",
+                getattr(strategy, "id", "?"),
+            )
+            return False
+        async with lock:
+            # #2134 (Sol final): ONE exit point. Every way out of the release —
+            # normal refusal, exception, or CancelledError at ANY await — runs
+            # the same reconciliation below while the seat lock is still held,
+            # and only then lets the exception/cancellation propagate. A release
+            # is reported only via the locked body's normal True return, whose
+            # final disturbance check has no await after it.
+            gate_generation = StrategyExecutor._orphan_gate_generation(strategy)
+            quarantined_before = getattr(strategy, "orphan_quarantined_at", None)
+            ctx: dict = {"clear_attempted": False}
+            released = False
+            try:
+                released = await StrategyExecutor._release_native_rejected_entry_locked(
+                    self, pending, _ctx=ctx,
+                )
+                return released
+            finally:
+                if released is not True:
+                    pending.pop("_native_rejection_released", None)
+                    if ctx["clear_attempted"]:
+                        await StrategyExecutor._reconcile_unreleased_exit(
+                            self, strategy, gate_generation, quarantined_before,
+                        )
+
+    async def _reconcile_unreleased_exit(
+        self, strategy: Any, gate_generation: int, quarantined_before: Any,
+    ) -> None:
+        """#2134: the release did not complete after it attempted the clear.
+
+        Caller holds the seat lock. The clear UPDATE may have committed (and the
+        runtime clear may have run) without the release completing, so the
+        required gate — the quarantine the release started from, strengthened
+        by anything that latched meanwhile — is restored at runtime and durably
+        re-asserted (queued on failure). The only case left untouched is a
+        clean, undisturbed clear whose runtime and durable gates are already
+        both cleared (e.g. a cancel landing during the dedup ack).
+        """
+        disturbed = self._orphan_gate_disturbed(strategy, gate_generation, quarantined_before)
+        runtime_cleared = getattr(strategy, "orphan_quarantined_at", None) is None
+        if disturbed is None and runtime_cleared:
+            return
+        try:
+            await self._restore_orphan_gate(
+                strategy, quarantined_before, disturbed or "release_not_completed",
+            )
+        except BaseException:
+            # A second cancel/error inside the re-assert: the re-assert keeps
+            # its item queued before propagating; make sure it is queued.
+            self._queue_orphan_gate_repersist(strategy, "release_exit_reconcile_interrupted")
+            raise
+
+    async def _release_native_rejected_entry_locked(
+        self, pending: dict, _ctx: Optional[dict] = None,
+    ) -> bool:
         """#2113: release an entry quarantine once native NT rejection is durable.
+
+        Caller holds the seat's orphan-gate lock (``_release_native_rejected_entry``).
 
         Mirrors the synchronous CrossTrade ``Rejected`` path (``_clear_orphan_state``)
         for an accepted webhook that NinjaTrader later rejected natively. Callers
@@ -22371,9 +23140,14 @@ class StrategyExecutor:
         ID, no Filled/PartFilled lifecycle, no execution on the seat/root in the
         entry window, no open ledger position for the strategy). Any DB error,
         ambiguity, or deferred clear keeps the quarantine (fail closed).
-        """
-        from sqlalchemy import text
 
+        #2134: every synchronous DB stage (identity + evidence, the late
+        recheck, the quarantine clear) runs via ``asyncio.to_thread`` under
+        bounded statement/lock timeouts, so a stalled DB cannot block the event
+        loop (including the session-flatten deadline monitor). Stage order is
+        unchanged: identity/evidence -> CT orders -> CT positions -> late
+        evidence -> clear.
+        """
         strategy = pending.get("strategy")
         order_db_id = pending.get("order_db_id")
         if strategy is None or not order_db_id:
@@ -22382,67 +23156,16 @@ class StrategyExecutor:
         root = instrument_root(str(pending.get("instrument") or strategy.instrument_id or "").replace(".v.0", ""))
         if not account or not root or int(getattr(strategy, "current_position", 0) or 0) != 0:
             return False
+        # #2134 round 3: snapshot the seat's gate generation + quarantine at the
+        # START of the release. Any gate event during any of the awaits below
+        # (DB stages, CT reads, clear, dedup ack) prevents a reported release.
+        gate_generation = StrategyExecutor._orphan_gate_generation(strategy)
+        quarantined_before = getattr(strategy, "orphan_quarantined_at", None)
         try:
-            with get_db() as db:
-                identities = db.execute(text("""
-                    SELECT ei.native_order_id, ei.finality_state, ei.source_account,
-                           lo.status, lo.live_strategy_id, lo.created_at
-                      FROM execution_intents ei
-                      JOIN live_orders lo ON lo.id = ei.live_order_id
-                     WHERE lo.id = :order_id
-                """), {"order_id": int(order_db_id)}).fetchall()
-                if len(identities) != 1:
-                    return False
-                identity = identities[0]
-                native_order_id = str(identity.native_order_id or "").strip()
-                if (
-                    not native_order_id or native_order_id == "0"
-                    or identity.finality_state != "rejected"
-                    or identity.status != "Rejected"
-                    or int(identity.live_strategy_id) != int(strategy.id)
-                    or str(identity.source_account or "").strip().casefold() != account.casefold()
-                    or identity.created_at is None
-                ):
-                    return False
-                evidence = db.execute(text("""
-                    SELECT
-                      (SELECT COUNT(*) FROM nt_executions ne
-                        WHERE ne.matched_order_id = :order_id
-                           OR (ne.order_id = :native_order_id
-                               AND LOWER(BTRIM(ne.account)) = LOWER(BTRIM(:account)))) AS executions,
-                      (SELECT COUNT(*) FROM nt_order_events e
-                        WHERE e.order_id = :native_order_id
-                          AND LOWER(BTRIM(e.account)) = LOWER(BTRIM(:account))
-                          AND LOWER(BTRIM(e.order_state)) IN
-                              ('filled', 'fill', 'partfilled', 'partfill', 'partiallyfilled')) AS fill_events,
-                      (SELECT COUNT(*) FROM nt_order_events e
-                        WHERE e.order_id = :native_order_id
-                          AND LOWER(BTRIM(e.account)) = LOWER(BTRIM(:account))
-                          AND LOWER(BTRIM(e.order_state)) IN ('rejected', 'reject')) AS rejection_events,
-                      (SELECT COUNT(*) FROM live_positions p
-                        WHERE p.live_strategy_id = :strategy_id
-                          AND p.closed_at IS NULL) AS open_positions,
-                      (SELECT COUNT(*) FROM nt_executions ne
-                        WHERE LOWER(BTRIM(ne.account)) = LOWER(BTRIM(:account))
-                          AND UPPER(split_part(BTRIM(ne.instrument), ' ', 1)) = :root
-                          AND ne.nt_time BETWEEN
-                              (CAST(:created_at AS timestamp) AT TIME ZONE 'UTC') - INTERVAL '120 seconds'
-                              AND (CAST(:created_at AS timestamp) AT TIME ZONE 'UTC') + INTERVAL '450 seconds'
-                      ) AS seat_fills
-                """), {
-                    "order_id": int(order_db_id), "native_order_id": native_order_id,
-                    "account": account, "strategy_id": int(strategy.id), "root": root,
-                    "created_at": identity.created_at,
-                }).fetchone()
-            if (
-                evidence is None
-                or int(evidence.executions or 0) != 0
-                or int(evidence.fill_events or 0) != 0
-                or int(evidence.rejection_events or 0) < 1
-                or int(evidence.open_positions or 0) != 0
-                or int(evidence.seat_fills or 0) != 0
-            ):
-                return False
+            proof = await asyncio.to_thread(
+                self._native_rejection_identity_and_evidence,
+                int(order_db_id), int(strategy.id), account, root,
+            )
         except Exception as exc:  # noqa: BLE001 — uncertainty never releases quarantine
             log.warning(
                 "native_rejection_release_check_failed: strategy_id=%s live_order_id=%s error_type=%s "
@@ -22450,7 +23173,9 @@ class StrategyExecutor:
                 getattr(strategy, "id", "?"), order_db_id, type(exc).__name__,
             )
             return False
-
+        if proof is None:
+            return False
+        native_order_id, intent_created_at = proof
         # Strict CrossTrade working-order read for the seat account. A durable
         # native rejection proves THIS order cannot fill; it does not prove the
         # account has no other resting/working order that could. Any order on the
@@ -22495,10 +23220,20 @@ class StrategyExecutor:
                 len(broker_positions) if isinstance(broker_positions, list) else "unreadable",
             )
             return False
-        # (b) then re-run the native fill-evidence check through NOW.
-        late_evidence = self._native_rejection_late_fill_evidence(
-            order_db_id, native_order_id, account, root, identity.created_at,
-        )
+        # (b) then re-run the native fill-evidence check through NOW, off the
+        #     event loop under bounded timeouts (#2134). The helper returns None
+        #     on any read failure; a failure to even schedule it also refuses.
+        try:
+            late_evidence = await asyncio.to_thread(
+                self._native_rejection_late_fill_evidence,
+                order_db_id, native_order_id, account, root, intent_created_at,
+            )
+        except Exception as exc:  # noqa: BLE001 — unreadable evidence never releases
+            log.warning(
+                "native_rejection_late_evidence_read_failed: live_order_id=%s error_type=%s",
+                order_db_id, type(exc).__name__,
+            )
+            late_evidence = None
         if late_evidence != 0:
             log.warning(
                 "native_rejection_release_refused: reason=late_fill_evidence strategy_id=%d "
@@ -22508,12 +23243,38 @@ class StrategyExecutor:
             )
             return False
 
-        self._clear_orphan_state(strategy)
-        if getattr(strategy, "orphan_quarantined_at", None) is not None:
+        # The awaits above yield the loop; never clear onto a seat whose gate
+        # moved meanwhile (new position, (re)quarantine, suppression, or any
+        # gate-generation bump since the start of this release).
+        disturbed = self._orphan_gate_disturbed(strategy, gate_generation, quarantined_before)
+        if disturbed is not None:
+            log.warning(
+                "native_rejection_release_refused: reason=%s strategy_id=%d "
+                "live_order_id=%s native_order_id=%s",
+                "position_changed" if disturbed == "position_nonzero" else disturbed,
+                strategy.id, order_db_id, native_order_id,
+            )
+            return False
+        cleared = await self._clear_orphan_state_offloaded(
+            strategy, gate_generation=gate_generation, quarantined_before=quarantined_before,
+            **({"ctx": _ctx} if _ctx is not None else {}),
+        )
+        if cleared is not True or getattr(strategy, "orphan_quarantined_at", None) is not None:
             log.warning(
                 "native_rejection_quarantine_release_deferred: strategy_id=%d live_order_id=%s "
                 "native_order_id=%s — clear not confirmed; quarantine retained",
                 strategy.id, order_db_id, native_order_id,
+            )
+            return False
+        # Final re-check before declaring success (and before callers drop the
+        # pending entry): the clear's dedup-ack await also yields the loop.
+        disturbed = self._orphan_gate_disturbed(strategy, gate_generation, quarantined_before)
+        if disturbed is not None:
+            await self._restore_orphan_gate(strategy, quarantined_before, disturbed)
+            log.warning(
+                "native_rejection_quarantine_release_deferred: strategy_id=%d live_order_id=%s "
+                "native_order_id=%s reason=%s — gate disturbed after clear; quarantine restored",
+                strategy.id, order_db_id, native_order_id, disturbed,
             )
             return False
         pending["_native_rejection_released"] = True
@@ -22536,6 +23297,217 @@ class StrategyExecutor:
                 strategy.id, count, datetime.utcfromtimestamp(pause_until).strftime("%H:%M:%S"),
             )
         return True
+
+    def _native_rejection_sweep_candidates(self, strategy_ids: list[int]) -> list[dict]:
+        """#2134: one bounded read selecting seats whose quarantine is a native rejection.
+
+        A seat qualifies only when it is enabled, quarantined, not
+        recovery-suppressed, and its MOST RECENT live_orders row (of any kind)
+        is ``Rejected`` with exactly one execution_intents row that is
+        finality ``rejected``, carries a non-empty native order id other than
+        '0', and was created no earlier than 5s before the quarantine (so the
+        quarantine is about this order). This is a pre-filter only: every
+        candidate still passes the full ``_release_native_rejected_entry``
+        sequence. Raises on any DB error (caller keeps quarantine).
+        """
+        from sqlalchemy import text
+
+        if not strategy_ids:
+            return []
+        with get_db_bounded(
+            statement_timeout=_NATIVE_REJECTION_SWEEP_STATEMENT_TIMEOUT,
+            lock_timeout=_NATIVE_REJECTION_SWEEP_LOCK_TIMEOUT,
+        ) as db:
+            rows = db.execute(text("""
+                SELECT ls.id AS strategy_id, lo.id AS order_db_id, lo.contract_symbol,
+                       ls.orphan_quarantined_at
+                  FROM live_strategies ls
+                  JOIN LATERAL (
+                        SELECT o.id, o.status, o.contract_symbol
+                          FROM live_orders o
+                         WHERE o.live_strategy_id = ls.id
+                         ORDER BY o.created_at DESC, o.id DESC
+                         LIMIT 1
+                       ) lo ON TRUE
+                  JOIN execution_intents ei ON ei.live_order_id = lo.id
+                 WHERE ls.id = ANY(:ids)
+                   AND ls.is_enabled
+                   AND ls.orphan_quarantined_at IS NOT NULL
+                   AND ls.orphan_recovery_suppressed = FALSE
+                   AND lo.status = 'Rejected'
+                   AND ei.finality_state = 'rejected'
+                   AND COALESCE(BTRIM(ei.native_order_id), '') NOT IN ('', '0')
+                   AND ei.created_at >=
+                       (ls.orphan_quarantined_at AT TIME ZONE 'UTC') - INTERVAL '5 seconds'
+                   AND (SELECT COUNT(*) FROM execution_intents e2
+                         WHERE e2.live_order_id = lo.id) = 1
+                 ORDER BY ls.orphan_quarantined_at, ls.id
+            """), {"ids": [int(sid) for sid in strategy_ids]}).fetchall()
+        return [
+            {
+                "strategy_id": int(row.strategy_id),
+                "order_db_id": int(row.order_db_id),
+                "instrument": str(row.contract_symbol or ""),
+            }
+            for row in rows
+        ]
+
+    async def _sweep_native_rejected_quarantines(self, phase: str = "periodic") -> int:
+        """#2134: release restart-orphaned native-rejection entry quarantines.
+
+        ``_release_native_rejected_entry`` (#2113) only runs from the in-memory
+        ``_pending_orders`` loop, which is not rebuilt at startup — so a seat
+        whose entry was natively rejected before a restart stayed quarantined
+        forever. This sweep reconstructs the pending dict for such seats and
+        feeds it to the SAME release sequence (identity -> evidence -> CT
+        orders -> CT positions -> late-evidence recheck -> clear); nothing in
+        that sequence is relaxed here.
+
+        Seats with an in-memory pending entry are left to the pending loop.
+        At most ``_NATIVE_REJECTION_SWEEP_MAX_ATTEMPTS`` release attempts run
+        per pass, and a seat whose attempt did not release backs off for
+        ``_NATIVE_REJECTION_SWEEP_BACKOFF_S``. Every error keeps the
+        quarantine and is swallowed (logged) so the main loop never dies here.
+        Returns the number of seats released.
+        """
+        # Startup logs every kept seat once; the 60s periodic pass logs static
+        # filter outcomes at debug so ~dozens of quarantined seats cannot spam.
+        filter_level = logging.INFO if phase == "startup" else logging.DEBUG
+        if not hasattr(self, "_native_rejection_sweep_backoff"):
+            self._native_rejection_sweep_backoff: dict[int, float] = {}
+        backoff = self._native_rejection_sweep_backoff
+        # Durable gate re-asserts that failed earlier are retried first and
+        # regardless of session-flatten deferral: they only strengthen a gate.
+        try:
+            await self._retry_orphan_gate_repersists()
+        except Exception as exc:  # noqa: BLE001 — the runtime latch stays; retried next pass
+            log.error(
+                "native_rejection_sweep_error: phase=%s stage=gate_repersist error_type=%s",
+                phase, type(exc).__name__,
+            )
+        try:
+            if getattr(self, "broker", None) != "crosstrade":
+                return 0
+            if self._reconcile_deferred_for_session_flatten():
+                log.info("native_rejection_sweep_kept: phase=%s reason=session_flatten_deferred", phase)
+                return 0
+            pending_ids = {
+                int(p["strategy"].id) for p in self._pending_orders if p.get("strategy") is not None
+            }
+            eligible: dict[int, Any] = {}
+            for strategy in self.strategies:
+                if getattr(strategy, "orphan_quarantined_at", None) is None:
+                    continue
+                reason = self._native_rejection_sweep_block_reason(strategy, pending_ids)
+                if reason is not None:
+                    log.log(
+                        filter_level,
+                        "native_rejection_sweep_kept: phase=%s strategy_id=%d reason=%s",
+                        phase, strategy.id, reason,
+                    )
+                    continue
+                eligible[int(strategy.id)] = strategy
+            if not eligible:
+                return 0
+            candidates = await asyncio.to_thread(
+                self._native_rejection_sweep_candidates, sorted(eligible),
+            )
+        except Exception as exc:  # noqa: BLE001 — a failed selection keeps every quarantine
+            log.error(
+                "native_rejection_sweep_error: phase=%s stage=select error_type=%s — quarantines retained",
+                phase, type(exc).__name__,
+            )
+            return 0
+
+        candidate_ids = {c["strategy_id"] for c in candidates}
+        for sid in sorted(set(eligible) - candidate_ids):
+            log.log(
+                filter_level,
+                "native_rejection_sweep_kept: phase=%s strategy_id=%d reason=rejection_unproven",
+                phase, sid,
+            )
+
+        released = 0
+        attempts = 0
+        for candidate in candidates:
+            sid = candidate["strategy_id"]
+            strategy = eligible.get(sid)
+            if strategy is None:
+                continue  # the read is scoped to eligible ids; defence in depth
+            now = _time_mod.monotonic()
+            if backoff.get(sid, 0.0) > now:
+                log.log(
+                    filter_level,
+                    "native_rejection_sweep_kept: phase=%s strategy_id=%d reason=backoff",
+                    phase, sid,
+                )
+                continue
+            if attempts >= _NATIVE_REJECTION_SWEEP_MAX_ATTEMPTS:
+                log.info(
+                    "native_rejection_sweep_kept: phase=%s strategy_id=%d reason=pass_budget",
+                    phase, sid,
+                )
+                continue
+            # Re-check in-memory state after the awaited DB read: a send or
+            # suppression may have landed in between.
+            pending_ids = {
+                int(p["strategy"].id) for p in self._pending_orders if p.get("strategy") is not None
+            }
+            reason = (
+                "not_quarantined" if getattr(strategy, "orphan_quarantined_at", None) is None
+                else self._native_rejection_sweep_block_reason(strategy, pending_ids)
+            )
+            if reason is not None:
+                log.info(
+                    "native_rejection_sweep_kept: phase=%s strategy_id=%d reason=%s",
+                    phase, sid, reason,
+                )
+                continue
+            attempts += 1
+            pending = {
+                "strategy": strategy,
+                "order_db_id": candidate["order_db_id"],
+                "instrument": candidate["instrument"],
+                "_native_rejection_sweep": True,
+            }
+            try:
+                ok = await self._release_native_rejected_entry(pending)
+            except Exception as exc:  # noqa: BLE001 — a failed release keeps quarantine
+                backoff[sid] = _time_mod.monotonic() + _NATIVE_REJECTION_SWEEP_BACKOFF_S
+                log.error(
+                    "native_rejection_sweep_error: phase=%s stage=release strategy_id=%d "
+                    "live_order_id=%s error_type=%s — quarantine retained",
+                    phase, sid, candidate["order_db_id"], type(exc).__name__,
+                )
+                continue
+            if ok:
+                released += 1
+                backoff.pop(sid, None)
+                log.warning(
+                    "native_rejection_sweep_released: phase=%s strategy_id=%d live_order_id=%s",
+                    phase, sid, candidate["order_db_id"],
+                )
+            else:
+                backoff[sid] = _time_mod.monotonic() + _NATIVE_REJECTION_SWEEP_BACKOFF_S
+                log.warning(
+                    "native_rejection_sweep_kept: phase=%s strategy_id=%d live_order_id=%s "
+                    "reason=release_refused backoff_s=%d",
+                    phase, sid, candidate["order_db_id"], int(_NATIVE_REJECTION_SWEEP_BACKOFF_S),
+                )
+        return released
+
+    @staticmethod
+    def _native_rejection_sweep_block_reason(strategy: Any, pending_ids: set[int]) -> Optional[str]:
+        """#2134: in-memory reasons a quarantined seat must not be swept."""
+        if getattr(strategy, "orphan_recovery_suppressed", False):
+            return "recovery_suppressed"
+        if getattr(strategy, "_session_close_recovery_suppressed", False):
+            return "session_close_recovery_suppressed"
+        if int(getattr(strategy, "current_position", 0) or 0) != 0:
+            return "nonzero_position"
+        if int(strategy.id) in pending_ids:
+            return "pending_entry"
+        return None
 
     def _try_nt_entry_only_recovery(self, pending: dict) -> bool:
         """Issue #352: NT-execution-backed entry-only recovery for CT-lag misses.
@@ -25968,6 +26940,19 @@ class StrategyExecutor:
             log.info("executor_shutdown_after_position_reconciliation")
             return
 
+        # #2134: `_pending_orders` is not rebuilt at startup, so the #2113
+        # pending-loop release can never reach a seat whose entry was natively
+        # rejected before this restart. Sweep those seats now that strategies
+        # are loaded and positions reconciled; the main loop repeats it.
+        try:
+            await self._sweep_native_rejected_quarantines(phase="startup")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — startup never fails on the sweep
+            log.error("native_rejection_sweep_error: phase=startup stage=pass error_type=%s",
+                      type(exc).__name__)
+        self._last_native_rejection_sweep = _time_mod.monotonic()
+
         # V4.1.7: Replay today's signal history to set warmup position state
         await self._warmup_position_state()
 
@@ -26112,6 +27097,25 @@ class StrategyExecutor:
                         log.error("periodic_reconcile_error: %s", str(e))
                     else:
                         self._timing_finish()
+
+                # #2134: periodic restart-orphaned native-rejection sweep. The
+                # sweep itself defers under session-flatten pressure and never
+                # raises; this guard is defence in depth for the main loop.
+                if (
+                    self.broker == "crosstrade"
+                    and now - getattr(self, "_last_native_rejection_sweep", 0.0)
+                    >= _NATIVE_REJECTION_SWEEP_INTERVAL_S
+                ):
+                    self._last_native_rejection_sweep = now
+                    try:
+                        await self._sweep_native_rejected_quarantines(phase="periodic")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 — never escape the main loop
+                        log.error(
+                            "native_rejection_sweep_error: phase=periodic stage=pass error_type=%s",
+                            type(exc).__name__,
+                        )
 
                 # V4.1.5: Debug counters for signal pipeline diagnosis
                 _dbg_session_blocked = 0
