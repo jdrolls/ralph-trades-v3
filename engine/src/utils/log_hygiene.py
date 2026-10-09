@@ -75,13 +75,19 @@ class SecretRedactingFilter(logging.Filter):
             if redacted != message:
                 record.msg = redacted
                 record.args = None
-        if record.exc_info and not record.exc_text:
-            # Pre-render the traceback so Formatter.format uses the redacted text.
-            record.exc_text = logging.Formatter().formatException(record.exc_info)
-        if record.exc_text:
-            record.exc_text = redact_secrets(record.exc_text)
         if record.stack_info:
             record.stack_info = redact_secrets(record.stack_info)
+        if record.exc_info and not record.exc_text:
+            # Pre-render the traceback so Formatter.format uses the redacted text.
+            try:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            except Exception:
+                # Unrenderable exc_info would make the handler drop the record;
+                # keep the message and a redacted summary instead.
+                record.exc_text = f"(unrenderable exc_info: {record.exc_info!r})"
+                record.exc_info = None
+        if record.exc_text:
+            record.exc_text = redact_secrets(record.exc_text)
 
 
 def quiet_http_client_loggers(level: int = logging.WARNING) -> None:

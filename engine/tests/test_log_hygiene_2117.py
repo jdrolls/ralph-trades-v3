@@ -276,6 +276,12 @@ def test_filter_never_raises_on_malformed_exc_info():
     rec = _record("x")
     rec.exc_info = (ValueError, ValueError("x"), "invalid-tb")
     assert SecretRedactingFilter().filter(rec) is True
+    # The record must still format (not be dropped by the handler).
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.addFilter(SecretRedactingFilter())
+    handler.handle(rec)
+    assert "unrenderable exc_info" in stream.getvalue()
 
 
 def test_handle_error_path_does_not_leak_to_stderr(isolated_root, capsys):
