@@ -116,7 +116,7 @@ def test_cosmetic_changes_do_not_change_hash():
         LIMIT = {"ES": "MES"}
 
         class Exec:
-            def size(self, strategy, qty):
+            def size(self, strategy, qty: int) -> int:
                 """A totally different docstring."""
                 log.info("sizing %s", qty)
                 if qty <= 0:   # trailing comment
@@ -352,7 +352,7 @@ def test_mapped_constant_change_without_bump_fails(tmp_path):
     assert _codes(guard.check(tmp_path, manifest)) == ["semantic_change_without_bump"]
 
 
-def test_settings_default_is_discovered_and_only_default_is_hashed(tmp_path):
+def test_settings_field_is_discovered_and_hashed_in_full(tmp_path):
     (tmp_path / "engine" / "src").mkdir(parents=True)
     (tmp_path / "engine" / "src" / "config.py").write_text(textwrap.dedent('''
         class Settings:
@@ -364,8 +364,24 @@ def test_settings_default_is_discovered_and_only_default_is_hashed(tmp_path):
     assert deps == {"engine/src/config.py::Settings.ralph_k"}
     cfg = (tmp_path / "engine" / "src" / "config.py").read_text()
     h = guard.symbol_hash_from_source(cfg, "Settings.ralph_k")
-    assert h == guard.symbol_hash_from_source(cfg.replace("old words", "new words"), "Settings.ralph_k")
     assert h != guard.symbol_hash_from_source(cfg.replace("0.5", "0.7"), "Settings.ralph_k")
+    # Sol round 5: the annotation drives pydantic coercion; Field(...) is hashed whole.
+    assert h != guard.symbol_hash_from_source(cfg.replace("ralph_k: float", "ralph_k: str"), "Settings.ralph_k")
+    assert h != guard.symbol_hash_from_source(cfg.replace("old words", "new words"), "Settings.ralph_k")
+
+
+def test_annotations_are_hashed_everywhere():
+    base = "def f(x: int) -> int:\n    y: int = x\n    return y\n"
+    for changed in ("def f(x: str) -> int:\n    y: int = x\n    return y\n",
+                    "def f(x: int) -> str:\n    y: int = x\n    return y\n",
+                    "def f(x: int) -> int:\n    y: str = x\n    return y\n"):
+        assert _hash(base, "f") != _hash(changed, "f")
+    assert guard.module_hash_from_source(base) != guard.module_hash_from_source(base.replace("x: int", "x: str"))
+
+
+def test_only_docstrings_of_modules_classes_functions_are_dropped():
+    base = "def f(x):\n    if x:\n        'not a docstring'\n        return 1\n    return 2\n"
+    assert _hash(base, "f") != _hash(base.replace("        'not a docstring'\n", ""), "f")
 
 
 def _copy_repo_subset(tmp_path: Path) -> Path:
@@ -585,6 +601,19 @@ def test_cost_model_file_is_excluded_from_backstop():
     assert "engine/src/backtest/execution_profile.py" not in files
     assert "engine/src/live/executor.py" in files and "engine/src/tradovate/client.py" in files
     assert set(files) == set(manifest["backstop"]["files"])
+
+
+def test_sol_probe_faithful_setting_annotation_bool_to_str_trips_guard(tmp_path):
+    """Sol round 5: `bool` -> `str` makes "false" truthy, turning faithful mode on."""
+    manifest = _copy_repo_subset(tmp_path)
+    _mutate(tmp_path / "engine/src/config.py",
+            "ralph_live_backtest_faithful: bool = Field(default=False)",
+            "ralph_live_backtest_faithful: str = Field(default=False)")
+    problems = guard.check(tmp_path, manifest)
+    fn_problem = _assert_trips(problems, "executor_order_translation")
+    assert "engine/src/config.py::Settings.ralph_live_backtest_faithful" in fn_problem["symbols"]
+    assert any(p["code"] == "unacknowledged_module_change" and p["symbols"] == ["engine/src/config.py"]
+               for p in problems)
 
 
 def test_waiver_with_order_effect_is_rejected(tmp_path):

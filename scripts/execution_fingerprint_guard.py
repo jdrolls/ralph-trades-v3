@@ -23,7 +23,8 @@ Two layers:
 Normalization (so cosmetic edits never trip the guard):
   * parsed with ``ast`` — comments and whitespace do not exist;
   * docstrings removed from every function/class body;
-  * type annotations removed; pydantic ``Field(...)`` hashes only its default;
+  * NOTHING else is dropped: annotations, ``Field(...)`` arguments and every
+    AST field are hashed (annotations are runtime-significant for pydantic);
   * logging calls ARE hashed (argument purity cannot be proven: properties,
     ``__getitem__`` and operators can run code), and string literals,
     including embedded SQL, are hashed verbatim; such edits need
@@ -61,8 +62,11 @@ DEFAULT_MANIFEST = Path("scripts/execution_fingerprint_sources.json")
 COMPONENTS_FILE = Path("scripts/archetype_verify.py")
 COMPONENTS_NAME = "EXECUTION_FINGERPRINT_COMPONENTS"
 
-# Fields that never carry execution semantics.
-_SKIP_FIELDS = frozenset({"type_comment", "kind", "annotation", "returns", "ctx"})
+# Nothing in the AST is dropped: annotations are runtime-significant
+# (pydantic coerces settings by them), and every other field is kept so the
+# only normalization is the parser's own (comments, whitespace) plus
+# docstrings of modules, classes and functions.
+_SKIP_FIELDS: frozenset = frozenset()
 
 
 class GuardError(Exception):
@@ -96,10 +100,10 @@ class _Strip(ast.NodeTransformer):
 
     def generic_visit(self, node):
         super().generic_visit(node)
-        for field in ("body", "orelse", "finalbody"):
-            value = getattr(node, field, None)
-            if isinstance(value, list) and value and isinstance(value[0], ast.stmt):
-                setattr(node, field, self._clean_body(value))
+        # Docstrings only: the first string statement of a module, class or
+        # function body.  No other statement is ever removed.
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            node.body = self._clean_body(node.body)
         return node
 
 
@@ -125,23 +129,17 @@ def _serialize(node) -> object:
     return node
 
 
-def _assignment_value(node: ast.stmt, name: str) -> Optional[ast.AST]:
-    """Value node of ``name = ...`` / ``name: T = ...``, else None.  A pydantic
-    ``Field(...)`` hashes only its default, not its description."""
-    value = None
+def _assignment_stmt(node: ast.stmt, name: str) -> Optional[ast.stmt]:
+    """The whole ``name = ...`` / ``name: T = ...`` statement, else None.  The
+    statement is hashed in full: target, annotation (runtime-significant for
+    pydantic settings), value, and every ``Field(...)`` argument."""
     if isinstance(node, ast.Assign):
         if any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
-            value = node.value
+            return node
     elif isinstance(node, ast.AnnAssign):
         if isinstance(node.target, ast.Name) and node.target.id == name:
-            value = node.value
-    if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "Field":
-        for kw in value.keywords:
-            if kw.arg in ("default", "default_factory"):
-                return kw.value
-        if value.args:
-            return value.args[0]
-    return value
+            return node
+    return None
 
 
 def _find_symbol(tree: ast.Module, symbol: str) -> ast.AST:
@@ -157,9 +155,9 @@ def _find_symbol(tree: ast.Module, symbol: str) -> ast.AST:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == part:
                 found = node
             elif last:
-                value = _assignment_value(node, part)
-                if value is not None:
-                    found = value
+                stmt = _assignment_stmt(node, part)
+                if stmt is not None:
+                    found = stmt
         if found is None:
             raise SymbolNotFound(f"symbol {symbol!r} not found (missing part {part!r})")
         if not last:
