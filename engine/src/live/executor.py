@@ -44,6 +44,7 @@ from src.live.execution_ledger import ShadowExecutionLedger
 from src.live._containment_audit import ContainmentAudit
 from src.live.execution_contract import (
     loaded_view_from_strategy,
+    recording_enabled as execution_contract_recording_enabled,
     schedule_contract_recording,
 )
 from src.live._loop_timing import LoopTiming
@@ -3897,6 +3898,9 @@ class StrategyExecutor:
         raises, and tolerates partially constructed executors.
         """
         try:
+            # Disabled means zero work on the event loop: no snapshot capture.
+            if not execution_contract_recording_enabled():
+                return
             strategies = list(getattr(self, "strategies", None) or [])
             if not strategies:
                 return

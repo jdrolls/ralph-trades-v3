@@ -832,3 +832,54 @@ def test_pg_default_writer_never_checks_out_the_trading_pool(pg, monkeypatch):
         event.remove(connection.sync_engine.pool, "checkout", listener)
         writer.dispose()
     assert checkouts == []
+
+
+def test_report_exit_codes_distinguish_indeterminate():
+    report = _load_script("execution_contract_report.py")
+    assert report.exit_code([]) == 0
+    assert report.exit_code([{"status": "match"}, {"status": "cost_only_drift"},
+                             {"status": "link_only_drift"}]) == 0
+    assert report.exit_code([{"status": "match"}, {"status": "executable_drift"}]) == 1
+    assert report.exit_code([{"status": "no_contract"}]) == 1
+    assert report.exit_code([{"status": "current_unavailable"}]) == 2
+    # Indeterminate wins over drift: an unevaluated seat could hide drift.
+    assert report.exit_code([{"status": "executable_drift"},
+                             {"status": "current_unavailable"}]) == 2
+    assert report.exit_code([{"status": "something_new"}]) == 2
+
+
+def test_report_main_returns_2_for_current_unavailable(monkeypatch):
+    report = _load_script("execution_contract_report.py")
+
+    class _DB:
+        def execute(self, *_a, **_k):
+            return SimpleNamespace(fetchall=lambda: [(5,)])
+
+    @contextmanager
+    def fake_get_db():
+        yield _DB()
+
+    monkeypatch.setattr("src.database.connection.get_db", fake_get_db)
+    monkeypatch.setattr(ec, "compare_to_first_contract",
+                        lambda db, sid, **kw: {"live_strategy_id": sid, "status": "current_unavailable",
+                                               "first": None, "current": None, "drift": None})
+    assert report.main(["--json"]) == 2
+
+
+def test_kill_switch_skips_snapshot_capture_in_executor(monkeypatch):
+    from src.live.executor import StrategyExecutor
+
+    monkeypatch.setenv("RALPH_EXECUTION_CONTRACT_RECORDING", "off")
+    executor = StrategyExecutor.__new__(StrategyExecutor)
+    executor.strategies = [SimpleNamespace(id=3)]
+    executor.broker = "crosstrade"
+    executor._resolve_crosstrade_order_format = lambda s: pytest.fail("order format resolved")
+    with patch("src.live.executor.loaded_view_from_strategy",
+               side_effect=AssertionError("snapshot captured")) as view, \
+         patch("src.live.executor.schedule_contract_recording") as sched, \
+         patch("src.config.get_settings", side_effect=AssertionError("settings read")):
+        executor._schedule_execution_contract_recording()
+    view.assert_not_called()
+    sched.assert_not_called()
+    monkeypatch.setenv("RALPH_EXECUTION_CONTRACT_RECORDING", "1")
+    assert ec.recording_enabled() is True

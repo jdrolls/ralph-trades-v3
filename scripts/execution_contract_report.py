@@ -7,8 +7,14 @@ reports executable drift separately from cost-only and link-only drift.
 
     execution_contract_report.py [--strategy-id N ...] [--all] [--json]
 
-Exit codes: 0 = no executable drift, 1 = executable drift or a seat without
-any recorded contract, 2 = error. Read-only (SET TRANSACTION READ ONLY).
+Exit codes:
+  0 = every seat evaluated: match, cost_only_drift or link_only_drift
+  1 = executable drift, or a seat without any recorded contract
+  2 = could not evaluate: query/runtime error, or any seat whose status is
+      indeterminate (current_unavailable, or any status this report does not
+      recognize). Takes precedence over 1, because an unevaluated seat
+      could be hiding drift.
+Read-only (SET TRANSACTION READ ONLY).
 """
 from __future__ import annotations
 
@@ -82,8 +88,19 @@ def main(argv=None) -> int:
         print(json.dumps(rows, indent=2, sort_keys=True, default=str))
     else:
         print(format_table(rows))
-    bad = [r for r in rows if r["status"] in ("executable_drift", "no_contract")]
-    return 1 if bad else 0
+    return exit_code(rows)
+
+
+EVALUATED_OK = frozenset({"match", "cost_only_drift", "link_only_drift"})
+DRIFT = frozenset({"executable_drift", "no_contract"})
+
+
+def exit_code(rows) -> int:
+    """2 = could not evaluate (indeterminate status), 1 = drift, 0 = clean."""
+    statuses = {r.get("status") for r in rows}
+    if statuses - EVALUATED_OK - DRIFT:
+        return 2
+    return 1 if statuses & DRIFT else 0
 
 
 if __name__ == "__main__":

@@ -883,6 +883,15 @@ def _executor_pool() -> concurrent.futures.ThreadPoolExecutor:
     return _pool
 
 
+def recording_enabled() -> bool:
+    """Kill switch: ``RALPH_EXECUTION_CONTRACT_RECORDING=0|false|off|no`` disables
+    the writer. Checked by the executor BEFORE any snapshot work."""
+    try:
+        return os.environ.get(_KILL_SWITCH_ENV, "1").strip().lower() not in {"0", "false", "off", "no"}
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def schedule_contract_recording(loaded_views: Iterable[Mapping[str, Any]]) -> bool:
     """Schedule the write off the event loop. Never awaits, never raises.
 
@@ -894,7 +903,7 @@ def schedule_contract_recording(loaded_views: Iterable[Mapping[str, Any]]) -> bo
     """
     global _inflight
     try:
-        if os.environ.get(_KILL_SWITCH_ENV, "1").strip().lower() in {"0", "false", "off", "no"}:
+        if not recording_enabled():
             return False
         loop = asyncio.get_running_loop()
     except Exception:  # noqa: BLE001 - includes RuntimeError (no running loop)
