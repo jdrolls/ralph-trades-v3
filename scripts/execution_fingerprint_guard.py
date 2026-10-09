@@ -14,11 +14,11 @@ normalized-AST hash and the component version it was recorded at.
 Normalization (so cosmetic edits never trip the guard):
   * parsed with ``ast`` — comments and whitespace do not exist;
   * docstrings removed from every function/class body;
-  * bare logging statements removed (``log.info(...)`` / ``logger.*`` /
-    ``logging.*`` expression statements — message wording is not semantics);
-  * type annotations removed;
-  * multi-line string literals (embedded SQL) lose `--` line comments and
-    whitespace runs collapse;
+  * type annotations removed; pydantic ``Field(...)`` hashes only its default;
+  * logging calls ARE hashed (argument purity cannot be proven: properties,
+    ``__getitem__`` and operators can run code), and string literals,
+    including embedded SQL, are hashed verbatim; such edits need
+    ``record --acknowledge-nonsemantic``;
   * serialized with a version-stable walker that omits ``None``/empty fields,
     so the hash is identical across Python 3.11-3.13 ``ast`` shapes.
 
@@ -52,10 +52,6 @@ DEFAULT_MANIFEST = Path("scripts/execution_fingerprint_sources.json")
 COMPONENTS_FILE = Path("scripts/archetype_verify.py")
 COMPONENTS_NAME = "EXECUTION_FINGERPRINT_COMPONENTS"
 
-_LOG_RECEIVERS = frozenset({"log", "logger", "_log", "_logger", "logging", "LOG"})
-_LOG_METHODS = frozenset({
-    "debug", "info", "warning", "warn", "error", "exception", "critical", "log",
-})
 # Fields that never carry execution semantics.
 _SKIP_FIELDS = frozenset({"type_comment", "kind", "annotation", "returns", "ctx"})
 
@@ -80,71 +76,11 @@ def _is_docstring(stmt: ast.stmt) -> bool:
     )
 
 
-def _pure_expr(node) -> bool:
-    """True when evaluating ``node`` cannot have a side effect: constants,
-    names, attribute/subscript loads, operators, f-strings and displays built
-    only from those.  Calls, walrus, lambdas, comprehensions, await and yield
-    are impure."""
-    if isinstance(node, (ast.Constant, ast.Name)):
-        return True
-    if isinstance(node, ast.Attribute):
-        return _pure_expr(node.value)
-    if isinstance(node, ast.Subscript):
-        return _pure_expr(node.value) and _pure_expr(node.slice)
-    if isinstance(node, ast.Slice):
-        return all(_pure_expr(p) for p in (node.lower, node.upper, node.step) if p is not None)
-    if isinstance(node, ast.JoinedStr):
-        return all(_pure_expr(v) for v in node.values)
-    if isinstance(node, ast.FormattedValue):
-        return _pure_expr(node.value) and (node.format_spec is None or _pure_expr(node.format_spec))
-    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
-        return all(_pure_expr(e) for e in node.elts)
-    if isinstance(node, ast.Dict):
-        return (all(_pure_expr(k) for k in node.keys if k is not None)
-                and all(_pure_expr(v) for v in node.values))
-    if isinstance(node, ast.BinOp):
-        return _pure_expr(node.left) and _pure_expr(node.right)
-    if isinstance(node, ast.UnaryOp):
-        return _pure_expr(node.operand)
-    if isinstance(node, ast.BoolOp):
-        return all(_pure_expr(v) for v in node.values)
-    if isinstance(node, ast.Compare):
-        return _pure_expr(node.left) and all(_pure_expr(c) for c in node.comparators)
-    if isinstance(node, ast.IfExp):
-        return _pure_expr(node.test) and _pure_expr(node.body) and _pure_expr(node.orelse)
-    if isinstance(node, ast.Starred):
-        return _pure_expr(node.value)
-    return False
-
-
-def _is_log_statement(stmt: ast.stmt) -> bool:
-    """A droppable logging statement: ``log.<level>(...)`` whose every argument
-    is side-effect free.  A logging call that computes anything (a call, a
-    walrus, ...) stays in the hash because it can change state."""
-    if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
-        return False
-    call = stmt.value
-    func = call.func
-    if not isinstance(func, ast.Attribute) or func.attr not in _LOG_METHODS:
-        return False
-    recv = func.value
-    is_logger = (
-        (isinstance(recv, ast.Name) and recv.id in _LOG_RECEIVERS)
-        # self.log.info(...) / self._logger.warning(...)
-        or (isinstance(recv, ast.Attribute) and recv.attr in _LOG_RECEIVERS and _pure_expr(recv))
-    )
-    if not is_logger:
-        return False
-    return all(_pure_expr(a) for a in call.args) and all(_pure_expr(k.value) for k in call.keywords)
-
-
 class _Strip(ast.NodeTransformer):
     def _clean_body(self, body: list) -> list:
         out = []
         for i, stmt in enumerate(body):
             if i == 0 and _is_docstring(stmt):
-                continue
-            if _is_log_statement(stmt):
                 continue
             out.append(stmt)
         return out
@@ -355,6 +291,67 @@ def discover_dependencies(root: Path, path: str, symbol: str, cache: dict) -> se
     return deps
 
 
+def _defined_functions(body: Iterable[ast.stmt]) -> set:
+    return {n.name for n in body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+
+
+def discover_callees(root: Path, path: str, symbol: str, cache: dict) -> tuple:
+    """Resolve calls inside a mapped function to in-repo functions.
+
+    Returns ``(resolved, unresolved)``: ``resolved`` is a set of
+    ``path::symbol`` refs for ``self._m()`` / ``cls._m()`` methods of the owning
+    class, module-level functions of the same module, and functions imported
+    from in-repo modules (``src.*`` or relative).  ``unresolved`` lists call
+    expressions that cannot be resolved statically (attribute calls on other
+    objects, ``getattr`` results, builtins and third-party code)."""
+    root = Path(root)
+    tree = _parse(_read(root, path, cache))
+    node = _find_symbol(tree, symbol)
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return set(), []
+    module_funcs = _defined_functions(tree.body)
+    imports = _imported_names(root, path, tree.body)
+    imports.update(_imported_names(root, path, ast.walk(node)))
+    owner_name, owner_methods = None, set()
+    if "." in symbol:
+        owner = _find_symbol(tree, symbol.rsplit(".", 1)[0])
+        if isinstance(owner, ast.ClassDef):
+            owner_name, owner_methods = symbol.rsplit(".", 1)[0], _defined_functions(owner.body)
+    target_funcs: dict = {}
+    resolved, unresolved = set(), []
+    for sub in ast.walk(node):
+        if not isinstance(sub, ast.Call):
+            continue
+        func = sub.func
+        ref = None
+        if isinstance(func, ast.Name):
+            if func.id in module_funcs:
+                ref = f"{path}::{func.id}"
+            elif func.id in imports:
+                target, orig = imports[func.id]
+                if target not in target_funcs:
+                    target_funcs[target] = _defined_functions(_parse(_read(root, target, cache)).body)
+                if orig in target_funcs[target]:
+                    ref = f"{target}::{orig}"
+        elif (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id in ("self", "cls")
+            and owner_name
+            and func.attr in owner_methods
+        ):
+            ref = f"{path}::{owner_name}.{func.attr}"
+        if ref is not None:
+            resolved.add(ref)
+        else:
+            try:
+                unresolved.append(ast.unparse(func))
+            except Exception:  # pragma: no cover
+                unresolved.append(type(func).__name__)
+    resolved.discard(f"{path}::{symbol}")
+    return resolved, unresolved
+
+
 def _symbol_hash(root: Path, path: str, symbol: str, cache: dict) -> str:
     if path not in cache:
         file_path = root / path
@@ -408,9 +405,11 @@ def check(root: Path, manifest_path: Path) -> list[dict]:
     problems: list[dict] = []
     cache: dict = {}
     waived = {w["ref"] for w in manifest.get("waived_dependencies", [])}
-    for w in manifest.get("waived_dependencies", []):
+    waived_callees = {w["ref"] for w in manifest.get("waived_callees", [])}
+    for w in manifest.get("waived_dependencies", []) + manifest.get("waived_callees", []):
         if not str(w.get("reason", "")).strip():
-            problems.append(_problem("waiver_without_reason", None, f"waived dependency {w.get('ref')!r} has no reason"))
+            problems.append(_problem("waiver_without_reason", None, f"waiver {w.get('ref')!r} has no reason"))
+    all_mapped = {_ref(src) for entry in components.values() for src in entry.get("sources", [])}
 
     for name in sorted(set(versions) - set(components)):
         problems.append(_problem(
@@ -466,6 +465,25 @@ def check(root: Path, manifest_path: Path) -> list[dict]:
                 f"  Add each to the component's `sources` in {DEFAULT_MANIFEST} (then `record`), or, if it "
                 f"cannot change execution, add it to `waived_dependencies` with a reason.",
                 symbols=sorted(unmapped_deps),
+            ))
+
+        unmapped_callees: dict = {}
+        for src in entry["sources"]:
+            try:
+                callees, _unresolved = discover_callees(root, src["path"], src["symbol"], cache)
+            except SymbolNotFound:
+                continue
+            for callee in sorted(callees - all_mapped - waived_callees):
+                unmapped_callees.setdefault(callee, []).append(_ref(src))
+        if unmapped_callees:
+            listing = "\n".join(f"    {c}  (called by {', '.join(users)})" for c, users in sorted(unmapped_callees.items()))
+            problems.append(_problem(
+                "unmapped_callee", name,
+                f"[{name}] mapped functions call in-repo functions that are neither mapped (in any "
+                f"component) nor waived:\n{listing}\n"
+                f"  Map each callee that can change execution into a component's `sources` in "
+                f"{DEFAULT_MANIFEST} (then `record`), or add it to `waived_callees` with a reason.",
+                symbols=sorted(unmapped_callees),
             ))
 
         if entry.get("recorded_version") != current_version:
