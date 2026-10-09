@@ -29,6 +29,75 @@
       "reason": "Window aggregation of classified tiers; classifier-only."
     }
   ],
+  "backstop": {
+    "description": "Layer 2 (file-level backstop). Every file in the execution-path module set has a recorded normalized-AST hash (comments, whitespace and docstrings ignored; strings and logging exact). check fails with unacknowledged_module_change unless every component whose mapped functions changed in that file is bumped, or the file change is recorded with --acknowledge-nonsemantic. New files fail until recorded. Function mapping and waivers only attribute a change to components; they cannot hide one.",
+    "globs": [
+      "engine/src/live/**/*.py",
+      "engine/src/crosstrade/**/*.py",
+      "engine/src/tradovate/**/*.py"
+    ],
+    "explicit": [
+      "engine/src/config.py",
+      "engine/src/core/firm_configs.py",
+      "engine/src/core/firm_news_calendar.py",
+      "engine/src/data/resampling.py",
+      "engine/src/database/connection.py",
+      "engine/src/strategies/__init__.py",
+      "engine/src/utils/trading_calendar.py",
+      "scripts/execution_verify.py"
+    ],
+    "explicit_rule": "every file outside the globs that contains a mapped symbol or a waived callee/dependency",
+    "exclude": [
+      {
+        "path": "engine/src/backtest/execution_profile.py",
+        "reason": "Cost/fill model identity (#1900): cost-only changes re-price evidence, never the orders sent; must not reset execution certification."
+      }
+    ],
+    "files": {
+      "engine/src/config.py": "sha256:1e5f1c41a98e44bb9ee34d865cc592fb6d49847c625965c1135b8ca03b4892b8",
+      "engine/src/core/firm_configs.py": "sha256:ba5d775200972a56cab9210c8d0952a3a5350c2664a80d5b3b04c33dddbfb199",
+      "engine/src/core/firm_news_calendar.py": "sha256:c5088547005671bda42750c8b6c1d134e11db17b60d2ad28586f1a0596a7dd09",
+      "engine/src/crosstrade/__init__.py": "sha256:8cb55496aa4335783d2a4613f5ea1d096a5698833a2efd74c51c735f9b666d97",
+      "engine/src/crosstrade/auth.py": "sha256:84694c3b40a908e27e705a9355c75500bf20f7a97a1c73337b1c1ae9f2d99ee1",
+      "engine/src/crosstrade/client.py": "sha256:c1847cd242adac550864615a15c2c06a8e60839808f4f87b4b1a30c4e33b7788",
+      "engine/src/crosstrade/trading.py": "sha256:173e0ca348b3b8d40500cf31f1eec9bc961648d745c6b73c70a316d078173f68",
+      "engine/src/data/resampling.py": "sha256:439ccafedb236f7a8cb32209470cccc164395a622663b540efd05d397c8cdded",
+      "engine/src/database/connection.py": "sha256:f00f97ace14ee240324c317c043730adb58ea8fc6c5575a15b4f2fb00cc0db05",
+      "engine/src/live/__init__.py": "sha256:8cb55496aa4335783d2a4613f5ea1d096a5698833a2efd74c51c735f9b666d97",
+      "engine/src/live/__main__.py": "sha256:84019b656ce54120f71372221bdcb449a6e6ea0a8aacbf0038cf42f86a0115ab",
+      "engine/src/live/_alert_audit.py": "sha256:9351d90b329724fd4f11159a70b6afb4b4a7f1f1221fa2d0670ad347a04c51fc",
+      "engine/src/live/_alert_dedup.py": "sha256:3eb95909ec66fd6122e4230a184c6f3b832f52ea01b995e52e8b77f8b5a6f131",
+      "engine/src/live/_containment_audit.py": "sha256:c9563f47eab105fbd60994edf8d52774d4b9d98db70d1935ae35f51515fcece8",
+      "engine/src/live/_flatten_recovery.py": "sha256:e96b646bf28703e4e9ed3de86cdf05426f43fe942369b1352cc048b63d694f50",
+      "engine/src/live/_loop_timing.py": "sha256:698f6c74ab1128d7d02231f7aa9c5ed01e8e5d492bc16c2efbe0860854c4ba0d",
+      "engine/src/live/_telegram_gate.py": "sha256:ed66c4c099f0b8fbed98b79881e6b3707188f22f27237633dd88b690a5b39ea7",
+      "engine/src/live/canary_signal_evidence.py": "sha256:6cc2c12134ed85f24e2630f24e2de022880af811ecfbc7d39b9c71f52b191330",
+      "engine/src/live/canonical_feed_gate.py": "sha256:e342cd49023a42f7fb50343b1900f252a7dc30d35799e71cd719ec19e3e98fa2",
+      "engine/src/live/clear_orphan.py": "sha256:dd6f78835f303cc50b0872277e47392083671a946b06dbd0c9e49b6dea6a0824",
+      "engine/src/live/copy_episode.py": "sha256:9dd59e038f1fcd5039d21938e4e2e2d119748a048df4e2177e8981835377bb6c",
+      "engine/src/live/execution_ledger.py": "sha256:3c2d3f2f939030fae2c662adfabfa6e1ff737b977010cc2638b64a68225ad2d9",
+      "engine/src/live/executor.py": "sha256:04886c0c79323341e8e2fb136be732073f8bcf84a93065b7e0cf3defaf75b972",
+      "engine/src/live/feature_router.py": "sha256:4a589590ff66d11f3048e1b9a4db2c5291b71b9619cad16267f48f26f30e5f8c",
+      "engine/src/live/risk.py": "sha256:39bf155f5062be50e81fa81bfd3ab5aba7d392c693af507120fbc888d728e3b1",
+      "engine/src/live/session.py": "sha256:5e3f2582115b19bf4175a638f4d65fd0d66eef497f116a0ee4043e6542fb37e9",
+      "engine/src/live/signal_evidence.py": "sha256:84f7ce1abae94f42725dbaaa47ff3e5035e4866556f290e7792471e83fc30d0b",
+      "engine/src/live/stale_tick_detector.py": "sha256:3b974556d9a5aaf2197c4d939a01067294126c7c1717672e09bb666014ebc575",
+      "engine/src/strategies/__init__.py": "sha256:84f8c625a33c239b57f74c71eb20647f9089bcd9c360acc0daeeca560b53d159",
+      "engine/src/tradovate/__init__.py": "sha256:8cb55496aa4335783d2a4613f5ea1d096a5698833a2efd74c51c735f9b666d97",
+      "engine/src/tradovate/auth.py": "sha256:1a0831e0839a3122c9ec16acc73a1759f48fb9f06f531a2f1663086ecc2de78a",
+      "engine/src/tradovate/client.py": "sha256:4f91c7e0703a4ee297e214ec3121bf4af2d61a7a5bdff652ee187dc9c9d71f05",
+      "engine/src/tradovate/contracts.py": "sha256:a51f2105d4173f987d759b7a767ddcadae34f914b03180b41b12a5e8c09a3212",
+      "engine/src/tradovate/data.py": "sha256:b6212d43c973d50ef594a798c399a019d5f81410cb8c650b6d6e12cb40f3963d",
+      "engine/src/tradovate/ibkr_feed.py": "sha256:2182a70b2eaa5f67ad84e49ba48a2799cd06e2e2e452c8c8d95c978a9fa23583",
+      "engine/src/tradovate/instrument_identity.py": "sha256:7f4f7161348ef6cfd77abf8ac59e5064b0aa076f637f4a7c81a0c69da32ff36a",
+      "engine/src/tradovate/md_websocket.py": "sha256:f9e27bc34dacd6f17c7ed6b6e0ef54ade61a6e7eed15d93749707e9e878fbf6a",
+      "engine/src/tradovate/trading.py": "sha256:9d86095fdb9884b3ceba6609fa2ee6814f1942c5467dde3e1c46f48e4b662eee",
+      "engine/src/tradovate/websocket.py": "sha256:f23398f3ec6b0edd31621871305bb526609fcb845f2b0ecedaea06e36c436261",
+      "engine/src/utils/trading_calendar.py": "sha256:de5f13b40f622b153d5a9ff6c0965f06eb4bbf70bbdf798e07b4cbf2cd071c61",
+      "scripts/execution_verify.py": "sha256:8e99e8d027daba5e15af4a98ce5e388782f670697d88800332db052427ae2fd2"
+    },
+    "acknowledgments": []
+  },
   "waived_dependencies": [
     {
       "ref": "engine/src/live/executor.py::log",
@@ -80,6 +149,10 @@
     },
     {
       "ref": "engine/src/live/_flatten_recovery.py::log",
+      "reason": "module logger object; logging calls themselves are hashed"
+    },
+    {
+      "ref": "engine/src/tradovate/client.py::log",
       "reason": "module logger object; logging calls themselves are hashed"
     }
   ],
@@ -274,10 +347,6 @@
     },
     {
       "ref": "engine/src/live/executor.py::StrategyExecutor._record_news_suppression",
-      "reason": "DB audit persistence of a decision already taken by the mapped caller"
-    },
-    {
-      "ref": "engine/src/live/executor.py::StrategyExecutor._record_order",
       "reason": "DB audit persistence of a decision already taken by the mapped caller"
     },
     {
@@ -3160,6 +3229,11 @@
           "path": "engine/src/live/executor.py",
           "symbol": "_dispatcher_row_is_ours",
           "sha256": "sha256:5b0f85d2f3bf4479ce5cf6a8b28042526c18460011cbe320bd461267334e2f65"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._record_order",
+          "sha256": "sha256:1acb2f08fedcd79f9bff2e15e85c10f26c98afd47a6d4ccd025c3dd43d9dbdda"
         }
       ],
       "acknowledgments": []
@@ -3512,6 +3586,146 @@
           "path": "engine/src/crosstrade/client.py",
           "symbol": "CrossTradeClient._recycle_client",
           "sha256": "sha256:f4965ae6115fd973022dbc50f465816598056fd2cd7a73aa46fdb777620d2dc9"
+        },
+        {
+          "path": "engine/src/crosstrade/client.py",
+          "symbol": "CrossTradeClient.__init__",
+          "sha256": "sha256:9eeafcb10d7006e543ff51df865e4c77e3fa706879fc04adab3b53b571671469"
+        },
+        {
+          "path": "engine/src/crosstrade/client.py",
+          "symbol": "CrossTradeClient.close",
+          "sha256": "sha256:75eeb091092d1fb7def1b8a433568893e33138c4e9b1d2073cc1f483f8f58ce2"
+        },
+        {
+          "path": "engine/src/crosstrade/client.py",
+          "symbol": "CrossTradeClient.get",
+          "sha256": "sha256:4f9d765156b754c6eee30f129af82a481d5f35424b3193775b9ccf56091b69c2"
+        },
+        {
+          "path": "engine/src/crosstrade/client.py",
+          "symbol": "CrossTradeClient.post",
+          "sha256": "sha256:2955655e4f6ae9ea26cb996710eca691fb1000a486217dbfe715074d5270c317"
+        },
+        {
+          "path": "engine/src/crosstrade/client.py",
+          "symbol": "CrossTradeClient.delete",
+          "sha256": "sha256:2e6448c67e33d9f02523c5d719cfa0e810189468197477671ab758a581d09ff7"
+        },
+        {
+          "path": "engine/src/crosstrade/client.py",
+          "symbol": "CrossTradeClient.put",
+          "sha256": "sha256:6cd1bd55bd47e4878d15587788821d192b6c99cd667504a1f484543b22ca2f8b"
+        },
+        {
+          "path": "engine/src/crosstrade/client.py",
+          "symbol": "CrossTradeClient.get_accounts",
+          "sha256": "sha256:1b0ec48b3b82a247918f44cb6daeb48e73a4429718184b2f02c55947e12efe2b"
+        },
+        {
+          "path": "engine/src/crosstrade/client.py",
+          "symbol": "CrossTradeClient.get_positions",
+          "sha256": "sha256:845f29d5e14165bf14031b4a984efddd5330cbca78eb63fdd5a989208956d3e2"
+        },
+        {
+          "path": "engine/src/crosstrade/client.py",
+          "symbol": "CrossTradeClient.get_orders",
+          "sha256": "sha256:8e51be3e509bb1d591bf662db8dd244b526cd6d725c07dd0ada6932d9c456583"
+        },
+        {
+          "path": "engine/src/crosstrade/client.py",
+          "symbol": "CrossTradeClient._strict_read_rows",
+          "sha256": "sha256:54a69dd163759fce046356127c0a3ea74da23139cb660c8cc11e065084af46f2"
+        },
+        {
+          "path": "engine/src/crosstrade/client.py",
+          "symbol": "CrossTradeClient.get_order_status",
+          "sha256": "sha256:756073ede962c9cdf7f56b489b79572c074d92db1f2d3b164e258285afa149d0"
+        },
+        {
+          "path": "engine/src/crosstrade/client.py",
+          "symbol": "CrossTradeClient.get_executions",
+          "sha256": "sha256:2d6002bc12e47b52ac79a881048248ab4ad48fa86e2d371b125fb5111fc6cb8f"
+        },
+        {
+          "path": "engine/src/tradovate/client.py",
+          "symbol": "TradovateClient.__init__",
+          "sha256": "sha256:3fc149e2c44ac61639a813b104a749be73465c094f23d5d5f9f6b694bc06be60"
+        },
+        {
+          "path": "engine/src/tradovate/client.py",
+          "symbol": "TradovateClient._get_client",
+          "sha256": "sha256:ffe8229dd2ff00c18baef9d8772b41ee014e67ed958e585991cdb7a5e469ea82"
+        },
+        {
+          "path": "engine/src/tradovate/client.py",
+          "symbol": "TradovateClient.close",
+          "sha256": "sha256:75eeb091092d1fb7def1b8a433568893e33138c4e9b1d2073cc1f483f8f58ce2"
+        },
+        {
+          "path": "engine/src/tradovate/client.py",
+          "symbol": "TradovateClient._rate_limit",
+          "sha256": "sha256:1ec1aee9ebd156267e85bd918d4517263d1335d423414f083a497f041c385330"
+        },
+        {
+          "path": "engine/src/tradovate/client.py",
+          "symbol": "TradovateClient._request",
+          "sha256": "sha256:69c13a7dabe9e36fa3862e551d4043cb624e51f521b80884069c27cb261bfc89"
+        },
+        {
+          "path": "engine/src/tradovate/client.py",
+          "symbol": "TradovateClient.get",
+          "sha256": "sha256:4f9d765156b754c6eee30f129af82a481d5f35424b3193775b9ccf56091b69c2"
+        },
+        {
+          "path": "engine/src/tradovate/client.py",
+          "symbol": "TradovateClient.post",
+          "sha256": "sha256:2955655e4f6ae9ea26cb996710eca691fb1000a486217dbfe715074d5270c317"
+        },
+        {
+          "path": "engine/src/tradovate/client.py",
+          "symbol": "TradovateClient.get_accounts",
+          "sha256": "sha256:0d1587ee1934e71d04daeb0e5c6630e895d90ebf354a8e8099f9e4f26731c9de"
+        },
+        {
+          "path": "engine/src/tradovate/client.py",
+          "symbol": "TradovateClient.get_positions",
+          "sha256": "sha256:42bc4d8d20302589ae6b4ea0c7c65f63c48ab8c868fe008b7e5be859220e83bf"
+        },
+        {
+          "path": "engine/src/tradovate/client.py",
+          "symbol": "TradovateClient.find_contract",
+          "sha256": "sha256:389193e9a39c5bcda879e21b7c58528b536369a9c2b6ac8d9e6323d496032ddb"
+        },
+        {
+          "path": "engine/src/tradovate/client.py",
+          "symbol": "TradovateClient.get_contract",
+          "sha256": "sha256:07ac7ad01bee792ac27ddce539aea52769fa338c21c2c833a435b8f9fe219e93"
+        },
+        {
+          "path": "engine/src/tradovate/client.py",
+          "symbol": "TradovateClient.get_fills",
+          "sha256": "sha256:6f13dd1a3cd21857ceeabd3be61a009bf0516894a85eedfa2b0b3699e38aa53e"
+        },
+        {
+          "path": "engine/src/tradovate/client.py",
+          "symbol": "TradovateClient.get_order_strategies",
+          "sha256": "sha256:a4220e2dc06e05c42649b5f48370eb2a05ae0e601dc08e0745c007e8070a9cf5"
+        },
+        {
+          "path": "engine/src/tradovate/client.py",
+          "symbol": "TradovateClient.get_chart",
+          "sha256": "sha256:0891961f6c93e0e4b063d5e521901a0ab8a7f234cb151b506bece4117eb790a9"
+        },
+        {
+          "path": "engine/src/tradovate/client.py",
+          "symbol": "MAX_REQUESTS_PER_MINUTE",
+          "sha256": "sha256:a7d8706b07fede69ebe8729ba7d6fd1db0cd748ab110e78fece31109e99cc0ae"
+        },
+        {
+          "path": "engine/src/tradovate/client.py",
+          "symbol": "REQUEST_INTERVAL",
+          "sha256": "sha256:31e80bc6fd561e7cc593ff1b9a503136208a055633e05990ccac6714e28a66be"
         }
       ],
       "acknowledgments": []

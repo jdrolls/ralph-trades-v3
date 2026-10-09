@@ -542,6 +542,8 @@ def check(root: Path, manifest_path: Path) -> list[dict]:
             f"manifest component {name!r} is not in {COMPONENTS_NAME}; remove it from {DEFAULT_MANIFEST}.",
         ))
 
+    changed_by_component: dict = {}
+    bumped: set = set()
     for name in sorted(set(versions) & set(components)):
         entry = components[name]
         current_version = versions[name]
@@ -628,6 +630,104 @@ def check(root: Path, manifest_path: Path) -> list[dict]:
                 f"[{name}] symbols without a recorded hash: {', '.join(unrecorded)}; run `record`.",
                 symbols=unrecorded,
             ))
+        changed_by_component[name] = changed
+        if entry.get("recorded_version") != current_version:
+            bumped.add(name)
+
+    if "backstop" in manifest:
+        problems.extend(_check_backstop(root, manifest, changed_by_component, bumped))
+    return problems
+
+
+# --------------------------------------------------------------------------
+# Layer 2: file-level backstop.  Every file in the execution-path module set
+# has a recorded normalized-AST hash (comments/whitespace/docstrings ignored;
+# strings and logging exact).  Any change must be covered by a bump of every
+# component whose mapped functions in that file changed, or by an explicit
+# --acknowledge-nonsemantic record for that file.  Function mapping and
+# waivers only ATTRIBUTE a change to components; they can never hide one.
+# --------------------------------------------------------------------------
+
+def module_hash_from_source(source: str) -> str:
+    tree = _Strip().visit(copy.deepcopy(_parse(source)))
+    payload = json.dumps(_serialize(tree), sort_keys=True, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(payload.encode()).hexdigest()
+
+
+def backstop_files(root: Path, manifest: dict) -> list:
+    spec = manifest.get("backstop", {})
+    root = Path(root)
+    files = set()
+    for pattern in spec.get("globs", []):
+        files.update(p.relative_to(root).as_posix() for p in root.glob(pattern) if p.is_file())
+    files.update(f for f in spec.get("explicit", []) if (root / f).is_file())
+    excluded = {e["path"] for e in spec.get("exclude", [])}
+    return sorted(f for f in files if f not in excluded and "__pycache__" not in f)
+
+
+def _backstop_state(root: Path, manifest: dict, cache: dict) -> dict:
+    """{path: (status, current_hash)} with status in recorded/changed/new/removed."""
+    recorded = manifest.get("backstop", {}).get("files", {})
+    out = {}
+    for path in backstop_files(root, manifest):
+        digest = module_hash_from_source(_read(Path(root), path, cache))
+        if path not in recorded:
+            out[path] = ("new", digest)
+        elif recorded[path] != digest:
+            out[path] = ("changed", digest)
+        else:
+            out[path] = ("recorded", digest)
+    for path in recorded:
+        if path not in out:
+            out[path] = ("removed", None)
+    return out
+
+
+def _file_attribution(changed_by_component: dict) -> dict:
+    """{path: {component: [changed mapped refs in that file]}}."""
+    out: dict = {}
+    for comp, refs in changed_by_component.items():
+        for ref in refs:
+            out.setdefault(ref.split("::", 1)[0], {}).setdefault(comp, []).append(ref)
+    return out
+
+
+def _check_backstop(root: Path, manifest: dict, changed_by_component: dict, bumped: set) -> list:
+    problems = []
+    cache: dict = {}
+    attribution = _file_attribution(changed_by_component)
+    for path, (status, _digest) in sorted(_backstop_state(root, manifest, cache).items()):
+        if status == "new":
+            problems.append(_problem(
+                "unrecorded_backstop_file", None,
+                f"{path} is in the execution-path module set but has no recorded hash. Map any execution "
+                f"functions it adds, then run `record` (with --acknowledge-nonsemantic if it is not execution).",
+                symbols=[path],
+            ))
+        elif status == "removed":
+            problems.append(_problem(
+                "backstop_file_removed", None,
+                f"{path} was recorded in the backstop but no longer exists; run `record` to drop it.",
+                symbols=[path],
+            ))
+        elif status == "changed":
+            touched = attribution.get(path, {})
+            if touched and all(comp in bumped for comp in touched):
+                continue  # covered by component bumps; `version_changed` asks for `record`
+            if touched:
+                detail = "mapped functions changed in component(s) " + ", ".join(
+                    f"{c} ({', '.join(r.split('::', 1)[1] for r in refs)})" for c, refs in sorted(touched.items()))
+                hint = f"bump {', '.join(sorted(touched))} in {COMPONENTS_FILE}::{COMPONENTS_NAME}"
+            else:
+                detail = "no mapped function changed (an unmapped helper, waived function or module code changed)"
+                hint = "map the changed function into a component and bump it"
+            problems.append(_problem(
+                "unacknowledged_module_change", None,
+                f"{path} changed: {detail}.\n  Either {hint} and run `record`, or, if the change cannot alter "
+                f"orders/fills/brackets/sizing/timing, run `scripts/execution_fingerprint_guard.py record "
+                f"--acknowledge-nonsemantic \"<reason>\"`.",
+                symbols=[path],
+            ))
     return problems
 
 
@@ -661,6 +761,20 @@ def record(root: Path, manifest_path: Path, acknowledge_nonsemantic: Optional[st
             refusals.append(f"[{name}] {', '.join(changed)}")
         plan[name] = (bumped, changed, new_hashes)
 
+    backstop_plan: dict = {}
+    if "backstop" in manifest:
+        attribution = _file_attribution({n: p[1] for n, p in plan.items()})
+        bumped_components = {n for n, p in plan.items() if p[0]}
+        for path, (status, digest) in _backstop_state(root, manifest, cache).items():
+            if status == "changed":
+                touched = attribution.get(path, {})
+                covered = bool(touched) and all(c in bumped_components for c in touched)
+                if not covered and not acknowledge_nonsemantic:
+                    refusals.append(f"[backstop] {path} changed without a covering component bump")
+                backstop_plan[path] = (status, digest, covered)
+            elif status in ("new", "removed"):
+                backstop_plan[path] = (status, digest, False)
+
     if refusals:
         raise GuardError(
             "semantic source changed without a component version bump:\n  "
@@ -684,6 +798,23 @@ def record(root: Path, manifest_path: Path, acknowledge_nonsemantic: Optional[st
         entry["recorded_version"] = versions[name]
         if changed:
             rewritten[name] = changed
+    if "backstop" in manifest:
+        spec = manifest["backstop"]
+        files = spec.setdefault("files", {})
+        for path, (status, digest, covered) in sorted(backstop_plan.items()):
+            if status == "removed":
+                files.pop(path, None)
+            else:
+                files[path] = digest
+            if (status == "changed" and not covered) or (status != "changed" and acknowledge_nonsemantic):
+                spec.setdefault("acknowledgments", []).append({
+                    "date": date.today().isoformat(),
+                    "file": path,
+                    "status": status,
+                    "reason": acknowledge_nonsemantic,
+                })
+            rewritten.setdefault("backstop", []).append(f"{status}:{path}")
+        spec["files"] = dict(sorted(files.items()))
     _write_manifest(manifest_path, manifest)
     return rewritten
 
