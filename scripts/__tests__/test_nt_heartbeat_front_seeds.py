@@ -54,8 +54,15 @@ def test_fallback_covers_every_root_once_in_nt_fullname_form():
     assert sorted(n.split(" ")[0] for n in fallbacks) == sorted(TRADED_ROOTS)
 
 
-def test_no_seed_expires_before_today():
-    today = date.today()
+# Fixed reference date: the static fallbacks are a snapshot of the contracts
+# traded when they were written. Runtime skips aged fallbacks and resolves the
+# current front (test_runtime_never_hooks_an_expired_fallback), so comparing
+# against date.today() would only turn this test red after a normal roll.
+FALLBACK_SNAPSHOT_DATE = date(2026, 10, 9)
+
+
+def test_no_seed_was_expired_when_written():
+    today = FALLBACK_SNAPSHOT_DATE
     for name in _array("FALLBACK_FRONT_CONTRACTS"):
         month, year = (int(x) for x in name.split(" ")[1].split("-"))
         assert (2000 + year, month) >= (today.year, today.month), f"{name} is expired"
