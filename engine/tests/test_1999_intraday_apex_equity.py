@@ -300,6 +300,9 @@ def _dispatch_fixture():
     executor._check_firm_news_lockout = Mock(return_value=None)
     executor._entry_authorization_required = Mock(return_value=False)
     executor.md_feed = SimpleNamespace(get_bars=Mock(return_value=SimpleNamespace(empty=True)))
+    # #2151: these tests cover DLL/Apex dispatch rules, not IBKR mark freshness
+    # (covered by test_2151_dll_mark_staleness.py); keep them wall-clock independent.
+    executor._dll_mark_stale_blocks_entry = Mock(return_value=False)
     executor._save_strategy_state = Mock()
     executor._record_order = Mock(return_value=1)
     executor._notify_trade = AsyncMock()

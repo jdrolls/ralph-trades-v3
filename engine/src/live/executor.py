@@ -64,6 +64,7 @@ from src.live._alert_audit import (
     ACTION_IMMEDIATE,
     OUTCOME_BENIGN_CLOSE_LAG,
     OUTCOME_EXPECTED_SUPPRESSED,
+    OUTCOME_LIFECYCLE_RESOLVED,
     SEVERITY_CRITICAL,
     SEVERITY_INFO,
     SEVERITY_WARNING,
@@ -298,10 +299,185 @@ def _unrealized_dll_breached(
     less loss than triggered it, the trigger-time loss is what consumed the
     day's DLL: the #2143 latch row is the durable record and the close is
     flagged ``dll_flatten_basis_divergence``. See docs/GOTCHAS.md #127.
+
+    #2151 staleness: while the instrument's market is open and its latest
+    completed IBKR bar is older than ``ralph_dll_mark_max_age_seconds`` (or the
+    feed has no bar), the mark is flagged ``dll_mark_stale``, an empty feed
+    carries the last persisted mark forward (never 0), ``unrealized_pnl`` is
+    the WORSE of that stale mark and a fresh exact-contract NT quote (never an
+    improvement), and the seat refuses new entries until a fresh bar arrives.
+    Exits are never gated.
     """
     if daily_loss_limit is None or daily_loss_limit <= 0:
         return False
     return (daily_pnl + unrealized_pnl) <= -daily_loss_limit
+
+
+# ---------------------------------------------------------------------------
+# #2151: DLL mark staleness. The IBKR feed index is the 1m bar START (UTC-naive)
+# and ``get_bars`` returns only COMPLETED bars, so a healthy last bar completed
+# (T + 60s) at most ~60s + finality grace ago.
+# ---------------------------------------------------------------------------
+_DLL_MARK_DEFAULT_MAX_AGE_S = 300.0
+_DLL_MARK_STALE_LOG_INTERVAL_S = 300.0
+_DLL_MARK_ENTRY_BLOCK_LOG_INTERVAL_S = 300.0
+# Minimum spacing between bounded NT heartbeat reads while a mark is stale.
+_DLL_NT_MARK_REFRESH_INTERVAL_S = 5.0
+
+
+def _dll_mark_now_utc() -> datetime:
+    """Naive-UTC wall clock for mark-age math (test seam; matches the feed index)."""
+    return datetime.utcnow()
+
+
+def _dll_mark_bar_age_seconds(bars, now_utc: datetime) -> Optional[float]:
+    """Seconds since the latest COMPLETED 1m bar closed; None when there is none.
+
+    Raises on an unparseable index — callers decide fail-open vs fail-closed.
+    """
+    if bars is None or bars.empty:
+        return None
+    ts = _ensure_tz_naive_utc(pd.Timestamp(bars.index[-1]))
+    completed_at = ts + pd.Timedelta(seconds=60)
+    return (pd.Timestamp(now_utc) - completed_at).total_seconds()
+
+
+def _dll_mark_max_age_s() -> float:
+    """``ralph_dll_mark_max_age_seconds``; any read/parse failure -> 300s."""
+    try:
+        from src.config import get_settings as _gs
+
+        value = float(getattr(_gs(), "ralph_dll_mark_max_age_seconds", _DLL_MARK_DEFAULT_MAX_AGE_S))
+        if math.isfinite(value) and value > 0:
+            return value
+    except Exception:  # noqa: BLE001 — a settings fault must not disable the check
+        pass
+    return _DLL_MARK_DEFAULT_MAX_AGE_S
+
+
+def _dll_seat_has_limit(strategy) -> bool:
+    """True for a seat with a configured positive numeric daily_loss_limit."""
+    limit = getattr(strategy, "daily_loss_limit", None)
+    return (
+        isinstance(limit, (int, float))
+        and not isinstance(limit, bool)
+        and math.isfinite(float(limit))
+        and float(limit) > 0
+    )
+
+
+def _dll_persisted_effective_mark(pos, point_value) -> Optional[float]:
+    """#2151: the persisted ``unrealized_pnl`` when it is a stale EFFECTIVE mark.
+
+    A normal mark write stores ``unrealized_pnl`` exactly as recomputed from the
+    stored ``current_price`` (price-loop formula: #461 ``entry_v0_mark`` frame
+    when > 0, else ``avg_entry_price``; × qty × point_value; 2dp). The stale
+    effective write keeps ``current_price`` at the IBKR close but stores a LOWER
+    ``unrealized_pnl``. So a row whose P&L is more than 0.01 below its own
+    recompute is an effective mark; a consistent row (or one that cannot be
+    recomputed) returns None. No schema change needed.
+
+    NULL ``current_price`` with a finite NON-ZERO ``unrealized_pnl`` is also an
+    effective mark: the effective write can land while the IBKR feed has no
+    bar (nothing to fill ``current_price`` with). That shape cannot come from
+    anywhere else — ``live_positions.unrealized_pnl`` defaults to 0, the INSERT
+    never sets ``current_price``/``unrealized_pnl``, and every normal mark write
+    sets ``current_price`` (30 days of prod rows: zero NULL-price rows with a
+    non-zero unrealized). A NULL-price 0 is a fresh insert and is NOT seeded.
+    """
+    try:
+        persisted = float(pos.unrealized_pnl)
+    except (TypeError, ValueError, AttributeError):
+        return None
+    if not math.isfinite(persisted):
+        return None
+    if getattr(pos, "current_price", None) is None:
+        return persisted if persisted != 0 else None
+    try:
+        price = float(pos.current_price)
+        entry_v0 = getattr(pos, "entry_v0_mark", None)
+        if entry_v0 is not None and float(entry_v0) > 0:
+            entry = float(entry_v0)
+        else:
+            entry = float(pos.avg_entry_price)
+        recomputed = round((price - entry) * pos.quantity * float(point_value), 2)
+    except (TypeError, ValueError, AttributeError):
+        return None
+    if not (math.isfinite(persisted) and math.isfinite(recomputed)):
+        return None
+    return persisted if persisted < recomputed - 0.01 else None
+
+
+def _dll_parse_utc(value) -> Optional[datetime]:
+    """Aware-UTC datetime from a datetime/ISO string; None when unparseable."""
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _dll_parse_nt_marks(rows, now_utc: datetime, max_age_s: float) -> dict:
+    """``canonical contract -> (bid, ask)`` for FRESH NT heartbeat quotes only.
+
+    A quote counts only when ``received_at`` AND both ``bid_utc``/``ask_utc`` are
+    within ``max_age_s`` of ``now_utc`` (and not more than 60s in the future),
+    both sides are finite and > 0, and the instrument canonicalizes to an exact
+    ``ROOT MM-YY`` contract. A crossed quote (bid > ask) or an explicit
+    ``quote_snapshot_ok`` other than True is rejected. Malformed rows are
+    skipped, never raised.
+    """
+    from src.live.stale_tick_detector import canonical_nt_contract
+
+    now_aware = now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc
+
+    def _fresh(ts: Optional[datetime]) -> bool:
+        if ts is None:
+            return False
+        age = (now_aware - ts).total_seconds()
+        return -60.0 <= age <= max_age_s
+
+    def _px(value) -> Optional[float]:
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            return None
+        try:
+            px = float(value)
+        except (TypeError, ValueError):
+            return None
+        return px if math.isfinite(px) and px > 0 else None
+
+    marks: dict = {}
+    for row in rows or []:
+        try:
+            contract = canonical_nt_contract(getattr(row, "instrument", None))
+            if not contract:
+                continue
+            raw = getattr(row, "raw_json", None)
+            if isinstance(raw, str):
+                raw = json.loads(raw)
+            if not isinstance(raw, dict):
+                continue
+            # An exporter that says its quote snapshot failed proves nothing.
+            if "quote_snapshot_ok" in raw and raw.get("quote_snapshot_ok") is not True:
+                continue
+            if not (
+                _fresh(_dll_parse_utc(getattr(row, "received_at", None)))
+                and _fresh(_dll_parse_utc(raw.get("bid_utc")))
+                and _fresh(_dll_parse_utc(raw.get("ask_utc")))
+            ):
+                continue
+            bid, ask = _px(raw.get("bid")), _px(raw.get("ask"))
+            if bid is None or ask is None or bid > ask:
+                continue  # missing, non-positive, or crossed (invalid) quote
+            marks[contract] = (bid, ask)
+        except Exception:  # noqa: BLE001 — bad telemetry proves nothing; skip it
+            continue
+    return marks
 
 
 def _daily_loss_latched_strategy_ids(
@@ -6713,6 +6889,10 @@ class StrategyExecutor:
         # #2143: this is the single broker-entry chokepoint (signal_close and
         # deferred next_bar_open); a DLL latched today refuses it outright.
         if self._daily_loss_latch_blocks_entry(strategy, f"dispatch:{mode}"):
+            return
+        # #2151: a stale IBKR mark would leave the protective DLL flatten blind
+        # for the position this order opens; refuse until a fresh bar arrives.
+        if self._dll_mark_stale_blocks_entry(strategy, f"dispatch:{mode}"):
             return
         if _unrealized_dll_breached(
             getattr(strategy, "daily_pnl", 0.0),
@@ -15502,6 +15682,306 @@ class StrategyExecutor:
             pass
         return True
 
+    # -- #2151: DLL mark staleness --------------------------------------------
+    #
+    # The DLL decides on the IBKR .v.0 mark (#2142). A stalled feed freezes that
+    # mark, so the protective flatten would go blind while NT keeps moving. Two
+    # responses, both scoped to seats with a positive daily_loss_limit:
+    #   * _update_position_prices flags dll_mark_stale and marks the position at
+    #     the WORSE of the stale IBKR mark and a fresh exact-contract NT quote;
+    #   * _dll_mark_stale_blocks_entry refuses NEW entries until a fresh bar.
+    # Entry-only, like the #2143 latch: no exit/flatten/close path consults it.
+
+    def _dll_mark_market_open(
+        self, instrument: Optional[str], now_utc: datetime, max_age_s: float,
+    ) -> bool:
+        """Staleness is only asserted while the product trades.
+
+        Probes now AND ``max_age_s`` ago: right after a maintenance halt / grain
+        break reopen the pre-halt bar is old by construction, not stale (every
+        halt is far longer than the threshold). An unknown calendar status
+        (None) counts as open — fail toward flagging, which only blocks entries.
+        """
+        now_aware = now_utc.replace(tzinfo=timezone.utc)
+        for probe in (now_aware, now_aware - timedelta(seconds=max_age_s)):
+            if self._cme_market_open_status(now=probe, instrument=instrument) is False:
+                return False
+        return True
+
+    def _dll_mark_stale_blocks_entry(self, strategy, source: str) -> bool:
+        """Entry-path gate: True while a DLL seat's IBKR mark is stale.
+
+        Pure in-memory (one ``get_bars(limit=1)`` buffer read + the cached
+        product calendar); clears by itself once a fresh bar arrives. An
+        unexpected error blocks fail-closed, matching ``_daily_loss_latched``.
+        """
+        age: Optional[float] = None
+        try:
+            if not _dll_seat_has_limit(strategy):
+                return False
+            from src.config import get_settings as _gs
+
+            if getattr(_gs(), "ralph_dll_mark_stale_entry_block_enabled", True) is False:
+                return False
+            now_utc = _dll_mark_now_utc()
+            max_age_s = _dll_mark_max_age_s()
+            bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+            age = _dll_mark_bar_age_seconds(bars, now_utc)
+            if age is not None and age <= max_age_s:
+                return False
+            if not self._dll_mark_market_open(strategy.instrument_id, now_utc, max_age_s):
+                return False
+        except Exception as e:  # noqa: BLE001
+            log.error(
+                "dll_mark_stale_check_failed: strategy_id=%s source=%s error_type=%s "
+                "error=%s — entry blocked fail-closed",
+                getattr(strategy, "id", None), source, type(e).__name__, e,
+            )
+            return True
+        try:
+            ledger = self._dll_attr("_dll_mark_stale_block_log", dict)
+            now_m = _time_mod.monotonic()
+            key = (strategy.id, source)
+            if now_m - ledger.get(key, float("-inf")) >= _DLL_MARK_ENTRY_BLOCK_LOG_INTERVAL_S:
+                ledger[key] = now_m
+                log.warning(
+                    "entry_blocked: strategy_id=%d reason=dll_mark_stale source=%s age=%s",
+                    strategy.id, source, "none" if age is None else f"{age:.0f}s",
+                )
+        except Exception:  # noqa: BLE001 — logging must not unblock or raise
+            pass
+        return True
+
+    def _dll_mark_position_stale(
+        self, strategy, bars, now_utc: datetime, max_age_s: float,
+    ) -> tuple[bool, Optional[float]]:
+        """Price-loop staleness for one DLL seat's position: ``(stale, age_s)``.
+
+        Raises on error; the caller keeps the unchanged IBKR mark.
+        """
+        age = _dll_mark_bar_age_seconds(bars, now_utc)
+        if age is not None and age <= max_age_s:
+            return False, age
+        return self._dll_mark_market_open(strategy.instrument_id, now_utc, max_age_s), age
+
+    def _note_dll_mark_stale(self, strategy, pos, age: Optional[float]) -> None:
+        """Throttled ``dll_mark_stale`` WARNING + non-sent audit row. Never raises."""
+        try:
+            self._dll_attr("_dll_mark_stale_positions", dict)[pos.id] = strategy.id
+            ledger = self._dll_attr("_dll_mark_stale_last_log", dict)
+            now_m = _time_mod.monotonic()
+            if now_m - ledger.get(pos.id, float("-inf")) < _DLL_MARK_STALE_LOG_INTERVAL_S:
+                return
+            ledger[pos.id] = now_m
+            age_txt = "none" if age is None else f"{age:.0f}s"
+            log.warning(
+                "dll_mark_stale: strategy_id=%d instrument=%s position_id=%s bar_age=%s "
+                "max_age=%.0fs — IBKR mark frozen while the market is open; new "
+                "entries blocked, unrealized uses the worse of IBKR and NT (#2151)",
+                strategy.id, strategy.instrument_id, pos.id, age_txt, _dll_mark_max_age_s(),
+            )
+            # No Telegram send: the row is for the #1311/#1312 audit consumers.
+            record_fire(
+                "dll_mark_stale", str(strategy.id),
+                severity=SEVERITY_WARNING,
+                delivery_action=ACTION_DROP,
+                delivered=False,
+                message=(
+                    f"DLL mark stale sid={strategy.id} {strategy.instrument_id}: "
+                    f"bar age {age_txt}"
+                ),
+                payload={
+                    "strategy_id": strategy.id,
+                    "instrument": strategy.instrument_id,
+                    "position_id": pos.id,
+                    "contract_symbol": getattr(pos, "contract_symbol", None),
+                    "bar_age_seconds": None if age is None else round(age, 1),
+                    "max_age_seconds": _dll_mark_max_age_s(),
+                },
+            )
+        except Exception as e:  # noqa: BLE001 — observability never breaks the loop
+            log.warning(
+                "dll_mark_stale_note_failed: position_id=%s error_type=%s",
+                getattr(pos, "id", None), type(e).__name__,
+            )
+
+    def _note_dll_mark_fresh(self, strategy, pos, age: Optional[float]) -> None:
+        """Recovery: one INFO log + resolved audit row per stale episode. Never raises."""
+        try:
+            stale = self.__dict__.get("_dll_mark_stale_positions") or {}
+            if stale.pop(pos.id, None) is None:
+                return
+            (self.__dict__.get("_dll_mark_stale_last_log") or {}).pop(pos.id, None)
+            log.info(
+                "dll_mark_fresh: strategy_id=%d instrument=%s position_id=%s bar_age=%s",
+                strategy.id, strategy.instrument_id, pos.id,
+                "none" if age is None else f"{age:.0f}s",
+            )
+            record_fire(
+                "dll_mark_fresh", str(strategy.id),
+                severity=SEVERITY_INFO,
+                delivery_action=ACTION_DROP,
+                delivered=False,
+                outcome=OUTCOME_LIFECYCLE_RESOLVED,
+                message=f"DLL mark fresh sid={strategy.id} {strategy.instrument_id}",
+                payload={
+                    "strategy_id": strategy.id,
+                    "instrument": strategy.instrument_id,
+                    "position_id": pos.id,
+                    "bar_age_seconds": None if age is None else round(age, 1),
+                },
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning(
+                "dll_mark_fresh_note_failed: position_id=%s error_type=%s",
+                getattr(pos, "id", None), type(e).__name__,
+            )
+
+    def _dll_nt_mark_executor(self):
+        """Dedicated single-thread executor for the NT heartbeat read — never the
+        default to_thread pool, so a wedged DB pins at most one thread."""
+        def _make():
+            from concurrent.futures import ThreadPoolExecutor
+            return ThreadPoolExecutor(max_workers=1, thread_name_prefix="dll-nt-mark")
+        return self._dll_attr("_dll_nt_mark_pool", _make)
+
+    def _query_nt_dll_marks(self) -> list:
+        """Blocking body (dedicated executor only): latest NT heartbeat per contract.
+
+        Bounded by statement/lock timeouts. The table holds one row per traded
+        contract, so the full read is tiny; contract matching happens in memory.
+        """
+        from sqlalchemy import text
+
+        with get_db_bounded(statement_timeout="2s", lock_timeout="1s") as db:
+            return db.execute(
+                text(
+                    "SELECT instrument, received_at, raw_json "
+                    "FROM nt_latest_tick_heartbeats"
+                )
+            ).fetchall()
+
+    def _dll_nt_marks(self, now_utc: datetime, max_age_s: float) -> dict:
+        """Non-blocking NT quote snapshot for stale-mark positions.
+
+        Harvests a finished background read into the cache, then (single-flight,
+        at most every ``_DLL_NT_MARK_REFRESH_INTERVAL_S``) submits the next one.
+        Never awaits, so the price loop is never delayed by the DB; the first
+        stale tick therefore runs on the stale IBKR mark and the next tick picks
+        the NT quote up. Freshness is re-checked against ``now_utc`` on every
+        call, so a cached quote ages out by itself. Never raises.
+        """
+        try:
+            fut = self.__dict__.get("_dll_nt_mark_future")
+            if fut is not None and fut.done():
+                self._dll_nt_mark_future = None
+                try:
+                    self._dll_nt_mark_rows = fut.result()
+                except Exception as e:  # noqa: BLE001
+                    self._dll_nt_mark_rows = []
+                    log.warning(
+                        "dll_mark_nt_read_failed: error_type=%s error=%s — keeping "
+                        "the stale IBKR mark",
+                        type(e).__name__, e,
+                    )
+                fut = None
+            now_m = _time_mod.monotonic()
+            last = self.__dict__.get("_dll_nt_mark_submitted_at")
+            if fut is None and (last is None or now_m - last >= _DLL_NT_MARK_REFRESH_INTERVAL_S):
+                self._dll_nt_mark_submitted_at = now_m
+                self._dll_nt_mark_future = self._dll_nt_mark_executor().submit(
+                    self._query_nt_dll_marks
+                )
+            return _dll_parse_nt_marks(
+                self.__dict__.get("_dll_nt_mark_rows") or [], now_utc, max_age_s,
+            )
+        except Exception as e:  # noqa: BLE001 — NT is advisory; never break the loop
+            log.warning("dll_mark_nt_read_failed: error_type=%s error=%s", type(e).__name__, e)
+            return {}
+
+    def _apply_dll_nt_worse_marks(self, stale_marks: list, now_utc: datetime, max_age_s: float) -> dict:
+        """Lower each stale position's contribution to the NT mark when worse.
+
+        ``stale_marks`` holds ``(strategy, pos, ibkr_pnl)`` for stale DLL-seat
+        positions whose ``entry_v0_mark > 0`` (``avg_entry_price`` is then the
+        real traded-contract fill, the frame NT quotes live in). The NT quote
+        must be fresh and for the position's exact contract; long exits at the
+        bid, short at the ask. ``min`` only — NT never improves P&L. Never raises.
+        Returns ``{position_id: nt_pnl}`` for every position it lowered.
+        """
+        applied: dict = {}
+        if not stale_marks:
+            return applied
+        from src.live.stale_tick_detector import canonical_nt_contract
+
+        marks = self._dll_nt_marks(now_utc, max_age_s)
+        if not marks:
+            return applied
+        for strategy, pos, ibkr_pnl in stale_marks:
+            try:
+                quote = marks.get(canonical_nt_contract(getattr(pos, "contract_symbol", None)))
+                if quote is None:
+                    continue
+                qty = pos.quantity
+                exit_px = quote[0] if qty > 0 else quote[1]
+                nt_pnl = round(
+                    (exit_px - float(pos.avg_entry_price)) * qty * strategy.point_value, 2,
+                )
+                if not math.isfinite(nt_pnl) or nt_pnl >= ibkr_pnl:
+                    continue
+                strategy.unrealized_pnl += nt_pnl - ibkr_pnl
+                applied[pos.id] = nt_pnl
+                ledger = self._dll_attr("_dll_nt_worse_last_log", dict)
+                now_m = _time_mod.monotonic()
+                if now_m - ledger.get(pos.id, float("-inf")) < _DLL_MARK_STALE_LOG_INTERVAL_S:
+                    continue
+                ledger[pos.id] = now_m
+                log.warning(
+                    "dll_mark_nt_worse: strategy_id=%d position_id=%s contract=%s "
+                    "ibkr_unrealized=%.2f nt_unrealized=%.2f nt_exit_px=%s — stale IBKR "
+                    "mark; DLL uses the worse NT mark (#2151)",
+                    strategy.id, pos.id, pos.contract_symbol, ibkr_pnl, nt_pnl, exit_px,
+                )
+            except Exception as e:  # noqa: BLE001
+                log.warning(
+                    "dll_mark_nt_apply_failed: position_id=%s error_type=%s",
+                    getattr(pos, "id", None), type(e).__name__,
+                )
+        return applied
+
+    def _apply_dll_mark_ratchet(self, entries: list, nt_applied: dict) -> None:
+        """#2151: the effective stale mark never improves without fresh evidence.
+
+        ``entries`` holds ``(strategy, pos, value)`` for every DLL-seat position
+        that is stale this tick, or still holds a ratchet and saw no fresh bar.
+        Its contribution becomes ``min(this tick's value [after worse-of NT],
+        the last effective stale value)`` — an NT quote that expires, a frozen
+        IBKR bar that recomputes the same close, or an empty feed falling back
+        to the persisted IBKR-only mark cannot lift it. Only a FRESH IBKR bar
+        (cleared in the price loop) or the position closing (pruned) resets it.
+        With no in-memory entry (first stale tick, or after a restart) the
+        ratchet is seeded from the persisted ``pos.unrealized_pnl`` ONLY when it
+        is a persisted effective stale mark (``_dll_persisted_effective_mark``):
+        an old normal fresh-bar mark is history, not evidence, and must not
+        override the current IBKR/NT value. Never raises.
+        """
+        ratchet = self._dll_attr("_dll_mark_effective", dict)
+        for strategy, pos, value in entries:
+            try:
+                current = nt_applied.get(pos.id, value)
+                prior = ratchet.get(pos.id)
+                if prior is None:
+                    prior = _dll_persisted_effective_mark(pos, strategy.point_value)
+                if prior is not None and prior < current:
+                    strategy.unrealized_pnl += prior - current
+                    current = prior
+                ratchet[pos.id] = current
+            except Exception as e:  # noqa: BLE001
+                log.warning(
+                    "dll_mark_ratchet_failed: position_id=%s error_type=%s",
+                    getattr(pos, "id", None), type(e).__name__,
+                )
+
     def _clear_stale_daily_loss_latches(self, today: date) -> None:
         """Daily-reset boundary: drop prior-date latches. Never raises.
 
@@ -21456,6 +21936,56 @@ class StrategyExecutor:
                 """)
             ).fetchall()
 
+    def _persist_dll_effective_marks(self, writes: list) -> None:
+        """#2151: thread-bound persist of LOWER stale effective marks.
+
+        Writes ``unrealized_pnl`` (``current_price`` stays the IBKR close; set
+        only if it was NULL) so a restart re-hydrates the ratchet from the worse
+        value — the row becomes self-inconsistent, which is how hydration tells
+        an effective mark from a normal one.
+
+        Race-safe against a newer fresh mark (an earlier pass's worker can still
+        be running after its task was cancelled):
+          * generation — each tuple carries the position's mark generation at
+            submit; a fresh mark bumps it, and the write is skipped if it moved;
+          * compare-and-set — the UPDATE only applies when the row still holds
+            exactly the values this pass read and the new value is lower.
+        Skips are logged at debug; failures propagate to the caller's guard.
+        """
+        from sqlalchemy import text
+
+        if not writes:
+            return
+        gens = self.__dict__.get("_dll_mark_generation") or {}
+        with get_db_bounded() as db:
+            for pos_id, new_upnl, read_cp, read_upnl, set_cp, gen in writes:
+                if gens.get(pos_id, 0) != gen:
+                    log.debug(
+                        "dll_mark_effective_persist_skipped: position_id=%s reason=generation",
+                        pos_id,
+                    )
+                    continue
+                result = db.execute(
+                    text("""
+                        UPDATE live_positions
+                        SET unrealized_pnl = :upnl,
+                            current_price = COALESCE(current_price, :set_cp)
+                        WHERE id = :id AND closed_at IS NULL
+                          AND current_price IS NOT DISTINCT FROM :read_cp
+                          AND unrealized_pnl IS NOT DISTINCT FROM :read_upnl
+                          AND (unrealized_pnl IS NULL OR unrealized_pnl > :upnl)
+                    """),
+                    {
+                        "id": pos_id, "upnl": new_upnl, "set_cp": set_cp,
+                        "read_cp": read_cp, "read_upnl": read_upnl,
+                    },
+                )
+                if getattr(result, "rowcount", 1) != 1:
+                    log.debug(
+                        "dll_mark_effective_persist_skipped: position_id=%s reason=cas",
+                        pos_id,
+                    )
+
     def _batch_update_position_marks(self, marks: list) -> list:
         """Thread-bound batched mark UPDATE in ONE get_db_bounded session (#1694).
 
@@ -21500,8 +22030,29 @@ class StrategyExecutor:
         for s in self.strategies:
             s.unrealized_pnl = 0.0
 
+        # #2151: bound the staleness bookkeeping to currently-open positions.
+        _open_now = {p.id for p in open_positions or []}
+        for _name in (
+            "_dll_mark_stale_positions", "_dll_mark_stale_last_log", "_dll_nt_worse_last_log",
+            "_dll_mark_effective", "_dll_mark_generation",
+        ):
+            _m = self.__dict__.get(_name)
+            if _m:
+                for _k in [k for k in _m if k not in _open_now]:
+                    _m.pop(_k, None)
+
         if not open_positions:
             return
+
+        # #2151: one clock + threshold per pass; stale DLL-seat positions whose
+        # entry is in the traded-contract frame are collected for worse-of NT.
+        _mark_now_utc = _dll_mark_now_utc()
+        _mark_max_age_s = _dll_mark_max_age_s()
+        _stale_nt_candidates: list[tuple] = []
+        _ratchet_entries: list[tuple] = []
+        _ratchet = self._dll_attr("_dll_mark_effective", dict)
+        _mark_gen = self._dll_attr("_dll_mark_generation", dict)
+        _stale_close: dict = {}  # pos_id -> stale IBKR close (for a NULL current_price)
 
         pending_marks: list[tuple] = []
         for pos in open_positions:
@@ -21518,7 +22069,55 @@ class StrategyExecutor:
             # Get current price from IBKR feed
             # Use base instrument_id (ES.v.0) — IBKR subscribes to base, not mini (MES.v.0)
             bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+
+            # #2151: staleness is judged only for DLL seats and only while the
+            # product trades. A check failure keeps the unchanged IBKR mark.
+            _mark_stale = False
+            _mark_fresh = False
+            entry_v0 = getattr(pos, "entry_v0_mark", None)
+            try:
+                _nt_frame_ok = entry_v0 is not None and float(entry_v0) > 0
+            except (TypeError, ValueError):
+                _nt_frame_ok = False
+            if _dll_seat_has_limit(strategy):
+                try:
+                    _mark_stale, _mark_age = self._dll_mark_position_stale(
+                        strategy, bars, _mark_now_utc, _mark_max_age_s,
+                    )
+                except Exception as _e:  # noqa: BLE001 — never break the price loop
+                    log.warning(
+                        "dll_mark_stale_check_failed: position_id=%s error_type=%s "
+                        "— keeping the IBKR mark",
+                        pos.id, type(_e).__name__,
+                    )
+                else:
+                    if _mark_stale:
+                        self._note_dll_mark_stale(strategy, pos, _mark_age)
+                    elif _mark_age is not None and _mark_age <= _mark_max_age_s:
+                        _mark_fresh = True
+                        _ratchet.pop(pos.id, None)  # fresh evidence resets the ratchet
+                        # Invalidate any in-flight stale effective write.
+                        _mark_gen[pos.id] = _mark_gen.get(pos.id, 0) + 1
+                        self._note_dll_mark_fresh(strategy, pos, _mark_age)
+            # Ratchet while stale, and keep holding an existing ratchet until a
+            # fresh bar (market closed / check failure are not fresh evidence).
+            _hold_ratchet = _mark_stale or (pos.id in _ratchet and not _mark_fresh)
+
             if bars.empty:
+                # #2151: no bar is not "no loss". Carry the last persisted mark
+                # forward (0 only if the position was never marked) — a feed gap
+                # must never improve P&L. Nothing new to persist.
+                try:
+                    _carried = float(pos.unrealized_pnl or 0.0)
+                except (TypeError, ValueError):
+                    _carried = 0.0
+                if not math.isfinite(_carried):
+                    _carried = 0.0
+                strategy.unrealized_pnl += _carried
+                if _mark_stale and _nt_frame_ok:
+                    _stale_nt_candidates.append((strategy, pos, _carried))
+                if _hold_ratchet:
+                    _ratchet_entries.append((strategy, pos, _carried))
                 continue
 
             # #2142: this IBKR .v.0 bar close is the canonical DLL decision
@@ -21527,7 +22126,6 @@ class StrategyExecutor:
             current_price = float(bars.iloc[-1]["Close"])
             quantity = pos.quantity  # Signed: positive=long, negative=short
 
-            entry_v0 = getattr(pos, "entry_v0_mark", None)
             if entry_v0 is not None and float(entry_v0) > 0:
                 # #461: basis-correct P&L. The current price is the .v.0 mark; the
                 # booked entry may be the real traded-contract fill (a different
@@ -21554,6 +22152,11 @@ class StrategyExecutor:
 
             rounded_pnl = round(unrealized_pnl, 2)
             strategy.unrealized_pnl += rounded_pnl  # V4.1.14: accumulate for risk check
+            if _mark_stale and _nt_frame_ok:
+                _stale_nt_candidates.append((strategy, pos, rounded_pnl))
+            if _hold_ratchet:
+                _ratchet_entries.append((strategy, pos, rounded_pnl))
+                _stale_close[pos.id] = current_price
 
             # #472: tripwire — a material-basis (.v.0-offset, e.g. gold) position
             # that survived a session boundary breaks the #461 constant-basis
@@ -21607,7 +22210,46 @@ class StrategyExecutor:
                 and self._last_position_mark_bar_ts.get(pos.id) == bar_ts
             ):
                 continue
+            if _hold_ratchet:
+                # #2151: never overwrite the persisted (possibly worse effective)
+                # mark with a stale IBKR value — e.g. the first tick after a
+                # restart, when the bar_ts dedup map is empty.
+                continue
             pending_marks.append((pos.id, current_price, rounded_pnl, bar_ts))
+
+        # #2151: worse-of NT for stale marks. In-memory only (the persisted mark
+        # stays the IBKR bar close); non-blocking, never raises.
+        _nt_applied: dict = {}
+        if _stale_nt_candidates:
+            _nt_applied = self._apply_dll_nt_worse_marks(
+                _stale_nt_candidates, _mark_now_utc, _mark_max_age_s,
+            )
+        if _ratchet_entries:
+            self._apply_dll_mark_ratchet(_ratchet_entries, _nt_applied)
+            # Persist only an effective mark LOWER than the DB value, so the
+            # write happens once per worsening (no write storm while stale).
+            _effective_writes: list[tuple] = []
+            for _s, _p, _v in _ratchet_entries:
+                try:
+                    _eff = self._dll_mark_effective.get(_p.id)
+                    _db = _p.unrealized_pnl
+                    _db = None if _db is None else float(_db)
+                    if _eff is not None and (
+                        _db is None or not math.isfinite(_db) or _eff < _db - 0.005
+                    ):
+                        _effective_writes.append((
+                            _p.id, round(_eff, 2), _p.current_price, _p.unrealized_pnl,
+                            _stale_close.get(_p.id), _mark_gen.get(_p.id, 0),
+                        ))
+                except Exception:  # noqa: BLE001 — persistence is best-effort
+                    continue
+            if _effective_writes:
+                try:
+                    await asyncio.to_thread(
+                        self._persist_dll_effective_marks, _effective_writes
+                    )
+                except Exception as e:  # noqa: BLE001
+                    log.warning("dll_mark_effective_persist_failed: error=%s", e)
 
         if pending_marks:
             try:
@@ -21619,6 +22261,7 @@ class StrategyExecutor:
             else:
                 for pos_id, bar_ts in updated:
                     self._last_position_mark_bar_ts[pos_id] = bar_ts
+                    _mark_gen[pos_id] = _mark_gen.get(pos_id, 0) + 1  # #2151
 
         # #472: bound the basis-drift throttle map to currently-open positions so
         # it cannot grow unbounded over the long-lived executor process (a closed
@@ -27455,6 +28098,12 @@ class StrategyExecutor:
                         _dbg_risk_blocked += 1
                         _dbg_risk_reasons[strategy.id] = "daily_loss_latched"
                         continue
+                    # #2151: stale IBKR mark -> DLL blind for a new position.
+                    # Entry-only; clears once a fresh bar arrives.
+                    if self._dll_mark_stale_blocks_entry(strategy, "signal"):
+                        _dbg_risk_blocked += 1
+                        _dbg_risk_reasons[strategy.id] = "dll_mark_stale"
+                        continue
 
                     can_trade, reason = self.risk.can_trade(
                         strategy_id=strategy.id,
@@ -28406,6 +29055,9 @@ class StrategyExecutor:
         _dll_latch_pool = self.__dict__.get("_daily_loss_latch_pool")
         if _dll_latch_pool is not None:
             _dll_latch_pool.shutdown(wait=False, cancel_futures=True)
+        _dll_nt_mark_pool = self.__dict__.get("_dll_nt_mark_pool")  # #2151
+        if _dll_nt_mark_pool is not None:
+            _dll_nt_mark_pool.shutdown(wait=False, cancel_futures=True)
         if self._session_flatten_deadline_task:
             self._session_flatten_deadline_task.cancel()
         if self._md_feed_task:
