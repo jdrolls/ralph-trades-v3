@@ -424,6 +424,17 @@ class Settings(BaseSettings):
     # the existing operator alarm threshold, not merely retire entry vetoes.
     ralph_firm_floor_snapshot_max_age_seconds: float = Field(default=900.0)
 
+    # #2151: the DLL decides on the IBKR .v.0 mark (GOTCHAS #127). While an
+    # open-market instrument's latest COMPLETED 1m bar is older than this, the
+    # mark is stale: it is flagged ``dll_mark_stale``, the unrealized P&L takes
+    # the worse of the stale IBKR mark and a fresh exact-contract NT quote, and
+    # (when the block flag is on) the seat refuses NEW entries until a fresh bar
+    # arrives. Exits are never gated. Every instrument prints a bar every open
+    # minute (gaps = maintenance halts / grain break only), so 300s has no
+    # false-positive history. Must be > 0; garbage/non-finite/<=0 -> 300.
+    ralph_dll_mark_max_age_seconds: float = Field(default=300.0)
+    ralph_dll_mark_stale_entry_block_enabled: bool = Field(default=True)
+
     # V4.0: Performance Monitoring
     ralph_winner_reeval_enabled: bool = Field(default=True)
     ralph_degradation_profit_threshold: float = Field(default=0.5)
@@ -654,6 +665,23 @@ class Settings(BaseSettings):
         except (TypeError, ValueError, OverflowError):
             return 900.0
         return parsed if math.isfinite(parsed) else 900.0
+
+    @field_validator("ralph_dll_mark_max_age_seconds", mode="before")
+    @classmethod
+    def _dll_mark_max_age_positive(cls, value):
+        """#2151: a bad env value must never stop Settings construction, and
+        must never disable the staleness check (nan > x is False; inf never
+        trips; <= 0 would flag every mark). Anything that is not a finite
+        positive float becomes the 300s default."""
+        import math
+
+        if isinstance(value, bool):
+            return 300.0
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return 300.0
+        return parsed if math.isfinite(parsed) and parsed > 0 else 300.0
 
     @field_validator("ralph_ibkr_bar_final_grace_seconds", mode="before")
     @classmethod
