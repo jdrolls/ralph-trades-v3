@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import pandas as pd
 import pytest
 
 pytest.importorskip("ib_async")
@@ -427,7 +428,19 @@ async def _run_one_signal_loop_tick(
     executor.load_strategies = AsyncMock()
     executor._record_containment = Mock()
     executor._copy_episode_halts_enabled = Mock(return_value=False)
-    executor.md_feed = SimpleNamespace(set_instruments=Mock(), connect=AsyncMock())
+    # #2151: fresh completed bar at call time so the stale-mark entry gate
+    # passes regardless of wall clock / market hours (it fails closed without
+    # get_bars, and run() would then never reach the stop hooks below).
+    executor.md_feed = SimpleNamespace(
+        set_instruments=Mock(),
+        connect=AsyncMock(),
+        get_bars=lambda *a, **k: pd.DataFrame(
+            {"Close": [100.0]},
+            index=pd.DatetimeIndex(
+                [pd.Timestamp(datetime.utcnow()).floor("min") - pd.Timedelta(minutes=1)]
+            ),
+        ),
+    )
     executor._hydrate_recovery_tasks_on_startup = Mock()
     executor._hydrate_eval_settlement_tasks_on_startup = Mock()
     executor._hydrate_daily_loss_latches = AsyncMock(return_value=True)

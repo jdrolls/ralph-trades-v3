@@ -124,8 +124,15 @@ def _executor(strategies, db: _LatchDB | None = None):
         raise AssertionError("the DLL flatten must not stamp inline")
 
     ex._stamp_position_close_reason = _no_inline_stamp
-    ex.md_feed = SimpleNamespace(get_bars=lambda *a, **k: pd.DataFrame({"Close": [3.26]}))
+    ex.md_feed = SimpleNamespace(get_bars=lambda *a, **k: _fresh_bars(3.26))
     return ex
+
+
+def _fresh_bars(close):
+    """#2151: one COMPLETED 1m bar whose close is < 60s old at call time, so the
+    stale-mark entry gate sees a fresh mark whatever the wall clock / market hours."""
+    ts = pd.Timestamp(datetime.utcnow()).floor("min") - pd.Timedelta(minutes=1)
+    return pd.DataFrame({"Close": [close]}, index=pd.DatetimeIndex([ts]))
 
 
 async def _drain(ex):
