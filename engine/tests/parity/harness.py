@@ -743,9 +743,19 @@ class FakeDB:
             return SimpleNamespace(rowcount=1)
         if sql.startswith("UPDATE live_strategies SET orphan_quarantined_at = COALESCE(orphan_quarantined_at, :ts)"):
             st.orphan_quarantined_at = st.orphan_quarantined_at or params["ts"]
-            if "orphan_recovery_suppressed = TRUE" in sql or params.get("recovery_suppressed"):
+            # ``recovery_suppressed`` (_quarantine_orphan) / ``suppressed``
+            # (_persist_orphan_gate_bounded, #2134 re-assert): both OR the flag.
+            if ("orphan_recovery_suppressed = TRUE" in sql or params.get("recovery_suppressed")
+                    or params.get("suppressed")):
                 st.orphan_recovery_suppressed = True
             return SimpleNamespace(rowcount=1)
+        if sql.startswith("UPDATE live_positions SET close_reason = :reason WHERE live_strategy_id = :sid "
+                          "AND closed_at IS NULL"):
+            # #2186: durable unresolved-contradiction marker on the open row(s).
+            rows = [p for p in _open_rows() if p.live_strategy_id == params["sid"]]
+            for p in rows:
+                p.close_reason = params["reason"]
+            return SimpleNamespace(rowcount=len(rows))
         if sql.startswith("DELETE FROM alert_dedup"):
             return SimpleNamespace(rowcount=0)
         if "copy_path_canary_leases" in sql:

@@ -177,6 +177,9 @@ class _ExitHarness:
     def _open_position_spans_market_closure(self, strategy, instrument, now):
         return self.spans_market_closure
 
+    def _read_oco_double_fill_evidence_bounded(self, strategy_id, account):
+        return {}  # #2186: no durable OCO double-fill evidence on this ledger row
+
     def _lookup_native_exit_fill_for_open_position(self, strategy, instrument):
         return self.native_exit_fill_price
 
@@ -596,6 +599,9 @@ class _ReconcileHarness:
 
     def _open_position_spans_market_closure(self, strategy, instrument, now):
         return self.spans_market_closure
+
+    def _read_oco_double_fill_evidence_bounded(self, strategy_id, account):
+        return {}  # #2186: no durable OCO double-fill evidence on this ledger row
 
     def _lookup_native_exit_fill_for_open_position(self, strategy, instrument):
         return self.native_exit_fill_price
