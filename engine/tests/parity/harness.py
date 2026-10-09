@@ -955,7 +955,7 @@ class LiveReplay:
             fill_at = (label + pd.Timedelta(seconds=30)).to_pydatetime()
             attested = fill["reason"] in ("SL", "TP")
             s._last_exit_at = fill_at if attested else None
-            self.store.last_closed_at = booked.to_pydatetime()
+            self.store.last_closed_at = booked
             self.store.last_opened_at = self._open.entry_bar.to_pydatetime()
             self.store.last_position_qty = (1 if self._open.side == "Long" else -1) * int(self._open.quantity or 1)
             self.store.last_exit_fill_at = fill_at if attested else None

@@ -58,6 +58,10 @@ async def test_live_never_enters_on_a_signal_bar_at_or_before_the_previous_exit(
         f"prev {p.entry_bar}->{p.exit_bar} ({p.exit_reason}) | next signal_bar={t.signal_bar} entry={t.entry_bar}"
         for p, t in zip(live, live[1:])
         if t.signal_bar is not None and p.exit_bar is not None and t.signal_bar <= p.exit_bar
+        # Bracket (TP/SL) exits only: their fill time is attested, so the guard is
+        # armed. #1854 overlap market-flattens (D3, its own open divergence) carry
+        # no attested exit time and fail open by design.
+        and p.exit_reason in ("SL", "TP")
     ]
     assert violations == [], (
         f"#1901 D1/D2: {len(violations)} live entries acted on a signal bar at/before the "
