@@ -8997,6 +8997,8 @@ class StrategyExecutor:
                         )
                         if divergence["pending"] is None:
                             divergence["done"] = True
+                        else:
+                            divergence["mark_pos_id"] = master.get("id")
                     if (
                         divergence["pending"] is not None and not divergence["done"]
                         and waited_s >= divergence["next_at"]
@@ -9004,6 +9006,20 @@ class StrategyExecutor:
                         await self._attempt_copy_follower_alert(
                             strategy, divergence, subject, waited_s, *divergence["pending"],
                         )
+                    if divergence.get("mark_pos_id") is not None and divergence["attempts"]:
+                        # Observe-only #564 audit flag, marked once and only
+                        # after the page went out: bounded, never raises.
+                        pos_id, divergence["mark_pos_id"] = divergence["mark_pos_id"], None
+                        try:
+                            await asyncio.to_thread(
+                                self._mark_copy_divergence_suspect, strategy.id, pos_id,
+                            )
+                        except Exception as e:  # noqa: BLE001 — never stop the watch
+                            log.warning(
+                                "copy_fill_divergence_suspect_mark_failed: strategy_id=%d "
+                                "pos_id=%s error=%s (#2122)",
+                                strategy.id, pos_id, type(e).__name__,
+                            )
                 if naked["done"] and divergence["done"]:
                     return
                 await asyncio.sleep(_COPY_FOLLOWER_WATCH_POLL_INTERVAL_S)
@@ -9102,11 +9118,9 @@ class StrategyExecutor:
             master.get("avg_entry_price"), fill.get("price"), abs_ticks,
             adverse_ticks, sl_ticks,
         )
-        pos_id = master.get("id")
-        if pos_id is not None:
-            # Observe-only #564 audit flag: the master's entry basis is not the
-            # real market. Never read by trading logic.
-            await asyncio.to_thread(self._mark_position_suspect, strategy.id, pos_id)
+        # The entry_suspect mark is done by the watcher AFTER the first send
+        # attempt, in a bounded transaction, so a locked live_positions row can
+        # never delay or block this page.
         return (
             SEVERITY_CRITICAL if level == "critical" else SEVERITY_WARNING,
             _format_copy_fill_divergence_alert(
@@ -24515,6 +24529,32 @@ class StrategyExecutor:
                 "stale_fill_suspect_mark_failed: strategy_id=%d pos_id=%d error=%s "
                 "(entry_suspect column missing pre-migration?) — alarm already logged (#564)",
                 strategy_id, pos_id, str(_mark_e),
+            )
+
+    def _mark_copy_divergence_suspect(self, strategy_id: int, pos_id: int) -> None:
+        """#2122: bounded ``entry_suspect`` mark for a copy fill divergence.
+
+        Runs on the per-follower watcher, so it must never stall: its own
+        transaction with ``lock_timeout`` 250ms / ``statement_timeout`` 500ms (a
+        locked ``live_positions`` row gives up instead of waiting), and any
+        error is logged and swallowed. Observe-only audit flag; the alert has
+        already been sent by the time this runs.
+        """
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                db.execute(text("SET LOCAL lock_timeout = '250ms'"))
+                db.execute(text("SET LOCAL statement_timeout = '500ms'"))
+                db.execute(
+                    text("UPDATE live_positions SET entry_suspect = TRUE WHERE id = :id"),
+                    {"id": pos_id},
+                )
+        except Exception as e:  # noqa: BLE001 — an audit mark must never break the watch
+            log.warning(
+                "copy_fill_divergence_suspect_mark_failed: strategy_id=%d pos_id=%s "
+                "error=%s — alert already sent (#2122)",
+                strategy_id, pos_id, type(e).__name__,
             )
 
     async def _warmup_position_state(self) -> None:

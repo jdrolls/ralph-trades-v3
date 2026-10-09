@@ -122,7 +122,7 @@ def _executor(states, *, warn_ticks=20.0, crit_frac=0.5) -> StrategyExecutor:
 
     ex._lookup_copy_follower_state = MagicMock(side_effect=_lookup)
     ex._notify_copy_follower_alert = AsyncMock(return_value="delivered")
-    ex._mark_position_suspect = MagicMock(return_value=None)
+    ex._mark_copy_divergence_suspect = MagicMock(return_value=None)
     ex._copy_follower_settings = MagicMock(return_value=(warn_ticks, crit_frac))
     return ex
 
@@ -246,7 +246,7 @@ async def test_ng_incident_pages_naked_follower_and_critical_divergence():
     div = next(a for a in alerts if a[1] == "copy_fill_divergence")
     assert div[3] == executor_mod.SEVERITY_CRITICAL
     assert "142" in div[4]
-    ex._mark_position_suspect.assert_called_once_with(1326, 22595)
+    ex._mark_copy_divergence_suspect.assert_called_once_with(1326, 22595)
 
 
 @pytest.mark.asyncio
@@ -254,7 +254,7 @@ async def test_reject_without_follower_fill_does_not_page():
     ex = _executor([_ng_state(fill=False)])
     await _run(ex)
     assert _alerts(ex) == []
-    ex._mark_position_suspect.assert_not_called()
+    ex._mark_copy_divergence_suspect.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -271,7 +271,7 @@ async def test_small_gap_with_no_reject_is_silent_and_unmarked():
     ex = _executor([_ng_state(reject=False, follower_price=3.255)])
     await _run(ex)
     assert _alerts(ex) == []
-    ex._mark_position_suspect.assert_not_called()
+    ex._mark_copy_divergence_suspect.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -281,7 +281,7 @@ async def test_warning_divergence_marks_suspect_without_naked_page():
     alerts = _alerts(ex)
     assert [a[1] for a in alerts] == ["copy_fill_divergence"]
     assert alerts[0][3] == executor_mod.SEVERITY_WARNING
-    ex._mark_position_suspect.assert_called_once_with(1326, 22595)
+    ex._mark_copy_divergence_suspect.assert_called_once_with(1326, 22595)
 
 
 @pytest.mark.asyncio
@@ -386,6 +386,62 @@ async def test_suppressed_send_is_final():
 
 
 @pytest.mark.asyncio
+async def test_suspect_mark_failure_never_blocks_alert_or_polling():
+    # Sol round 6: a locked live_positions row (lock/statement timeout) or any
+    # other mark error must not delay the divergence page or end the watch.
+    first = _ng_state(master=True)
+    later = _ng_state(master=True)
+    ex = _executor([first, later])
+    order: list[str] = []
+
+    async def _notify(*args, **_k):
+        order.append(f"alert:{args[1]}")
+        return "delivered"
+
+    def _mark(*_a):
+        order.append("mark")
+        raise TimeoutError("lock_timeout")
+
+    ex._notify_copy_follower_alert = AsyncMock(side_effect=_notify)
+    ex._mark_copy_divergence_suspect = MagicMock(side_effect=_mark)
+    await _run(ex)
+    # The page goes out BEFORE the mark is attempted, and the mark runs once.
+    assert order.index("alert:copy_fill_divergence") < order.index("mark")
+    assert order.count("mark") == 1
+    # The watcher kept going: the naked page was still delivered.
+    assert "alert:copy_follower_naked" in order
+
+
+@pytest.mark.asyncio
+async def test_suspect_mark_waits_for_the_first_send_attempt():
+    ex = _executor([_ng_state(reject=False)])
+    calls: list[str] = []
+    ex._notify_copy_follower_alert = AsyncMock(
+        side_effect=lambda *a, **k: calls.append("alert") or "delivered")
+    ex._mark_copy_divergence_suspect = MagicMock(side_effect=lambda *a: calls.append("mark"))
+    await _run(ex)
+    assert calls == ["alert", "mark"]
+
+
+def test_bounded_mark_sets_timeouts_and_swallows_errors(monkeypatch, caplog):
+    db = _FakeDB([])
+    monkeypatch.setattr(executor_mod, "get_db", lambda: _fake_get_db(db))
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    StrategyExecutor._mark_copy_divergence_suspect(ex, 1326, 22595)
+    sqls = [c[0] for c in db.calls]
+    assert "lock_timeout = '250ms'" in sqls[0]
+    assert "statement_timeout = '500ms'" in sqls[1]
+    assert "UPDATE live_positions SET entry_suspect = TRUE" in sqls[2]
+
+    def _boom():
+        raise RuntimeError("canceling statement due to lock timeout")
+    monkeypatch.setattr(executor_mod, "get_db", _boom)
+    with caplog.at_level(logging.WARNING, logger="src.live.executor"):
+        StrategyExecutor._mark_copy_divergence_suspect(ex, 1326, 22595)   # must not raise
+    assert "copy_fill_divergence_suspect_mark_failed" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_divergence_alert_is_retried_too():
     ex = _executor([_ng_state(reject=False)])
     ex._notify_copy_follower_alert = AsyncMock(side_effect=["failed", "delivered"])
@@ -393,7 +449,7 @@ async def test_divergence_alert_is_retried_too():
     calls = ex._notify_copy_follower_alert.await_args_list
     assert [c.args[1] for c in calls] == ["copy_fill_divergence"] * 2
     assert [c.kwargs["check_dedup"] for c in calls] == [True, False]
-    ex._mark_position_suspect.assert_called_once_with(1326, 22595)   # marked once, not per retry
+    ex._mark_copy_divergence_suspect.assert_called_once_with(1326, 22595)   # marked once, not per retry
 
 
 # ---------------------------------------------------------------------------
@@ -772,7 +828,8 @@ def test_real_sql_ng_incident_shape(monkeypatch):
               order_state varchar, order_name varchar, stop_price double precision,
               nt_time timestamptz, native_reason text, quantity int);
             CREATE TABLE live_positions(id int primary key, live_strategy_id int,
-              avg_entry_price numeric, opened_at timestamp, closed_at timestamp);
+              avg_entry_price numeric, opened_at timestamp, closed_at timestamp,
+              entry_suspect boolean);
         """))
         conn.execute(text("""
             INSERT INTO nt_executions(account, instrument, side, price, quantity, nt_time, order_id) VALUES
@@ -919,4 +976,23 @@ def test_real_sql_ng_incident_shape(monkeypatch):
     assert full["follower_entry_qty"] == 2
     assert full["protective_stop_working"] is False
     assert "follower_closed" not in full
+
+    # Sol round 6: the entry_suspect mark gives up on a locked row instead of
+    # stalling the watcher, and never raises.
+    import time as _time
+    holder = engine.connect()
+    tx = holder.begin()
+    holder.execute(text("SELECT 1 FROM live_positions WHERE id = 22595 FOR UPDATE"))
+    t0 = _time.monotonic()
+    StrategyExecutor._mark_copy_divergence_suspect(ex, 1326, 22595)
+    assert _time.monotonic() - t0 < 2.0
+    tx.rollback()
+    holder.close()
+    with engine.connect() as conn:
+        assert conn.execute(text(
+            "SELECT entry_suspect FROM live_positions WHERE id = 22595")).scalar() is None
+    StrategyExecutor._mark_copy_divergence_suspect(ex, 1326, 22595)   # unlocked -> marks
+    with engine.connect() as conn:
+        assert conn.execute(text(
+            "SELECT entry_suspect FROM live_positions WHERE id = 22595")).scalar() is True
     engine.dispose()
