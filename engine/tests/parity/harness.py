@@ -743,7 +743,10 @@ class FakeDB:
             return SimpleNamespace(rowcount=1)
         if sql.startswith("UPDATE live_strategies SET orphan_quarantined_at = COALESCE(orphan_quarantined_at, :ts)"):
             st.orphan_quarantined_at = st.orphan_quarantined_at or params["ts"]
-            if "orphan_recovery_suppressed = TRUE" in sql or params.get("recovery_suppressed"):
+            # ``recovery_suppressed`` (_quarantine_orphan) / ``suppressed``
+            # (_persist_orphan_gate_bounded, #2134 re-assert): both OR the flag.
+            if ("orphan_recovery_suppressed = TRUE" in sql or params.get("recovery_suppressed")
+                    or params.get("suppressed")):
                 st.orphan_recovery_suppressed = True
             return SimpleNamespace(rowcount=1)
         if sql.startswith("DELETE FROM alert_dedup"):
@@ -821,6 +824,10 @@ class FakeDB:
         # --- periodic reconcile ------------------------------------------------
         if "FROM live_positions WHERE closed_at IS NULL AND live_strategy_id = ANY(:strategy_ids)" in sql:
             rows = [p for p in _open_rows() if p.live_strategy_id in params["strategy_ids"]]
+            return SimpleNamespace(fetchall=lambda: rows)
+        # --- #2186 durable ledger read for broker-contradiction classification --
+        if "SELECT quantity FROM live_positions WHERE live_strategy_id = :sid AND closed_at IS NULL" in sql:
+            rows = [p for p in _open_rows() if p.live_strategy_id == params["sid"]][:2]
             return SimpleNamespace(fetchall=lambda: rows)
         return None
 
