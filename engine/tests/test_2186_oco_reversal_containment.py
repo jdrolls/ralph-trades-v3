@@ -90,14 +90,18 @@ class _DB:
     makes the durable gate UPDATE raise.
     """
 
-    def __init__(self, ledger_qty=None, latency=0.0, fail_gate_write=False):
-        self.ledger_rows = [] if ledger_qty is None else [
-            {"id": 1, "live_strategy_id": SID, "quantity": ledger_qty}
-        ]
+    def __init__(self, ledger_qty=None, latency=0.0, fail_gate_write=False, ledger_rows=None):
+        if ledger_rows is not None:
+            self.ledger_rows = list(ledger_rows)
+        else:
+            self.ledger_rows = [] if ledger_qty is None else [
+                {"id": 1, "live_strategy_id": SID, "quantity": ledger_qty}
+            ]
         self.latency = latency
         self.fail_gate_write = fail_gate_write
         self.executions: list[tuple[str, dict]] = []
         self.threads: set[str] = set()
+        self.off_loop_ledger_reads = 0
         self.bounded_calls: list[dict] = []
         self.seat = {"orphan_quarantined_at": None, "orphan_recovery_suppressed": False}
 
@@ -115,18 +119,18 @@ class _DB:
     def execute(self, statement, params=None):
         sql = " ".join(str(statement).split())
         params = dict(params or {})
+        thread = threading.current_thread().name
         self.executions.append((sql, params))
-        if "live_strategy_id = ANY(:strategy_ids)" not in sql:
-            # The pre-existing flat-seat ledger sweep is not #2186 containment work.
-            self.threads.add(threading.current_thread().name)
+        if "live_strategy_id = ANY(:strategy_ids)" in sql and thread != "MainThread":
+            self.off_loop_ledger_reads += 1
+        if not ("live_strategy_id = ANY(:strategy_ids)" in sql and thread == "MainThread"):
+            # The pre-existing on-loop flat-seat ledger sweep is not #2186 work.
+            self.threads.add(thread)
         if self.latency:
             time.sleep(self.latency)
         if "live_strategy_id = ANY(:strategy_ids)" in sql:
             return _Result(rows=[SimpleNamespace(**r) for r in self.ledger_rows
                                  if r["live_strategy_id"] in set(params["strategy_ids"])])
-        if "SELECT quantity FROM live_positions" in sql:
-            return _Result(rows=[SimpleNamespace(quantity=r["quantity"]) for r in self.ledger_rows
-                                 if r["live_strategy_id"] == params["sid"]])
         if "UPDATE live_strategies" in sql and "orphan_quarantined_at = COALESCE" in sql:
             if self.fail_gate_write:
                 raise RuntimeError("statement timeout")
@@ -143,7 +147,8 @@ class _DB:
         return [s for s, _ in self.executions if "orphan_quarantined_at = COALESCE" in s]
 
     def ledger_reads(self):
-        return [s for s, _ in self.executions if "SELECT quantity FROM live_positions" in s]
+        """#2186 verdict / hydration reads (bounded, off-loop)."""
+        return [None] * self.off_loop_ledger_reads
 
 
 def _pos(net, instrument="NQ DEC26", account=ACCOUNT):
@@ -366,14 +371,17 @@ async def test_reconcile_flat_retracted_reversal_is_never_adopted(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_reconcile_in_sync_is_untouched_and_reads_no_ledger(monkeypatch):
+    """In sync: untouched. The only ledger read is the one-time hydration check
+    (bounded, off-loop); later in-sync cycles read nothing."""
     s = _strategy(position=-1)
     db = _DB(ledger_qty=-1)
     ex = _executor([s], _Trader([_pos(-1)]), db, monkeypatch)
-    await ex._reconcile_positions()
-    await _drain()
+    for _ in range(3):
+        await ex._reconcile_positions()
+        await _drain()
     assert s.current_position == -1
     _assert_untouched(ex, s, db)
-    assert ex.pages == [] and ex.saved == [] and db.ledger_reads() == []
+    assert ex.pages == [] and ex.saved == [] and len(db.ledger_reads()) == 1
 
 
 @pytest.mark.asyncio
@@ -410,10 +418,10 @@ async def test_ledger_read_failure_holds_without_adopting_or_quarantining(monkey
     db = _DB(ledger_qty=-1)
     ex = _executor([s], _Trader([_pos(+1)]), db, monkeypatch)
 
-    def _boom(_sid):
-        return "error", None
+    def _boom(_ids):
+        return None
 
-    ex._read_open_ledger_quantity_bounded = _boom
+    ex._read_open_ledger_rows_bounded = _boom
     for _ in range(3):
         await ex._reconcile_positions()
         await _drain()
@@ -481,10 +489,13 @@ async def test_already_contained_seat_issues_no_repeated_reads_or_writes(monkeyp
     for _ in range(5):
         await ex._check_fills_crosstrade()
         await _drain()
-    await ex._reconcile_positions()
-    await _drain()
+    for _ in range(2):
+        await ex._reconcile_positions()
+        await _drain()
     assert len(db.gate_writes()) == writes, "no repeated suppression write on a contained seat"
-    assert len(db.ledger_reads()) == reads
+    # Only the one-time hydration check reads the ledger again (runtime -1 vs
+    # ledger -1 is consistent); the contained seat itself is never re-read.
+    assert len(db.ledger_reads()) == reads + 1
     assert len(ex.suppressed_pages) == 1
 
 
@@ -573,3 +584,168 @@ async def test_persist_failure_keeps_runtime_containment_and_queues_retry(monkey
     await ex._retry_orphan_gate_repersists()
     assert db.seat["orphan_quarantined_at"] is not None and db.seat["orphan_recovery_suppressed"] is True
     assert s.id not in getattr(ex, "_orphan_gate_repersist", {})
+
+
+# ---------------------------------------------------------------------------
+# Sol r2
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_sol_r2_close_race_during_ledger_read_never_contains(monkeypatch):
+    """Sol r2 HIGH-1 probe: observation 1 is held; during observation 2's
+    offloaded ledger read the seat is CLOSED (runtime 0, row closed, broker
+    flat). The stale verdict must be dropped and the debounce reset, leaving a
+    healthy flat seat un-quarantined."""
+    s = _strategy(position=-1)
+    db = _DB(ledger_qty=-1)
+    trader = _Trader([_pos(+1)])
+    ex = _executor([s], trader, db, monkeypatch)
+    s._ledger_hydration_checked = True
+    real_read = ex._read_open_ledger_rows_bounded
+    calls = {"n": 0}
+
+    def _read_with_concurrent_close(ids):
+        rows = real_read(ids)                 # stale snapshot: the row was still open
+        calls["n"] += 1
+        if calls["n"] == 2:
+            s.current_position = 0            # the close lands while the read is in flight
+            s._last_closed_position_id = 1
+            db.ledger_rows.clear()
+            trader.reads = [[]]
+        return rows
+
+    ex._read_open_ledger_rows_bounded = _read_with_concurrent_close
+    await ex._reconcile_positions()           # observation 1: held
+    await _drain()
+    await ex._reconcile_positions()           # observation 2: close races the read
+    await _drain()
+    for _ in range(2):                        # broker/runtime/ledger now all flat
+        await ex._reconcile_positions()
+        await _drain()
+    assert s.current_position == 0
+    _assert_untouched(ex, s, db)
+    assert vars(ex).get("_broker_contradiction_obs", {}).get(s.id) is None
+
+
+@pytest.mark.asyncio
+async def test_sol_r2_broker_consistent_on_the_locked_reread_never_contains(monkeypatch):
+    """The second observation passes the epoch check, but the strict broker
+    re-read under the seat lock no longer shows the contradiction: dropped."""
+    s = _strategy(position=-1)
+    db = _DB(ledger_qty=-1)
+    # full snapshot obs1, full snapshot obs2, locked strict re-read: consistent.
+    trader = _Trader([_pos(+1)], [_pos(+1)], [_pos(-1)])
+    ex = _executor([s], trader, db, monkeypatch)
+    s._ledger_hydration_checked = True
+    for _ in range(2):
+        await ex._reconcile_positions()
+        await _drain()
+    _assert_untouched(ex, s, db)
+    assert s.current_position == -1 and ex.saved == []
+
+
+@pytest.mark.asyncio
+async def test_sol_r2_ambiguous_ledger_is_never_adopted_and_contains_when_persistent(monkeypatch):
+    """Sol r2 HIGH-2 probe: two open ledger rows of -1 vs broker +1. Before,
+    the "no single row" verdict fell through to the trusting-NT adoption."""
+    s = _strategy(position=-1)
+    db = _DB(ledger_rows=[{"id": 1, "live_strategy_id": SID, "quantity": -1},
+                          {"id": 2, "live_strategy_id": SID, "quantity": -1}])
+    ex = _executor([s], _Trader([_pos(+1)]), db, monkeypatch)
+    await ex._reconcile_positions()
+    await _drain()
+    assert s.current_position == -1 and ex.saved == [], "ambiguity is never permission to adopt"
+    assert any(p[:4] == (s.id, "NQ.v.0", -1, 1) for p in ex.pages), "held ambiguity is paged"
+    _assert_untouched(ex, s, db)
+    await ex._reconcile_positions()
+    await _drain()
+    _assert_contained(ex, s, db, -1)
+
+
+@pytest.mark.asyncio
+async def test_missing_ledger_row_with_reversed_broker_is_held_then_contained(monkeypatch):
+    s = _strategy(position=-1)
+    db = _DB(ledger_qty=None)
+    ex = _executor([s], _Trader([_pos(+1)]), db, monkeypatch)
+    await ex._reconcile_positions()
+    await _drain()
+    assert s.current_position == -1 and ex.saved == []
+    _assert_untouched(ex, s, db)
+    await ex._reconcile_positions()
+    await _drain()
+    _assert_contained(ex, s, db, -1)
+
+
+@pytest.mark.asyncio
+async def test_missing_ledger_row_same_side_smaller_keeps_legacy(monkeypatch):
+    s = _strategy(position=2)
+    db = _DB(ledger_qty=None)
+    ex = _executor([s], _Trader([_pos(+1)]), db, monkeypatch)
+    await ex._reconcile_positions()
+    await _drain()
+    assert s.current_position == 1 and (s.id, 1) in ex.saved
+    _assert_untouched(ex, s, db)
+
+
+@pytest.mark.asyncio
+async def test_sol_r2_pre_patch_adopted_reversal_is_contained_at_hydration(monkeypatch):
+    """Sol r2 MEDIUM: a reversal adopted BEFORE #2186 was persisted, so after a
+    restart runtime +1 == broker +1 and the equality fast path never looks. The
+    one-time hydration check compares runtime with the durable ledger (-1) and
+    contains through the same path; nothing is adopted, closed or booked."""
+    s = _strategy(position=+1)
+    db = _DB(ledger_qty=-1)
+    ex = _executor([s], _Trader([_pos(+1)]), db, monkeypatch)
+    await ex._reconcile_positions()
+    await _drain()
+    assert s.orphan_quarantined_at is not None and s.orphan_recovery_suppressed is True
+    assert db.seat["orphan_recovery_suppressed"] is True and db.gate_writes()
+    assert ex.saved == [] and ex.closes == [] and ex.recoveries == []
+    assert ex.suppressed_pages and ex.suppressed_pages[0][0] == s.id
+    assert "MainThread" not in db.threads
+    reads = len(db.ledger_reads())
+    await ex._reconcile_positions()
+    await _drain()
+    assert len(db.ledger_reads()) == reads, "hydration check runs once per seat"
+
+
+@pytest.mark.asyncio
+async def test_hydration_check_consistent_seat_is_untouched(monkeypatch):
+    s = _strategy(position=-1)
+    db = _DB(ledger_qty=-1)
+    ex = _executor([s], _Trader([_pos(-1)]), db, monkeypatch)
+    await ex._reconcile_positions()
+    await _drain()
+    _assert_untouched(ex, s, db)
+    assert s._ledger_hydration_checked is True
+
+
+@pytest.mark.asyncio
+async def test_sol_r2_close_race_with_lagged_broker_is_dropped_by_the_epoch_check(monkeypatch):
+    """Same race, but the broker re-read is still LAGGED (+1), so only the seat
+    epoch (runtime position / last closed id / gate generation) can tell the
+    verdict is stale. Observation 2 must not contain."""
+    s = _strategy(position=-1)
+    db = _DB(ledger_qty=-1)
+    ex = _executor([s], _Trader([_pos(+1)]), db, monkeypatch)
+    s._ledger_hydration_checked = True
+    real_read = ex._read_open_ledger_rows_bounded
+    calls = {"n": 0}
+
+    def _read_with_concurrent_close(ids):
+        rows = real_read(ids)
+        calls["n"] += 1
+        if calls["n"] == 2:
+            s.current_position = 0
+            s._last_closed_position_id = 1
+            db.ledger_rows.clear()
+        return rows
+
+    ex._read_open_ledger_rows_bounded = _read_with_concurrent_close
+    for _ in range(2):
+        await ex._reconcile_positions()
+        await _drain()
+    assert calls["n"] == 2
+    _assert_untouched(ex, s, db)
+    assert vars(ex).get("_broker_contradiction_obs", {}).get(s.id) is None

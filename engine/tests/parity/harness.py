@@ -825,10 +825,6 @@ class FakeDB:
         if "FROM live_positions WHERE closed_at IS NULL AND live_strategy_id = ANY(:strategy_ids)" in sql:
             rows = [p for p in _open_rows() if p.live_strategy_id in params["strategy_ids"]]
             return SimpleNamespace(fetchall=lambda: rows)
-        # --- #2186 durable ledger read for broker-contradiction classification --
-        if "SELECT quantity FROM live_positions WHERE live_strategy_id = :sid AND closed_at IS NULL" in sql:
-            rows = [p for p in _open_rows() if p.live_strategy_id == params["sid"]][:2]
-            return SimpleNamespace(fetchall=lambda: rows)
         return None
 
 

@@ -27386,12 +27386,14 @@ class StrategyExecutor:
             )
             return False
 
-    def _read_open_ledger_quantity_bounded(self, strategy_id: int) -> tuple[str, Optional[int]]:
-        """#2186: the seat's DURABLE open ``live_positions`` quantity (off-loop, bounded).
+    def _read_open_ledger_rows_bounded(
+        self, strategy_ids: list[int],
+    ) -> Optional[dict[int, list[tuple[int, int]]]]:
+        """#2186: the seats' DURABLE open ``live_positions`` rows (off-loop, bounded).
 
-        Returns ``("ok", qty)`` for exactly one open row, ``("none", None)`` for no
-        open row, ``("ambiguous", None)`` for several, ``("error", None)`` on any
-        failure or timeout. Never raises.
+        Returns ``{strategy_id: [(position_id, quantity), ...]}`` (seats with no
+        open row are absent) or ``None`` on any failure or timeout. Never raises.
+        Same SQL shape as the reconcile flat-seat sweep.
         """
         from sqlalchemy import text
 
@@ -27402,34 +27404,71 @@ class StrategyExecutor:
             ) as db:
                 rows = db.execute(
                     text("""
-                        SELECT quantity
+                        SELECT id, live_strategy_id, quantity
                         FROM live_positions
-                        WHERE live_strategy_id = :sid AND closed_at IS NULL
-                        LIMIT 2
+                        WHERE closed_at IS NULL
+                          AND live_strategy_id = ANY(:strategy_ids)
+                        ORDER BY live_strategy_id, opened_at DESC
                     """),
-                    {"sid": int(strategy_id)},
+                    {"strategy_ids": [int(s) for s in strategy_ids]},
                 ).fetchall()
+            out: dict[int, list[tuple[int, int]]] = {}
+            for row in rows:
+                mapping = getattr(row, "_mapping", {}) or {}
+                sid = getattr(row, "live_strategy_id", None)
+                if sid is None:
+                    sid = mapping.get("live_strategy_id")
+                pid = getattr(row, "id", None)
+                if pid is None:
+                    pid = mapping.get("id")
+                qty = getattr(row, "quantity", None)
+                if qty is None:
+                    qty = mapping.get("quantity")
+                out.setdefault(int(sid), []).append((int(pid), int(qty)))
+            return out
         except Exception as exc:  # noqa: BLE001 — caller holds the seat on error
             log.warning(
-                "broker_contradiction_ledger_read_failed: strategy_id=%d error_type=%s",
-                strategy_id, type(exc).__name__,
+                "broker_contradiction_ledger_read_failed: strategy_ids=%s error_type=%s",
+                list(strategy_ids)[:8], type(exc).__name__,
             )
-            return "error", None
-        if not rows:
-            return "none", None
-        if len(rows) > 1:
-            return "ambiguous", None
-        row = rows[0]
-        qty = getattr(row, "quantity", None)
-        if qty is None:
-            try:
-                qty = row[0]
-            except Exception:  # noqa: BLE001
-                qty = None
+            return None
+
+    @staticmethod
+    def _seat_position_epoch(strategy: Any) -> tuple:
+        """#2186: what a broker-contradiction verdict was decided against.
+
+        Any gate event (generation), runtime position change or booked close
+        (last closed position id) between the snapshot and the decision makes
+        the verdict stale."""
+        return (
+            StrategyExecutor._orphan_gate_generation(strategy),
+            int(getattr(strategy, "current_position", 0) or 0),
+            getattr(strategy, "_last_closed_position_id", None),
+        )
+
+    async def _strict_broker_qty(self, strategy: LiveStrategy, base_symbol: str) -> Optional[int]:
+        """#2186: one strict account-scoped re-read of the seat's broker quantity.
+
+        Returns the net quantity (0 when flat), or None when the read fails, is
+        degraded or is ambiguous. Never raises (except cancellation)."""
         try:
-            return "ok", int(qty)
-        except (TypeError, ValueError):
-            return "error", None
+            positions = await self.ct_trader.get_positions(
+                strategy.broker_account_name, raise_on_degraded=True,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "broker_contradiction_confirm_read_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+            return None
+        matches = [p for p in positions if _ct_position_matches_symbol(p, base_symbol)]
+        if not matches:
+            return 0
+        if len(matches) > 1:
+            return None
+        return _strict_net_pos(matches[0])
 
     async def _broker_contradiction_verdict(
         self, strategy: LiveStrategy, instrument: str, runtime_qty: int, broker_qty: int,
@@ -27438,18 +27477,28 @@ class StrategyExecutor:
         """#2186: classify a broker position against the seat's DURABLE ledger row.
 
         Returns:
-          * ``"none"``     — not a contradiction; caller keeps its legacy behaviour.
-          * ``"hold"``     — suspected but not yet confirmed (first observation, or
-                             the ledger could not be read): caller must neither
-                             adopt the broker quantity nor book anything this cycle.
-          * ``"contained"`` — confirmed on >= 2 consecutive observations; the seat
-                             is contained (quarantine, recovery suppressed, page).
+          * ``"none"``      — not a contradiction; caller keeps its legacy behaviour.
+          * ``"hold"``      — suspected, unconfirmed, stale or unverifiable: the
+                              caller must neither adopt the broker quantity nor
+                              book anything this cycle.
+          * ``"contained"`` — confirmed; the seat is contained.
 
         Only called on a runtime/broker disagreement, so the healthy in-sync path
         never reads the DB. The comparison is against the open ``live_positions``
-        quantity, never the mutable runtime ``current_position`` (a reconcile may
-        have reduced runtime after a partial exit, and a lagged same-side snapshot
-        up to the ledger size is not a contradiction). Never raises.
+        row, never the mutable runtime ``current_position``.
+
+        Evidence states (Sol r2): exactly one open row → contradiction iff the
+        broker is opposite-sign or larger. Several open rows, or no open row
+        while the broker contradicts the runtime position, is AMBIGUOUS — never
+        permission to adopt: held, paged, and contained if it persists. A failed
+        read is held and paged without counting.
+
+        Debounce: the same evidence must be seen on >= 2 consecutive
+        observations. Staleness (Sol r2): a seat epoch (gate generation,
+        runtime position, last closed position id) is snapshotted before the
+        offloaded read and re-checked after it; containment then re-checks the
+        epoch AND re-reads the broker under the seat's gate lock. Any change
+        drops the verdict and resets the debounce. Never raises.
         """
         sid = int(strategy.id)
         observations: dict = vars(self).setdefault("_broker_contradiction_obs", {})
@@ -27469,8 +27518,9 @@ class StrategyExecutor:
             and getattr(strategy, "orphan_recovery_suppressed", False)
         ):
             return "contained"
+        epoch = StrategyExecutor._seat_position_epoch(strategy)
         try:
-            status, ledger = await asyncio.to_thread(self._read_open_ledger_quantity_bounded, sid)
+            by_sid = await asyncio.to_thread(self._read_open_ledger_rows_bounded, [sid])
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 — never escape into the loop
@@ -27478,50 +27528,96 @@ class StrategyExecutor:
                 "broker_contradiction_ledger_read_failed: strategy_id=%d error_type=%s",
                 sid, type(exc).__name__,
             )
-            status, ledger = "error", None
-        if status == "error":
-            # Cannot tell a reversal from a lag: hold the seat (adopt nothing,
-            # book nothing) and re-evaluate next cycle without counting.
-            return "hold"
-        if status != "ok" or not _broker_position_contradicts_ledger(ledger, broker):
+            by_sid = None
+        if StrategyExecutor._seat_position_epoch(strategy) != epoch:
+            log.info(
+                "broker_contradiction_verdict_stale: strategy_id=%d source=%s — seat changed "
+                "during the ledger read; verdict dropped, debounce reset",
+                sid, source,
+            )
             observations.pop(sid, None)
-            contained.pop(sid, None)
-            return "none"
+            return "hold"
+        if by_sid is None:
+            log.warning(
+                "broker_contradiction_unverifiable: strategy_id=%d runtime_qty=%d broker_qty=%d "
+                "source=%s — ledger unreadable; holding (no adopt, no booking)",
+                sid, runtime, broker, source,
+            )
+            await self._page_broker_contradiction(strategy, instrument, runtime, broker)
+            return "hold"
+        rows = by_sid.get(sid, [])
+        if len(rows) == 1:
+            pid, ledger = rows[0]
+            if not _broker_position_contradicts_ledger(ledger, broker):
+                observations.pop(sid, None)
+                contained.pop(sid, None)
+                return "none"
+            evidence, reference = ("ledger", pid, ledger), ledger
+        elif len(rows) > 1:
+            evidence, reference = ("ambiguous_ledger", tuple(sorted(r for r in rows))), runtime
+        else:
+            # No open row: only a broker position that contradicts the runtime
+            # quantity is suspicious; anything else keeps the legacy path.
+            if not _broker_position_contradicts_ledger(runtime, broker):
+                observations.pop(sid, None)
+                contained.pop(sid, None)
+                return "none"
+            evidence, reference = ("missing_ledger", runtime), runtime
+        key = (evidence, broker)
         prev = observations.get(sid)
-        count = prev[2] + 1 if prev is not None and prev[:2] == (ledger, broker) else 1
-        observations[sid] = (ledger, broker, count)
+        count = prev[1] + 1 if prev is not None and prev[0] == key else 1
+        observations[sid] = (key, count)
         if count < 2:
             log.warning(
                 "broker_position_contradiction_suspected: strategy_id=%d account=%s instrument=%s "
-                "ledger_qty=%d runtime_qty=%d broker_qty=%d source=%s — holding (no adopt, "
-                "no booking) until confirmed on a second observation (#2186)",
-                sid, strategy.broker_account_name, instrument, ledger, runtime, broker, source,
+                "evidence=%s runtime_qty=%d broker_qty=%d source=%s — holding (no adopt, no "
+                "booking) until confirmed on a second observation (#2186)",
+                sid, strategy.broker_account_name, instrument, evidence[0], runtime, broker, source,
             )
+            if evidence[0] != "ledger":
+                await self._page_broker_contradiction(strategy, instrument, reference, broker)
             return "hold"
-        await self._contain_broker_position_contradiction(
-            strategy, instrument, ledger, broker, source, page=True,
-        )
+
+        lock = StrategyExecutor._orphan_gate_lock_for(self, strategy)
+        if lock.locked():
+            return "hold"  # another gate transition is in flight; re-evaluate next cycle
+        base_symbol = instrument.replace(".v.0", "")
+        async with lock:
+            if StrategyExecutor._seat_position_epoch(strategy) != epoch:
+                observations.pop(sid, None)
+                return "hold"
+            confirm = await self._strict_broker_qty(strategy, base_symbol)
+            if confirm != broker or StrategyExecutor._seat_position_epoch(strategy) != epoch:
+                log.info(
+                    "broker_contradiction_not_confirmed_under_lock: strategy_id=%d broker_qty=%d "
+                    "reread=%s source=%s — verdict dropped, debounce reset",
+                    sid, broker, confirm, source,
+                )
+                observations.pop(sid, None)
+                return "hold"
+            await self._contain_broker_position_contradiction_locked(
+                strategy, instrument, reference, broker, f"{source}:{evidence[0]}",
+            )
         contained[sid] = broker
+        await self._page_broker_contradiction(strategy, instrument, reference, broker)
         return "contained"
 
-    async def _contain_broker_position_contradiction(
+    async def _contain_broker_position_contradiction_locked(
         self, strategy: LiveStrategy, instrument: str, ledger_qty: int, broker_qty: int,
-        source: str, *, page: bool,
+        source: str,
     ) -> None:
         """#2186: contain a broker position that contradicts the seat's ledger row.
 
-        Runtime containment is applied synchronously first (gate-generation
-        bump, quarantine timestamp, recovery suppression), so no order can be
-        dispatched for the seat from this point. The durable gate is then
-        persisted OFF-LOOP through the existing bounded, shielded, retrying
-        re-assert (``_reassert_orphan_gate`` → ``_persist_orphan_gate_bounded``,
-        monotonic COALESCE write; failures stay queued for
-        ``_retry_orphan_gate_repersists``). The write is skipped when the seat
-        is already quarantined + suppressed with nothing queued. Pages: the
-        existing recovery-suppressed review page and the reconcile-mismatch
-        page (300 s per-seat dedup shared with ``_reconcile_positions``).
-        The broker quantity is never written to strategy state and nothing is
-        booked. Never raises into the trading loop.
+        Caller holds the seat's orphan-gate lock. Runtime containment is applied
+        synchronously first (gate-generation bump, quarantine timestamp, recovery
+        suppression), so no order can be dispatched for the seat from this
+        point. The durable gate is then persisted OFF-LOOP through the existing
+        bounded, shielded, retrying re-assert (``_reassert_orphan_gate_locked`` →
+        ``_persist_orphan_gate_bounded``, monotonic COALESCE write; failures stay
+        queued for ``_retry_orphan_gate_repersists``). Skipped when the seat is
+        already quarantined + suppressed with nothing queued. The broker quantity
+        is never written to strategy state and nothing is booked. Never raises
+        into the trading loop (except cancellation).
         """
         sid = int(strategy.id)
         pending = getattr(self, "_orphan_gate_repersist", None) or {}
@@ -27535,47 +27631,52 @@ class StrategyExecutor:
             strategy.orphan_quarantined_at = datetime.utcnow()
         strategy.orphan_recovery_suppressed = True
         strategy._session_close_recovery_suppressed = True
-        if not already_contained:
+        if already_contained:
+            return
+        log.critical(
+            "broker_position_contradicts_ledger: strategy_id=%d account=%s instrument=%s "
+            "ledger_qty=%d broker_qty=%d source=%s — NOT adopted; seat quarantined with "
+            "recovery suppressed, no automatic close (#2186)",
+            sid, strategy.broker_account_name, instrument, ledger_qty, broker_qty, source,
+        )
+        try:
+            self._schedule_recovery_suppressed_page(
+                strategy, instrument,
+                "the broker position contradicts the open ledger row (OCO over-fill or "
+                "reversal); verify broker position and working orders",
+            )
+        except Exception as exc:  # noqa: BLE001
             log.critical(
-                "broker_position_contradicts_ledger: strategy_id=%d account=%s instrument=%s "
-                "ledger_qty=%d broker_qty=%d source=%s — NOT adopted; seat quarantined with "
-                "recovery suppressed, no automatic close (#2186)",
-                sid, strategy.broker_account_name, instrument, ledger_qty, broker_qty, source,
+                "broker_contradiction_review_page_not_scheduled: strategy_id=%d error_type=%s",
+                sid, type(exc).__name__,
+            )
+        try:
+            await self._reassert_orphan_gate_locked(strategy, "broker_position_contradiction")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — runtime containment stands; retry queued
+            log.critical(
+                "broker_contradiction_persist_failed: strategy_id=%d error_type=%s "
+                "— runtime containment retained, durable gate queued for retry",
+                sid, type(exc).__name__,
             )
             try:
-                self._schedule_recovery_suppressed_page(
-                    strategy, instrument,
-                    "the broker position contradicts the open ledger row (OCO over-fill or "
-                    "reversal); verify broker position and working orders",
-                )
-            except Exception as exc:  # noqa: BLE001
-                log.critical(
-                    "broker_contradiction_review_page_not_scheduled: strategy_id=%d error_type=%s",
-                    sid, type(exc).__name__,
-                )
-            try:
-                await self._reassert_orphan_gate(strategy, "broker_position_contradiction")
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 — runtime containment stands; retry queued
-                log.critical(
-                    "broker_contradiction_persist_failed: strategy_id=%d error_type=%s "
-                    "— runtime containment retained, durable gate queued for retry",
-                    sid, type(exc).__name__,
-                )
-                try:
-                    self._queue_orphan_gate_repersist(strategy, "broker_position_contradiction")
-                except Exception:  # noqa: BLE001
-                    pass
-        if not page:
-            return
+                self._queue_orphan_gate_repersist(strategy, "broker_position_contradiction")
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _page_broker_contradiction(
+        self, strategy: LiveStrategy, instrument: str, ledger_qty: int, broker_qty: int,
+    ) -> None:
+        """#2186: reconcile-mismatch page, 300 s per-seat dedup shared with
+        ``_reconcile_positions``. Never raises (except cancellation)."""
         sent = getattr(self, "_last_mismatch_alert_sent", None)
         if sent is None:
             sent = self._last_mismatch_alert_sent = {}
         now_t = _time_mod.monotonic()
-        if now_t - sent.get(sid, 0.0) <= 300:
+        if now_t - sent.get(strategy.id, 0.0) <= 300:
             return
-        sent[sid] = now_t
+        sent[strategy.id] = now_t
         try:
             await self._notify_reconcile_mismatch(strategy, instrument, ledger_qty, broker_qty)
         except asyncio.CancelledError:
@@ -27583,8 +27684,67 @@ class StrategyExecutor:
         except Exception as page_error:  # noqa: BLE001 — surface alert failure explicitly
             log.critical(
                 "broker_contradiction_page_failed: strategy_id=%d account=%s error_type=%s",
-                sid, strategy.broker_account_name, type(page_error).__name__,
+                strategy.id, strategy.broker_account_name, type(page_error).__name__,
             )
+
+    async def _verify_hydrated_positions_against_ledger(self) -> None:
+        """#2186 (Sol r2 MEDIUM): once per loaded seat object, compare the hydrated
+        runtime position with the durable open ledger row.
+
+        A reversal adopted BEFORE #2186 was persisted as ``current_position`` and
+        now equals the broker, so the reconcile equality fast path would never
+        examine it. One bounded, off-loop bulk read covers every unchecked seat;
+        a sign contradiction is contained through the same locked path (epoch
+        re-checked under the seat lock). Read failures leave seats unchecked for
+        the next cycle. Never raises (except cancellation).
+        """
+        unchecked = [s for s in self.strategies if not getattr(s, "_ledger_hydration_checked", False)]
+        if not unchecked:
+            return
+        candidates = []
+        for s in unchecked:
+            if int(getattr(s, "current_position", 0) or 0) == 0:
+                s._ledger_hydration_checked = True  # flat restore is handled by reconcile
+            else:
+                candidates.append(s)
+        if not candidates:
+            return
+        epochs = {int(s.id): StrategyExecutor._seat_position_epoch(s) for s in candidates}
+        try:
+            by_sid = await asyncio.to_thread(
+                self._read_open_ledger_rows_bounded, [int(s.id) for s in candidates],
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            by_sid = None
+        if by_sid is None:
+            return
+        for s in candidates:
+            sid = int(s.id)
+            if StrategyExecutor._seat_position_epoch(s) != epochs[sid]:
+                continue  # changed during the read; re-check next cycle
+            rows = by_sid.get(sid, [])
+            runtime = int(s.current_position)
+            instrument = s.live_instrument_id or s.instrument_id
+            if (
+                len(rows) != 1
+                or (rows[0][1] > 0) == (runtime > 0)
+                or not self._broker_contradiction_attributable(s, instrument)
+            ):
+                s._ledger_hydration_checked = True
+                continue
+            lock = StrategyExecutor._orphan_gate_lock_for(self, s)
+            if lock.locked():
+                continue  # retry next cycle
+            async with lock:
+                if StrategyExecutor._seat_position_epoch(s) != epochs[sid]:
+                    continue
+                await self._contain_broker_position_contradiction_locked(
+                    s, instrument, rows[0][1], runtime, "hydration_runtime_vs_ledger",
+                )
+            s._ledger_hydration_checked = True
+            await self._page_broker_contradiction(s, instrument, rows[0][1], runtime)
 
     async def _reconcile_positions(self) -> None:
         """Reconcile DB position state with actual NinjaTrader positions.
@@ -27610,6 +27770,19 @@ class StrategyExecutor:
             return
 
         from sqlalchemy import text
+
+        # #2186: once per loaded seat, a hydrated runtime position whose sign
+        # contradicts the durable open ledger row (a reversal adopted before
+        # #2186) is contained; the equality fast path below would never see it.
+        try:
+            await self._verify_hydrated_positions_against_ledger()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — never block reconciliation
+            log.critical(
+                "hydration_ledger_verification_failed: error_type=%s — retrying next cycle",
+                type(exc).__name__,
+            )
 
         # A flat runtime state may hide an open ledger row after a restart-time
         # phantom close.  Read every potentially affected strategy in one bounded
