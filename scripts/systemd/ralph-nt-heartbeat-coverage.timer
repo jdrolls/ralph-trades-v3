@@ -1,0 +1,15 @@
+# NT tick-heartbeat coverage-parity guard (#2156 item 9).
+# 10:30 UTC: ~30 min before the earliest 11:00 UTC entry window, so a dead or
+#            roll-mismatched contract is paged before the stale-tick gate blocks it.
+# 16:00 UTC: mid-session re-check.
+# Persistent=false: a missed pre-session run is stale by the time the box is back.
+[Unit]
+Description=Ralph NT tick-heartbeat coverage-parity guard (#2156)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 10:30:00 UTC
+OnCalendar=Mon..Fri *-*-* 16:00:00 UTC
+Persistent=false
+
+[Install]
+WantedBy=timers.target
