@@ -1692,4 +1692,3 @@ def split_diffs(diffs: list[str], result: "ReplayResult") -> tuple[list[str], li
             hit = bar in tagged and field_name not in MECHANICS_FIELDS
         (technical if hit else strategy).append(d)
     return strategy, technical
-
