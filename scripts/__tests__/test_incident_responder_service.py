@@ -319,7 +319,251 @@ def test_responder_connector_uses_only_exact_responder_environment(monkeypatch):
         "user": RESPONDER_ENV["RALPH_RESPONDER_POSTGRES_USER"],
         "password": RESPONDER_ENV["RALPH_RESPONDER_POSTGRES_PASSWORD"],
         "dbname": RESPONDER_ENV["RALPH_RESPONDER_POSTGRES_DB"],
+        "connect_timeout": 10,
+        "keepalives": 1,
+        "keepalives_idle": 5,
+        "keepalives_interval": 2,
+        "keepalives_count": 3,
+        "tcp_user_timeout": 15000,
+        "options": "-c statement_timeout=15000 -c lock_timeout=5000 -c idle_in_transaction_session_timeout=30000",
     }]
+
+
+# --- #1877: bounded DB waits, overall deadline, transient tempfail streak ---
+
+try:
+    import psycopg2
+    from psycopg2 import errors as pg_errors
+except ImportError:  # pragma: no cover - the engine venv always ships psycopg2
+    psycopg2 = pg_errors = None
+requires_psycopg2 = pytest.mark.skipif(psycopg2 is None, reason="psycopg2 not installed")
+
+UNAVAILABLE = {"activation_mode": "monitoring_only", "error": "database_unavailable", "would_execute": False}
+PERSISTENT = {"activation_mode": "monitoring_only", "error": "database_unavailable_persistent", "would_execute": False}
+
+
+@requires_psycopg2
+def test_statement_and_lock_timeout_cancellations_are_operational_errors():
+    # The transient classification relies on these psycopg2 subclass relations.
+    assert issubclass(pg_errors.QueryCanceled, psycopg2.OperationalError)
+    assert issubclass(pg_errors.LockNotAvailable, psycopg2.OperationalError)
+
+
+def raising_control_plane(monkeypatch, exc_factory):
+    class RaisingControlPlane:
+        def __init__(self, _factory, _config):
+            pass
+
+        def run(self, **_kwargs):
+            raise exc_factory()
+
+    monkeypatch.setattr(service, "load_control_plane_config", lambda: object())
+    monkeypatch.setattr(service, "MonitoringControlPlane", RaisingControlPlane)
+
+
+def succeeding_control_plane(monkeypatch):
+    class OkControlPlane:
+        def __init__(self, _factory, _config):
+            pass
+
+        def run(self, **_kwargs):
+            return object()
+
+    monkeypatch.setattr(service, "load_control_plane_config", lambda: object())
+    monkeypatch.setattr(service, "MonitoringControlPlane", OkControlPlane)
+    monkeypatch.setattr(service, "render_evidence", lambda _evidence: '{"activation_mode":"monitoring_only","would_execute":false}')
+
+
+@pytest.fixture
+def streak_file(tmp_path, monkeypatch):
+    path = tmp_path / "tempfail-streak"
+    monkeypatch.setenv("RALPH_RESPONDER_TEMPFAIL_STATE_FILE", str(path))
+    return path
+
+
+def run_main(capsys):
+    code = service.main(["--limit", "1"], connection_factory=lambda: object())
+    return code, json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    (
+        lambda: psycopg2.OperationalError("timeout expired"),
+        lambda: pg_errors.QueryCanceled("canceling statement due to statement timeout"),
+        lambda: pg_errors.LockNotAvailable("canceling statement due to lock timeout"),
+        lambda: service.ResponderDeadlineExceeded("deadline"),
+    ),
+    ids=("operational", "statement-timeout", "lock-timeout", "deadline"),
+)
+@requires_psycopg2
+def test_transient_database_unavailability_is_tempfail_and_counts(monkeypatch, capsys, streak_file, exc_factory):
+    raising_control_plane(monkeypatch, exc_factory)
+
+    assert run_main(capsys) == (75, UNAVAILABLE)
+    assert streak_file.read_text().strip() == "1"
+    assert run_main(capsys) == (75, UNAVAILABLE)
+    assert streak_file.read_text().strip() == "2"
+
+
+@requires_psycopg2
+def test_operational_error_from_the_connection_factory_is_transient(monkeypatch, capsys, streak_file):
+    def unreachable():
+        raise psycopg2.OperationalError("connection to server timed out")
+
+    class FactoryCallingControlPlane:
+        def __init__(self, factory, _config):
+            self._factory = factory
+
+        def run(self, **_kwargs):
+            self._factory()
+
+    monkeypatch.setattr(service, "load_control_plane_config", lambda: object())
+    monkeypatch.setattr(service, "MonitoringControlPlane", FactoryCallingControlPlane)
+
+    assert service.main(["--limit", "1"], connection_factory=unreachable) == 75
+    assert json.loads(capsys.readouterr().out) == UNAVAILABLE
+    assert streak_file.read_text().strip() == "1"
+
+
+@requires_psycopg2
+def test_sixth_consecutive_transient_escalates_to_unit_failure(monkeypatch, capsys, streak_file):
+    raising_control_plane(monkeypatch, lambda: psycopg2.OperationalError("down"))
+
+    for expected_streak in range(1, 6):
+        assert run_main(capsys) == (75, UNAVAILABLE)
+        assert streak_file.read_text().strip() == str(expected_streak)
+    assert run_main(capsys) == (1, PERSISTENT)
+    assert run_main(capsys) == (1, PERSISTENT)
+    assert streak_file.read_text().strip() == "7"
+
+
+@requires_psycopg2
+def test_success_resets_the_transient_streak(monkeypatch, capsys, streak_file):
+    raising_control_plane(monkeypatch, lambda: psycopg2.OperationalError("down"))
+    for _ in range(5):
+        assert run_main(capsys)[0] == 75
+
+    succeeding_control_plane(monkeypatch)
+    assert service.main(["--limit", "1"], connection_factory=lambda: object()) == 0
+    capsys.readouterr()
+    assert not streak_file.exists() or streak_file.read_text().strip() == "0"
+
+    raising_control_plane(monkeypatch, lambda: psycopg2.OperationalError("down"))
+    assert run_main(capsys) == (75, UNAVAILABLE)
+    assert streak_file.read_text().strip() == "1"
+
+
+@pytest.mark.parametrize("value", (None, "", "relative/streak"), ids=("unset", "empty", "relative"))
+@requires_psycopg2
+def test_streak_disabled_keeps_fail_loud_behaviour(monkeypatch, capsys, tmp_path, value):
+    if value is None:
+        monkeypatch.delenv("RALPH_RESPONDER_TEMPFAIL_STATE_FILE", raising=False)
+    else:
+        monkeypatch.setenv("RALPH_RESPONDER_TEMPFAIL_STATE_FILE", value)
+    monkeypatch.chdir(tmp_path)
+    raising_control_plane(monkeypatch, lambda: psycopg2.OperationalError("down"))
+
+    code, payload = run_main(capsys)
+    assert code == 1
+    assert payload["error"] in ("database_unavailable", "database_unavailable_persistent")
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("contents", (b"garbage\n", b"-3\n", b"\xff\xfe", b"9" * 100, b""), ids=("text", "negative", "binary", "oversize", "empty"))
+@requires_psycopg2
+def test_garbage_streak_state_is_treated_as_zero(monkeypatch, capsys, streak_file, contents):
+    streak_file.write_bytes(contents)
+    raising_control_plane(monkeypatch, lambda: psycopg2.OperationalError("down"))
+
+    assert run_main(capsys) == (75, UNAVAILABLE)
+    assert streak_file.read_text().strip() == "1"
+
+
+@requires_psycopg2
+def test_unreadable_streak_state_is_treated_as_zero(monkeypatch, capsys, streak_file):
+    streak_file.mkdir()  # a directory cannot be read as a count, nor replaced by a file
+    raising_control_plane(monkeypatch, lambda: psycopg2.OperationalError("down"))
+
+    # Read falls back to 0; the atomic replace onto a directory fails, so the
+    # runner cannot track the streak and must fail loud rather than crash.
+    code, payload = run_main(capsys)
+    assert code == 1
+    assert payload["would_execute"] is False
+
+
+@requires_psycopg2
+def test_streak_write_failure_falls_back_to_fail_loud(monkeypatch, capsys, tmp_path):
+    missing_dir = tmp_path / "absent" / "streak"
+    monkeypatch.setenv("RALPH_RESPONDER_TEMPFAIL_STATE_FILE", str(missing_dir))
+    raising_control_plane(monkeypatch, lambda: psycopg2.OperationalError("down"))
+
+    code, payload = run_main(capsys)
+    assert code == 1
+    assert payload["would_execute"] is False
+    assert not (tmp_path / "absent").exists()
+
+
+def test_real_deadline_interrupts_a_stalled_cycle_and_is_disarmed(monkeypatch, capsys, streak_file):
+    import signal as stdlib_signal
+    import time
+
+    raising_control_plane(monkeypatch, lambda: time.sleep(5) or RuntimeError("unreachable"))
+    monkeypatch.setattr(service, "RUN_DEADLINE_SECONDS", 0.05)
+    sentinel = stdlib_signal.getsignal(stdlib_signal.SIGALRM)
+
+    started = time.monotonic()
+    assert run_main(capsys) == (75, UNAVAILABLE)
+    assert time.monotonic() - started < 2
+    assert stdlib_signal.getitimer(stdlib_signal.ITIMER_REAL) == (0.0, 0.0)
+    assert stdlib_signal.getsignal(stdlib_signal.SIGALRM) is sentinel
+
+
+def test_successful_run_disarms_the_deadline(monkeypatch, capsys):
+    import signal as stdlib_signal
+
+    succeeding_control_plane(monkeypatch)
+    assert service.main(["--limit", "1"], connection_factory=lambda: object()) == 0
+    assert stdlib_signal.getitimer(stdlib_signal.ITIMER_REAL) == (0.0, 0.0)
+
+
+def test_deadline_is_well_under_systemd_start_timeout():
+    assert service.RUN_DEADLINE_SECONDS == 40
+    assert issubclass(service.ResponderDeadlineExceeded, BaseException)
+    # Must escape the coordinator's broad ``except Exception`` lease guard.
+    assert not issubclass(service.ResponderDeadlineExceeded, Exception)
+
+
+def test_non_transient_generic_failure_keeps_database_failure_exit(monkeypatch, capsys, streak_file):
+    raising_control_plane(monkeypatch, lambda: RuntimeError("lease coordination returned invalid evidence"))
+
+    assert run_main(capsys) == (1, {"activation_mode": "monitoring_only", "error": "database_failure", "would_execute": False})
+    assert not streak_file.exists()
+
+
+@requires_psycopg2
+def test_non_transient_interface_error_is_not_tempfail(monkeypatch, capsys, streak_file):
+    raising_control_plane(monkeypatch, lambda: psycopg2.InterfaceError("connection already closed"))
+
+    assert run_main(capsys)[0] == 1
+    assert not streak_file.exists()
+
+
+def test_shape_and_validation_failures_keep_exit_two(monkeypatch, capsys, streak_file):
+    raising_control_plane(monkeypatch, lambda: service.ResponderServiceShapeError("bad"))
+    assert run_main(capsys) == (2, {"activation_mode": "monitoring_only", "error": "shape_failure", "would_execute": False})
+
+    raising_control_plane(monkeypatch, lambda: ValueError("bad limit"))
+    assert run_main(capsys) == (2, {"activation_mode": "monitoring_only", "error": "validation_failure", "would_execute": False})
+    assert not streak_file.exists()
+
+
+def test_transient_classification_survives_a_stubbed_psycopg2_without_operational_error(monkeypatch, capsys, streak_file):
+    # Other tests stub psycopg2 with only ``connect``; classification must not crash.
+    stub_psycopg2(monkeypatch)
+    raising_control_plane(monkeypatch, lambda: OSError("unavailable"))
+
+    assert run_main(capsys) == (1, {"activation_mode": "monitoring_only", "error": "database_failure", "would_execute": False})
 
 
 def test_runner_has_only_database_and_coordination_capabilities():
@@ -332,7 +576,7 @@ def test_runner_has_only_database_and_coordination_capabilities():
         elif isinstance(node, ast.ImportFrom):
             imports.add((node.module or "").split(".")[0])
     assert imports <= {
-        "__future__", "argparse", "json", "uuid", "dataclasses", "typing", "os", "stat", "psycopg2",
+        "__future__", "argparse", "json", "uuid", "dataclasses", "typing", "os", "signal", "stat", "psycopg2",
         "incident_lease", "incident_remediation", "incident_responder", "incident_control_plane",
     }
     forbidden = {
