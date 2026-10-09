@@ -261,6 +261,12 @@ async def test_eligible_marks_are_batched_in_one_session(monkeypatch):
 def test_presend_to_thread_before_execute_crosstrade():
     src = inspect.getsource(StrategyExecutor._send_order_now)
     thread_at = src.find("await asyncio.to_thread(self._quarantine_unconfirmed_entry")
+    if thread_at == -1:
+        # #2134: the claim is offloaded through the cancellation-safe wrapper,
+        # which runs it via asyncio.to_thread under shield.
+        thread_at = src.find("await StrategyExecutor._offload_through_cancel(\n"
+                             "                        self._quarantine_unconfirmed_entry")
+        assert "asyncio.to_thread(" in inspect.getsource(StrategyExecutor._offload_through_cancel)
     exec_at = src.find("self._execute_crosstrade")
     assert thread_at != -1, "pre-send persist must be offloaded via asyncio.to_thread"
     assert exec_at != -1

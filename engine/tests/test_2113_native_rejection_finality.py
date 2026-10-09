@@ -1668,13 +1668,33 @@ class _ReleaseHarness:
         self._failure_pause_until = {}
         self._failure_recovery_until = {}
 
-    # The real round-3 late-evidence recheck runs against the scripted DB.
+    # The real identity/evidence stage and round-3 late-evidence recheck run
+    # against the scripted DB (#2134: both now off-loop via asyncio.to_thread).
+    _native_rejection_identity_and_evidence = (
+        ex_mod.StrategyExecutor._native_rejection_identity_and_evidence
+    )
     _native_rejection_late_fill_evidence = ex_mod.StrategyExecutor._native_rejection_late_fill_evidence
 
     def _clear_orphan_state(self, strategy):
         self.events.append("clear")
         self.cleared.append(strategy.id)
         strategy.orphan_quarantined_at = None
+
+    async def _clear_orphan_state_offloaded(self, strategy, **_snapshot):
+        # #2134: the release awaits the off-loop clear; delegate so subclasses
+        # overriding the sync clear keep exercising the same outcomes.
+        self._clear_orphan_state(strategy)
+        return strategy.orphan_quarantined_at is None
+
+    # #2134 round 3: the release's structural gate-disturbance check.
+    _orphan_gate_disturbed = ex_mod.StrategyExecutor._orphan_gate_disturbed
+    _restore_orphan_gate = ex_mod.StrategyExecutor._restore_orphan_gate
+
+
+def _patch_release_db(monkeypatch, factory):
+    """#2134: release DB stages use bounded sessions; route both to the script."""
+    monkeypatch.setattr(ex_mod, "get_db", factory)
+    monkeypatch.setattr(ex_mod, "get_db_bounded", lambda **_kw: factory())
 
 
 def _pending(strategy, order_db_id=25410):
@@ -1688,7 +1708,7 @@ def _pending(strategy, order_db_id=25410):
 def _release(monkeypatch, db, strategy=None, **harness_kwargs):
     harness = _ReleaseHarness(**harness_kwargs)
     strategy = strategy or _Strategy()
-    monkeypatch.setattr(ex_mod, "get_db", lambda: db)
+    _patch_release_db(monkeypatch, lambda: db)
     method = ex_mod.StrategyExecutor._release_native_rejected_entry.__get__(harness, type(harness))
     pending = _pending(strategy)
     return asyncio.run(method(pending)), harness, strategy, pending
@@ -1808,7 +1828,7 @@ def test_native_proven_rejection_releases_quarantine(monkeypatch, caplog):
 def test_native_rejection_release_counts_toward_three_strike_failure_pause(monkeypatch):
     """A dead NT feed must not loop fire -> native reject -> release unbounded."""
     harness = _ReleaseHarness()
-    monkeypatch.setattr(ex_mod, "get_db", lambda: _ScriptedDB([[_rejected_identity()], [_evidence()]] * 3))
+    _patch_release_db(monkeypatch, lambda: _ScriptedDB([[_rejected_identity()], [_evidence()]] * 3))
     method = ex_mod.StrategyExecutor._release_native_rejected_entry.__get__(harness, type(harness))
     for attempt in range(1, 4):
         strategy = _Strategy()
@@ -1871,7 +1891,7 @@ def test_deferred_clear_does_not_report_release(monkeypatch):
             self.cleared.append(strategy.id)  # e.g. suppressed close requires operator
 
     strategy = _Strategy()
-    monkeypatch.setattr(ex_mod, "get_db", lambda: _ScriptedDB([[_rejected_identity()], [_evidence()]]))
+    _patch_release_db(monkeypatch, lambda: _ScriptedDB([[_rejected_identity()], [_evidence()]]))
     harness = _DeferHarness()
     method = ex_mod.StrategyExecutor._release_native_rejected_entry.__get__(harness, type(harness))
     pending = _pending(strategy)

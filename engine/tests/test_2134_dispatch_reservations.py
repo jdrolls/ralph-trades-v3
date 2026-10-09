@@ -193,7 +193,11 @@ def test_reservation_sits_between_the_final_authorization_check_and_the_send():
     reserve = ct_branch.index("self._reserve_entry_dispatch")
     send = ct_branch.index("await self._execute_crosstrade(")
     assert auth < reserve < send
-    assert "asyncio.to_thread(" in ct_branch[auth:reserve + 40]
+    # Offloaded off the event loop: directly, or (#2134 cancellation-safe) via
+    # _offload_through_cancel, which wraps asyncio.to_thread under shield.
+    window = ct_branch[auth:reserve + 40]
+    assert "asyncio.to_thread(" in window or "_offload_through_cancel(" in window
+    assert "asyncio.to_thread(" in inspect.getsource(StrategyExecutor._offload_through_cancel)
 
 
 # ---------------------------------------------------------------------------
