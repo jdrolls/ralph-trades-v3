@@ -283,6 +283,39 @@ def latency_breakdown(reference_time: Any, submit_time: Any, master_fill_time: A
 
 # ── durable attribution ──────────────────────────────────────────────────
 
+# A follower leg the copy-trade matcher selected by time window alone. It is
+# counted in coverage and never contributes drift (Sol review, PR #2172).
+UNRESOLVED_FOLLOWER_ATTRIBUTION = "unresolved_follower_attribution"
+FOLLOWER_COVERAGE_KEYS = ("legs", "resolved", "ambiguous", "unresolved", UNRESOLVED_FOLLOWER_ATTRIBUTION)
+
+
+def follower_leg_is_durable(follower: Mapping, source_position_id: Any) -> tuple[bool, str | None]:
+    """A follower leg is durable only if EVERY fill links back to the source position.
+
+    The link is ``matched_position_id == source position id`` on each follower
+    fill. The copy-trade matcher assigns mirror fills by account/side/time
+    window; that placement is not attribution, so absent a durable link the
+    leg is reported as ``unresolved_follower_attribution``.
+    """
+    fills = [*(follower.get("entry_fills") or []), *(follower.get("exit_fills") or [])]
+    if not fills:
+        return False, "follower leg has no fills"
+    try:
+        source_id = int(source_position_id)
+    except (TypeError, ValueError):
+        return False, "source position id unavailable"
+    unlinked = 0
+    for fill in fills:
+        try:
+            linked = int(fill.get("matched_position_id")) == source_id
+        except (TypeError, ValueError):
+            linked = False
+        unlinked += 0 if linked else 1
+    if unlinked:
+        return False, (f"{unlinked} of {len(fills)} follower fills lack a durable link to source "
+                       f"position {source_id} (proximity-only copy-trade assignment)")
+    return True, None
+
 def _chain(status: str, reason: str | None, **fields) -> dict:
     out = {"status": status, "reason": reason, "decision_fingerprint": None,
            "candidate_time": None, "action": None, "submit_time": None,
@@ -302,12 +335,18 @@ def resolve_entry_chain(entry_fills: Sequence[Mapping] | None,
             "no master entry fill linked by matched_position_id (entry fills linked only by "
             "matched_order_id have no durable order->position link; not joined by proximity)",
         )
-    order_ids = sorted({
-        int(f["matched_order_id"]) for f in fills
-        if f.get("matched_order_id") not in (None, "")
-    })
-    if not order_ids:
+    # Every fill must carry the link: one unattested partial would otherwise put
+    # its quantity into matched coverage and drift (Sol review, PR #2172).
+    unlinked = sum(1 for f in fills if f.get("matched_order_id") in (None, ""))
+    if unlinked == len(fills):
         return _chain("unresolved", "master entry fills carry no matched_order_id")
+    if unlinked:
+        return _chain("unresolved",
+                      f"{unlinked} of {len(fills)} master entry fills carry no matched_order_id")
+    try:
+        order_ids = sorted({int(f["matched_order_id"]) for f in fills})
+    except (TypeError, ValueError):
+        return _chain("unresolved", "master entry fill has a malformed matched_order_id")
     orders = [orders_by_id.get(oid) for oid in order_ids]
     if any(order is None for order in orders):
         return _chain("unresolved", "matched_order_id not found in live_orders",
@@ -316,11 +355,12 @@ def resolve_entry_chain(entry_fills: Sequence[Mapping] | None,
         (o.get("created_at") for o in orders if o.get("created_at") is not None),
         key=_utc_naive, default=None,
     )
-    fingerprints = sorted({str(o.get("decision_fingerprint")) for o in orders
-                           if o.get("decision_fingerprint")})
-    if not fingerprints:
-        return _chain("unresolved", "entry order has no decision_fingerprint",
+    missing_fp = [o.get("id") for o in orders if not o.get("decision_fingerprint")]
+    if missing_fp:
+        return _chain("unresolved",
+                      f"{len(missing_fp)} of {len(orders)} entry orders have no decision_fingerprint",
                       order_ids=order_ids, submit_time=submit_out)
+    fingerprints = sorted({str(o.get("decision_fingerprint")) for o in orders})
     if len(fingerprints) > 1:
         return _chain("ambiguous", f"{len(fingerprints)} distinct decision fingerprints",
                       order_ids=order_ids, submit_time=submit_out)
@@ -446,7 +486,7 @@ def build_execution_drift_report(trades: Sequence[Mapping],
         decision = {"side_mismatches": 0}
         metric_values: dict[str, list[dict]] = {m: [] for m in DRIFT_METRICS}
         latency_values: dict[str, list[dict]] = {s: [] for s in LATENCY_SEGMENTS}
-        follower_cov = {"legs": 0, "resolved": 0, "ambiguous": 0, "unresolved": 0}
+        follower_cov = {k: 0 for k in FOLLOWER_COVERAGE_KEYS}
         roots: set[str] = set()
         live_pnl = 0.0
         live_pnl_known = True
@@ -530,6 +570,12 @@ def build_execution_drift_report(trades: Sequence[Mapping],
             for follower in trade.get("followers") or []:
                 follower_cov["legs"] += 1
                 f_status = str(follower.get("status") or "unresolved")
+                f_reason = follower.get("reason")
+                if f_status == "resolved":
+                    durable, why_not = follower_leg_is_durable(follower, trade.get("position_id"))
+                    if not durable:
+                        f_status, f_reason = UNRESOLVED_FOLLOWER_ATTRIBUTION, why_not
+                follower = {**follower, "reason": f_reason}
                 follower_cov[f_status if f_status in follower_cov else "unresolved"] += 1
                 f_entry = weighted_average_fill(follower.get("entry_fills"))
                 f_exit = weighted_average_fill(follower.get("exit_fills"))
@@ -703,7 +749,7 @@ def _overall(strategies: Mapping[int, dict]) -> dict:
     live_pnl = None if any(p is None for p in pnls) else round(sum(pnls), 2)
     roots = set().union(*(s["_roots"] for s in strategies.values())) if strategies else set()
     follower_cov = {k: sum(s["follower_coverage"][k] for s in strategies.values())
-                    for k in ("legs", "resolved", "ambiguous", "unresolved")}
+                    for k in FOLLOWER_COVERAGE_KEYS}
     return {
         "coverage": coverage,
         "live_pnl": live_pnl,
@@ -837,7 +883,9 @@ def render_execution_drift_lines(report: Mapping) -> list[str]:
     fc = overall["follower_coverage"]
     lines.append(
         f"  FOLLOWER ATTRIBUTION: legs={fc['legs']} resolved={fc['resolved']} "
-        f"ambiguous={fc['ambiguous']} unresolved={fc['unresolved']} (only resolved legs enter drift)"
+        f"ambiguous={fc['ambiguous']} unresolved={fc['unresolved']} "
+        f"unresolved_follower_attribution={fc[UNRESOLVED_FOLLOWER_ATTRIBUTION]} "
+        "(only durably linked legs enter drift)"
     )
     lines.append("  LATENCY")
     for seg in LATENCY_SEGMENTS:

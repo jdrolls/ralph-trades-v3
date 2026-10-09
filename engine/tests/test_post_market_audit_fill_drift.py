@@ -240,6 +240,42 @@ def test_resolve_entry_chain_gaps(drift, fills, orders, decisions, status, reaso
     assert reason_fragment in chain["reason"]
 
 
+def test_entry_chain_with_any_unlinked_fill_is_unresolved(drift):
+    """Sol review MEDIUM (PR #2172): one fill lacking matched_order_id must not be
+    silently dropped while the rest of the chain resolves."""
+    orders = {11: {"id": 11, "decision_fingerprint": "fp1", "created_at": datetime(2026, 10, 1, 14)}}
+    decisions = {"fp1": [{"candidate_time": _utc(2026, 10, 1, 13, 55), "action": "Buy"}]}
+    chain = drift.resolve_entry_chain(
+        [{"matched_order_id": 11}, {"matched_order_id": None}], orders, decisions)
+    assert chain["status"] == "unresolved"
+    assert "1 of 2" in chain["reason"] and "matched_order_id" in chain["reason"]
+
+
+def test_entry_chain_with_any_order_missing_fingerprint_is_unresolved(drift):
+    orders = {
+        11: {"id": 11, "decision_fingerprint": "fp1", "created_at": datetime(2026, 10, 1, 14)},
+        12: {"id": 12, "decision_fingerprint": None, "created_at": datetime(2026, 10, 1, 14)},
+    }
+    decisions = {"fp1": [{"candidate_time": _utc(2026, 10, 1, 13, 55), "action": "Buy"}]}
+    chain = drift.resolve_entry_chain(
+        [{"matched_order_id": 11}, {"matched_order_id": 12}], orders, decisions)
+    assert chain["status"] == "unresolved"
+    assert "1 of 2" in chain["reason"] and "decision_fingerprint" in chain["reason"]
+
+
+def test_partially_attested_trade_never_reaches_matched_or_drift(drift):
+    chain = drift.resolve_entry_chain(
+        [{"matched_order_id": 11}, {"matched_order_id": None}],
+        {11: {"id": 11, "decision_fingerprint": "fp1", "created_at": datetime(2026, 10, 1, 14, 0, 2)}},
+        {"fp1": [{"candidate_time": T0, "action": "Buy"}]},
+    )
+    report = drift.build_execution_drift_report(
+        [_trade(1, chain=chain)], {1: _reference([_ref_entry()])}, strategy_ids=[1])
+    cov = report["strategies"][1]["coverage"]
+    assert cov["matched"] == 0 and cov["unresolved"] == 1
+    assert report["strategies"][1]["fill_drift"]["entry_master_vs_reference"]["n"] == 0
+
+
 # ── report: coverage, decision parity, drift exclusion ───────────────────
 
 T0 = _utc(2026, 10, 1, 14, 0)
@@ -405,11 +441,16 @@ def test_side_mismatch_is_a_decision_divergence(drift):
     assert report["strategies"][1]["decision_parity"]["status"] == "DIVERGENT"
 
 
+def _durable(fill, position_id=1):
+    return {**fill, "matched_position_id": position_id}
+
+
 def test_follower_drift_and_exit_vs_intended_bracket(drift):
     follower = {
         "account": "MIRROR-1", "status": "resolved", "reason": None,
-        "entry_fills": [_fill(5000.50, 1, _utc(2026, 10, 1, 14, 0, 4), fid=901, account="MIRROR-1")],
-        "exit_fills": [_fill(4994.50, 1, _utc(2026, 10, 1, 15, 0, 1), fid=902, side="Short", account="MIRROR-1")],
+        "entry_fills": [_durable(_fill(5000.50, 1, _utc(2026, 10, 1, 14, 0, 4), fid=901, account="MIRROR-1"))],
+        "exit_fills": [_durable(_fill(4994.50, 1, _utc(2026, 10, 1, 15, 0, 1), fid=902, side="Short",
+                                      account="MIRROR-1"))],
     }
     trade = _trade(1, exit_=4994.75, followers=[follower],
                    intended_exit={"price": 4995.0, "kind": "stop", "reason": None})
@@ -427,7 +468,44 @@ def test_follower_drift_and_exit_vs_intended_bracket(drift):
     assert fd["entry_follower_vs_master"]["n"] == 1
     assert fd["exit_master_vs_intended"]["total_dollars"] == pytest.approx(12.5)
     fc = report["strategies"][1]["follower_coverage"]
-    assert fc == {"legs": 1, "resolved": 1, "ambiguous": 0, "unresolved": 0}
+    assert fc == {"legs": 1, "resolved": 1, "ambiguous": 0, "unresolved": 0,
+                  "unresolved_follower_attribution": 0}
+
+
+@pytest.mark.parametrize("linked_entry,linked_exit", [(False, False), (True, False), (False, True)])
+def test_proximity_only_follower_leg_never_contributes_drift(drift, linked_entry, linked_exit):
+    """Sol review HIGH (PR #2172): a leg the copy-trade matcher placed by time
+    window, with no matched_position_id/order link back to the source position,
+    is counted in coverage but excluded from every drift number."""
+    entry = _fill(5000.50, 1, _utc(2026, 10, 1, 14, 0, 4), fid=901, account="MIRROR-1")
+    exit_ = _fill(4994.50, 1, _utc(2026, 10, 1, 15, 0, 1), fid=902, side="Short", account="MIRROR-1")
+    entry = {**entry, "order_id": None, "matched_position_id": 1 if linked_entry else None}
+    exit_ = {**exit_, "order_id": None, "matched_position_id": 1 if linked_exit else None}
+    follower = {"account": "MIRROR-1", "status": "resolved", "reason": None,
+                "entry_fills": [entry], "exit_fills": [exit_]}
+    report = drift.build_execution_drift_report(
+        [_trade(1, followers=[follower])], {1: _reference([_ref_entry()])}, strategy_ids=[1],
+    )
+    leg = report["trades"][0]["followers"][0]
+    assert leg["attribution"] == "unresolved_follower_attribution"
+    assert "durable link" in leg["attribution_reason"]
+    for key in ("entry_drift_vs_master", "entry_drift_vs_reference", "exit_drift_vs_master"):
+        assert leg[key]["status"] == "excluded" and leg[key]["ticks"] is None
+    fd = report["strategies"][1]["fill_drift"]
+    for metric in ("entry_follower_vs_master", "entry_follower_vs_reference", "exit_follower_vs_master"):
+        assert fd[metric]["n"] == 0 and fd[metric]["excluded"] == 1
+        assert fd[metric]["total_dollars"] is None
+    fc = report["strategies"][1]["follower_coverage"]
+    assert fc["legs"] == 1 and fc["resolved"] == 0 and fc["unresolved_follower_attribution"] == 1
+    assert report["overall"]["follower_coverage"]["unresolved_follower_attribution"] == 1
+    assert "unresolved_follower_attribution=1" in "\n".join(drift.render_execution_drift_lines(report))
+
+
+def test_follower_link_to_a_different_position_is_not_durable(drift):
+    follower = {"account": "M", "status": "resolved", "reason": None,
+                "entry_fills": [_durable(_fill(5000.5, 1, fid=901), position_id=99)], "exit_fills": []}
+    ok, reason = drift.follower_leg_is_durable(follower, 1)
+    assert ok is False and "1 of 1" in reason
 
 
 def test_ambiguous_follower_excluded_from_follower_drift(drift):
@@ -633,3 +711,60 @@ def test_loader_builds_durable_chain_end_to_end(audit):
     assert trade["intended_exit"] == {"price": 4998.0, "kind": "target", "reason": None, "order_id": "TP"}
     # Master fills never include follower rows.
     assert all("'mirror'" in s for s in db.statements if "FROM nt_executions" in s)
+
+
+class _ClosingSession:
+    def close(self):
+        pass
+
+
+def _section_kwargs():
+    return dict(
+        target_date=datetime(2026, 10, 1).date(), strats=[], bench_strategy_ids=set(),
+        copy_trade_all_records=[], run_backtests=False, bt_entry_map={},
+        reference_entries_by_sid={}, source_degradation_by_strategy={},
+    )
+
+
+@pytest.mark.parametrize("failing", ["render", "build", "sidecar"])
+def test_execution_drift_section_failure_never_escapes(audit, monkeypatch, capsys, failing):
+    """Sol review MEDIUM (PR #2172): render/serialize/sidecar failures stay inside
+    the section guard so main() still reaches AUDIT_VERDICT."""
+    monkeypatch.setattr(audit, "SyncSessionLocal", _ClosingSession)
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError(f"{failing} exploded")
+
+    if failing == "render":
+        monkeypatch.setattr(audit.fill_drift, "render_execution_drift_lines", boom)
+    elif failing == "build":
+        monkeypatch.setattr(audit.fill_drift, "build_execution_drift_report", boom)
+    else:
+        monkeypatch.setattr(audit, "write_execution_drift_jsonl", boom)
+
+    result = audit.run_execution_drift_section(**_section_kwargs())  # must not raise
+    out = capsys.readouterr()
+    if failing == "sidecar":
+        # The report itself rendered; only the observational sidecar failed, loudly.
+        assert result is not None
+        assert 'AUDIT_EXECUTION_DRIFT_SUMMARY={"coverage"' in out.out
+        assert "JSONL write FAILED" in out.out
+        assert "sidecar exploded" in out.err
+    else:
+        assert result is None
+        assert "execution drift section unavailable" in out.out
+        assert f"{failing} exploded" in out.out
+        assert "EXECUTION DRIFT COVERAGE: unavailable" in out.out
+        assert 'AUDIT_EXECUTION_DRIFT_SUMMARY={"status": "unavailable"}' in out.out
+        # Nothing half-rendered and no "available" summary leaked.
+        assert '"status":"available"' not in out.out
+        assert "EXECUTION DRIFT & COVERAGE (#1901)" not in out.out
+
+
+def test_execution_drift_section_happy_path_prints_summary(audit, monkeypatch, capsys):
+    monkeypatch.setattr(audit, "SyncSessionLocal", _ClosingSession)
+    report = audit.run_execution_drift_section(**_section_kwargs(), write_jsonl=False)
+    out = capsys.readouterr().out
+    assert report is not None
+    assert "EXECUTION DRIFT & COVERAGE (#1901)" in out
+    assert '"status":"available"' in out

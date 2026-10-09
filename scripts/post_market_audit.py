@@ -10878,24 +10878,46 @@ def run_execution_drift_section(*, target_date, strats, bench_strategy_ids, copy
             source_degradation_by_strategy=source_degradation_by_strategy,
         )
         report = fill_drift.build_execution_drift_report(trades, reference, strategy_ids)
+        # Render and serialize fully BEFORE printing, so a render failure can
+        # never leave a half-printed section or skip the unavailable marker.
+        lines = list(fill_drift.render_execution_drift_lines(report))
+        overall = report["overall"]
+        summary_line = "AUDIT_EXECUTION_DRIFT_SUMMARY=" + json.dumps({
+            "status": "available",
+            "decision_parity": overall["decision_parity"]["status"],
+            "coverage": overall["coverage"],
+            "tolerance_calibration": report["tolerance_calibration"]["status"],
+        }, separators=(",", ":"), sort_keys=True, default=str)
     except Exception as exc:  # noqa: BLE001 — observational section must not abort the audit
-        print(f"\n⚠ execution drift section unavailable: {_format_reader_error('error', exc)}")
-        print("AUDIT_EXECUTION_DRIFT_SUMMARY=" + json.dumps({"status": "unavailable"}))
+        _print_execution_drift_unavailable(exc)
         return None
-    for line in fill_drift.render_execution_drift_lines(report):
-        print(line)
-    overall = report["overall"]
-    print("AUDIT_EXECUTION_DRIFT_SUMMARY=" + json.dumps({
-        "status": "available",
-        "decision_parity": overall["decision_parity"]["status"],
-        "coverage": overall["coverage"],
-        "tolerance_calibration": report["tolerance_calibration"]["status"],
-    }, separators=(",", ":"), sort_keys=True, default=str))
+    try:
+        for line in lines:
+            print(line)
+        print(summary_line)
+    except Exception as exc:  # noqa: BLE001 — never block AUDIT_VERDICT
+        _print_execution_drift_unavailable(exc)
+        return None
     if write_jsonl:
-        path = write_execution_drift_jsonl(report, target_date)
+        try:
+            path = write_execution_drift_jsonl(report, target_date)
+        except Exception as exc:  # noqa: BLE001 — sidecar is observational only
+            print(f"execution_drift_jsonl: {_format_reader_error('write failed', exc)}", file=sys.stderr)
+            path = None
         print(f"  ✓ Execution-drift record appended to {path}" if path
               else "  ⚠ Execution-drift JSONL write FAILED — see stderr")
     return report
+
+
+def _print_execution_drift_unavailable(exc: BaseException) -> None:
+    """Loud, single-line failure + explicit 'coverage unavailable' marker; never raises."""
+    try:
+        print(f"\n⚠ execution drift section unavailable: {_format_reader_error('error', exc)}")
+        print("  EXECUTION DRIFT COVERAGE: unavailable (section failed; no drift or "
+              "coverage numbers were produced for this run)")
+        print("AUDIT_EXECUTION_DRIFT_SUMMARY=" + json.dumps({"status": "unavailable"}))
+    except Exception:  # noqa: BLE001 — stdout itself failing must not escape either
+        pass
 
 
 def main() -> int:
