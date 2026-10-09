@@ -80,7 +80,12 @@ STATUS_SKIPPED_CLOSED = "skipped_closed"
 # The resolved contract's only rows carry a last_tick_utc further in the future
 # than CLOCK_SKEW_TOLERANCE. Pages like the other findings: liveness is unknown.
 STATUS_CLOCK_SKEW = "clock_skew"
-FINDING_STATUSES = (STATUS_MISSING_ROOT, STATUS_ROLL_MISMATCH, STATUS_FROZEN, STATUS_CLOCK_SKEW)
+# An enabled root the guard cannot map to a traded instrument. Reported and
+# paged, never omitted: its coverage cannot be proven either way.
+STATUS_UNMAPPED = "unmapped"
+FINDING_STATUSES = (
+    STATUS_MISSING_ROOT, STATUS_ROLL_MISMATCH, STATUS_FROZEN, STATUS_CLOCK_SKEW, STATUS_UNMAPPED,
+)
 CLOCK_SKEW_TOLERANCE = timedelta(minutes=2)
 
 ALERT_TYPE = "nt_heartbeat_coverage"
@@ -141,11 +146,15 @@ def effective_instrument(instrument_id: str, contract_size: Optional[float]) -> 
     Mirrors the executor's load path (executor.py, ``_load_strategies``): the
     winner's ID is canonicalized to its IBKR feed key, and a fractional
     ``contract_size`` on a mapped full-size root trades the micro instead
-    (V4.0.4). A fractional size that rounds to zero micros is skipped by the
-    executor, so it returns None here.
+    (V4.0.4). The size uses the executor's exact ``float(contract_size or 1.0)``,
+    so None AND 0 both mean one full-size contract. A fractional size that
+    rounds to zero micros is skipped by the executor, so it returns None here;
+    callers must report that row, never drop it (see ``resolve_coverage``).
     """
-    canonical = canonical_ibkr_instrument_id(str(instrument_id).strip())
-    size = 1.0 if contract_size is None else float(contract_size)
+    canonical = canonical_ibkr_instrument_id(str(instrument_id or "").strip())
+    if not canonical:
+        return None
+    size = float(contract_size or 1.0)
     if size < 1.0 and canonical in MINI_INSTRUMENT_MAP:
         if int(round(size * 10)) <= 0:
             return None
@@ -153,21 +162,36 @@ def effective_instrument(instrument_id: str, contract_size: Optional[float]) -> 
     return canonical
 
 
-def resolve_targets(
+def resolve_coverage(
     rows: Iterable[tuple[str, Optional[float]]],
     now_utc: datetime,
     resolver: Optional[Callable[..., str]] = None,
-) -> dict[str, tuple[str, str]]:
-    """Map root -> (effective instrument_id, canonical resolved NT contract).
+) -> tuple[dict[str, tuple[str, str]], dict[str, str]]:
+    """Return (targets, unmapped).
+
+    targets:  root -> (effective instrument_id, canonical resolved NT contract).
+    unmapped: root -> reason, for every enabled row the guard could not map to a
+              traded instrument (blank instrument, or a fractional size the
+              executor rounds to zero micros) whose root has no other mapped
+              row. These are reported as the ``unmapped`` class, so no enabled
+              root is ever dropped silently.
 
     Raises OperationalError when the production resolver yields a contract the
     canonicalizer cannot parse: an unknown contract is not a healthy one.
     """
     resolver = resolver or _instrument_for_nt
     targets: dict[str, tuple[str, str]] = {}
+    unmapped: dict[str, str] = {}
     for instrument_id, contract_size in rows:
         effective = effective_instrument(instrument_id, contract_size)
         if not effective:
+            raw_id = str(instrument_id or "").strip()
+            root = normalize_root(canonical_ibkr_instrument_id(raw_id)) if raw_id else ""
+            root = root or "<blank>"
+            unmapped[root] = (
+                f"enabled row instrument_id={raw_id or '<blank>'} contract_size={contract_size!r} "
+                "maps to no traded instrument (the executor skips it)"
+            )
             continue
         raw = resolver(effective, ref_date=now_utc)
         canonical = canonical_nt_contract(raw)
@@ -182,7 +206,19 @@ def resolve_targets(
                 f"root {root} resolves to two contracts: {previous[1]} and {canonical}"
             )
         targets[root] = (effective, canonical)
-    return targets
+    for root in list(unmapped):
+        if root in targets:
+            del unmapped[root]  # another enabled row covers this root
+    return targets, unmapped
+
+
+def resolve_targets(
+    rows: Iterable[tuple[str, Optional[float]]],
+    now_utc: datetime,
+    resolver: Optional[Callable[..., str]] = None,
+) -> dict[str, tuple[str, str]]:
+    """Mapped roots only. ``run`` uses ``resolve_coverage`` so unmapped roots are reported."""
+    return resolve_coverage(rows, now_utc, resolver)[0]
 
 
 def market_open(instrument_id: str, at_utc: datetime) -> bool:
@@ -226,13 +262,17 @@ def classify(
     now_utc: datetime,
     stale_minutes: float,
     is_open: Callable[[str, datetime], bool] = market_open,
+    unmapped: Optional[Mapping[str, str]] = None,
 ) -> list[RootResult]:
     now_utc = _aware_utc(now_utc)
     by_root: dict[str, list[Heartbeat]] = {}
     for hb in heartbeats:
         by_root.setdefault(normalize_root(hb.instrument), []).append(hb)
 
-    results: list[RootResult] = []
+    results: list[RootResult] = [
+        RootResult(root, "", "", STATUS_UNMAPPED, reason)
+        for root, reason in sorted((unmapped or {}).items())
+    ]
     for root in sorted(targets):
         instrument_id, resolved = targets[root]
         if not market_open_through_window(instrument_id, now_utc, stale_minutes, is_open):
@@ -399,9 +439,9 @@ def load_db_state() -> tuple[list[tuple[str, Optional[float]]], list[Heartbeat]]
         target_rows = db.execute(text(_TARGETS_SQL)).fetchall()
         hb_rows = db.execute(text(_HEARTBEATS_SQL)).fetchall()
     targets = [
-        (str(row.instrument_id), None if row.contract_size is None else float(row.contract_size))
+        # Blank instrument rows are kept so resolve_coverage reports them.
+        (str(row.instrument_id or ""), None if row.contract_size is None else float(row.contract_size))
         for row in target_rows
-        if row.instrument_id
     ]
     heartbeats = [
         Heartbeat(
@@ -459,12 +499,12 @@ def run(
     sender = sender or _send_alert
     try:
         target_rows, heartbeats = loader()
-        targets = resolve_targets(target_rows, now_utc)
+        targets, unmapped = resolve_coverage(target_rows, now_utc)
     except Exception as exc:  # noqa: BLE001 - every failure here is operational
         print(f"ERROR: coverage could not be evaluated: {type(exc).__name__}: {exc}", file=out)
         print("SUMMARY: status=error evaluated=0 findings=unknown", file=out)
         return 2
-    if not targets:
+    if not targets and not unmapped:
         # Zero enabled roots is a real state only if nothing is enabled; a
         # broken join would look identical, so say it loudly rather than pass.
         print("ERROR: no enabled live_strategies roots found - nothing to evaluate", file=out)
@@ -472,7 +512,7 @@ def run(
         return 2
 
     try:
-        results = classify(targets, heartbeats, now_utc, stale_minutes, is_open)
+        results = classify(targets, heartbeats, now_utc, stale_minutes, is_open, unmapped)
     except Exception as exc:  # noqa: BLE001 - a classification crash is not a finding
         print(f"ERROR: classification failed: {type(exc).__name__}: {exc}", file=out)
         print("SUMMARY: status=error evaluated=0 findings=unknown", file=out)

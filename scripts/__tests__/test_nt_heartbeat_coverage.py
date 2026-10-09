@@ -416,3 +416,68 @@ def test_future_dated_row_never_wins_and_pages_clock_skew(tmp_path):
     )
     assert _results(text)["ES"]["status"] == cov.STATUS_OK
     assert rc == 0
+
+
+# --------------------------------------------------------------------------- #
+# Sol round 2: contract_size mirrors the executor's `or 1.0`; nothing dropped
+# --------------------------------------------------------------------------- #
+
+def test_size_zero_and_none_trade_full_size_like_executor():
+    # executor.py: contract_size=float(row.contract_size or 1.0)
+    assert cov.effective_instrument("ES.v.0", 0) == "ES.v.0"
+    assert cov.effective_instrument("ES.v.0", 0.0) == "ES.v.0"
+    assert cov.effective_instrument("ES.v.0", None) == "ES.v.0"
+
+
+def test_sol_repro_size_zero_root_is_reported_not_omitted(tmp_path):
+    enabled = [("ES.v.0", 0), ("NQ.v.0", 1)]
+    heartbeats = [_hb("NQ DEC26", "2026-10-09T03:21:50")]
+    rc, text, sender = _run_cap(tmp_path, "2026-10-09T03:22:00", heartbeats, enabled=enabled)
+    results = _results(text)
+    assert set(results) == {"ES", "NQ"}
+    assert results["ES"]["resolved_contract"] == "ES 12-26"
+    assert results["ES"]["status"] == cov.STATUS_MISSING_ROOT
+    assert results["NQ"]["status"] == cov.STATUS_OK
+    assert "SUMMARY: status=findings roots=2" in text
+    assert rc == 1
+    assert "<b>ES</b>" in sender.calls[0][0]
+
+
+def test_zero_micro_fraction_is_reported_as_unmapped(tmp_path):
+    rc, text, sender = _run_cap(
+        tmp_path, "2026-10-09T03:22:00", state_0322(),
+        enabled=[("ES.v.0", 0.01), ("NQ.v.0", 1.0)],
+    )
+    results = _results(text)
+    assert results["ES"]["status"] == cov.STATUS_UNMAPPED
+    assert "contract_size=0.01" in results["ES"]["detail"]
+    assert rc == 1
+    assert "unmapped" in sender.calls[0][0]
+    assert "unmapped=1" in text
+
+
+def test_unmapped_row_is_dropped_only_when_another_row_covers_the_root(tmp_path):
+    rc, text, sender = _run_cap(
+        tmp_path, "2026-10-09T03:22:00", state_0322(),
+        enabled=[("ES.v.0", 0.01), ("ES.v.0", 1.0)],
+    )
+    assert _results(text)["ES"]["status"] == cov.STATUS_OK
+    assert rc == 0 and sender.calls == []
+
+
+def test_blank_instrument_is_reported_as_unmapped(tmp_path):
+    rc, text, _ = _run_cap(
+        tmp_path, "2026-10-09T03:22:00", state_0322(), enabled=[("", 1.0), ("NQ.v.0", 1.0)],
+    )
+    assert _results(text)["<blank>"]["status"] == cov.STATUS_UNMAPPED
+    assert rc == 1
+
+
+def test_every_enabled_row_root_appears_in_output(tmp_path):
+    """Invariant: one COVERAGE line per distinct enabled root, mapped or not."""
+    enabled = ENABLED + [("ES.v.0", 0), ("ZT.v.0", 0.01), ("", None)]
+    rc, text, _ = _run_cap(tmp_path, "2026-10-09T03:22:00", state_0322(), enabled=enabled)
+    roots = set(_results(text))
+    assert roots == set(EXECUTOR_CONTRACTS_2026_10_09) | {"ZT", "<blank>"}
+    lines = [line for line in text.splitlines() if line.startswith("COVERAGE: ")]
+    assert len(lines) == len(roots)

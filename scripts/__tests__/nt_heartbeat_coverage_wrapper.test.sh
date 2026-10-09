@@ -93,11 +93,16 @@ grep -q 'EXIT_CODE=0' "$WRAPPER" && grep -q '|| EXIT_CODE=\$?' "$WRAPPER" \
 # ── unit deployability ───────────────────────────────────────────────────────
 [[ "$(awk -F'\t' '$1=="ralph-nt-heartbeat-coverage.timer"{print $2}' "$MANIFEST")" == live ]] \
     && pass "manifest owns the timer on ralph-live" || fail "manifest row missing or not live"
-bash "$SMOKE" live --list-expected | grep -q $'^ralph-nt-heartbeat-coverage\tSAFE$' \
+# Capture before grepping: `cmd | grep -q` under pipefail fails intermittently
+# when grep exits early and the producer takes SIGPIPE.
+SMOKE_LIVE="$(bash "$SMOKE" live --list-expected)" || fail "smoke-audit live listing failed"
+SMOKE_DISC="$(bash "$SMOKE" discovery --list-expected)" || fail "smoke-audit discovery listing failed"
+grep -q $'^ralph-nt-heartbeat-coverage\tSAFE$' <<<"$SMOKE_LIVE" \
     && pass "smoke-audit classifies it SAFE on live" || fail "not SAFE on live"
-bash "$SMOKE" discovery --list-expected | grep -q '^ralph-nt-heartbeat-coverage' \
+grep -q '^ralph-nt-heartbeat-coverage' <<<"$SMOKE_DISC" \
     && fail "also registered on discovery" || pass "not registered on discovery"
-grep -hv '^#' "$SERVICE" "$TIMER" | grep -qE '/home/|/root/'  \
+UNIT_BODY="$(grep -hv '^#' "$SERVICE" "$TIMER")"
+grep -qE '/home/|/root/' <<<"$UNIT_BODY" \
     && fail "absolute home path in units" || pass "units use %h only"
 grep -q '^Environment=RALPH_DB_LOCAL=1$' "$SERVICE" && pass "service sets RALPH_DB_LOCAL=1 (gotcha #107)" || fail "RALPH_DB_LOCAL missing"
 grep -q '^ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/nt-heartbeat-coverage-wrapper.sh$' "$SERVICE" \
