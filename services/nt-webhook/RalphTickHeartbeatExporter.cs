@@ -17,7 +17,10 @@
 //     OrderUpdate (config-free — an instrument appears the moment its first order
 //     is placed), plus each SEED_ROOTS root's current front contract (resolved
 //     via NT's rollover table at startup and every heartbeat) and the
-//     FALLBACK_FRONT_CONTRACTS list.
+//     FALLBACK_FRONT_CONTRACTS list. The root list is also extended from
+//     ralph-live:8900/tracked_roots (enabled live_strategies roots plus the
+//     executor's exact contract for each), fetched off the NT thread at startup
+//     and every 15 min; a failed fetch keeps the last-known set (#2156 item 8).
 //   - For each discovered instrument, subscribes to Level-1 market data and tracks
 //     the timestamp of the most recent tick (last_tick_utc = the TICK'S OWN feed
 //     time, not arrival time — a feed that replays a stale tick has a frozen tick
@@ -58,6 +61,7 @@ using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using NinjaTrader.Cbi;
@@ -73,13 +77,27 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ── Configuration ──────────────────────────────────────────────────────
         // Bump ADDON_VERSION on every recompile so the deploy step can visually
         // confirm the new DLL loaded (look for the version string in NT Output).
-        private const string ADDON_VERSION = "v2026-10-09-heartbeat-front-seeds";
+        private const string ADDON_VERSION = "v2026-10-09-tracked-roots";
         private const string AUTH_TOKEN_ENV = "RALPH_NT_WEBHOOK_TOKEN";
         private const bool FEED_SELF_HEAL_ENABLED = true;
         private const string FEED_SELF_HEAL_ENV = "RALPH_NT_FEED_SELF_HEAL";
         private const string HEARTBEAT_PRIMARY  = "http://ralph-live:8900/tick_heartbeat";
         private const string HEARTBEAT_FALLBACK = "http://100.92.182.40:8900/tick_heartbeat";
+        // Read-only root list (#2156 item 8): same host, port and Bearer secret.
+        private const string TRACKED_ROOTS_PRIMARY  = "http://ralph-live:8900/tracked_roots";
+        private const string TRACKED_ROOTS_FALLBACK = "http://100.92.182.40:8900/tracked_roots";
         // ───────────────────────────────────────────────────────────────────────
+
+        // Tracked-roots refresh: every 15 min after a good fetch, 1 min after a
+        // failed one, each request bounded to 5s. Never on NT's main thread.
+        private static readonly TimeSpan TRACKED_ROOTS_REFRESH_INTERVAL = TimeSpan.FromMinutes(15);
+        private static readonly TimeSpan TRACKED_ROOTS_RETRY_INTERVAL = TimeSpan.FromMinutes(1);
+        private static readonly TimeSpan TRACKED_ROOTS_TIMEOUT = TimeSpan.FromSeconds(5);
+        private const int TRACKED_ROOTS_MAX = 64;
+        private const int TRACKED_ROOTS_MAX_BODY_CHARS = 65536;
+        // \z, not $: .NET's $ also matches before a trailing newline.
+        private static readonly Regex TRACKED_ROOT_RE = new Regex("^[A-Z0-9]{1,4}\\z");
+        private static readonly Regex TRACKED_CONTRACT_RE = new Regex("^([A-Z0-9]{1,4}) (0[1-9]|1[0-2])-[0-9]{2}\\z");
 
         // Heartbeat push cadence — POST every tracked instrument's latest tick time.
         private static readonly TimeSpan HEARTBEAT_INTERVAL = TimeSpan.FromSeconds(15);
@@ -88,6 +106,9 @@ namespace NinjaTrader.NinjaScript.AddOns
         // the same otherwise-green connection is still updating. This avoids
         // reconnecting a market that is collectively closed or halted.
         private static readonly TimeSpan DEAD_FEED_THRESHOLD = TimeSpan.FromMinutes(10);
+        // Every eligible front dead, with no fresh peer to prove the feed is
+        // otherwise alive, waits twice as long before healing (#2156).
+        private static readonly TimeSpan ALL_DEAD_FEED_THRESHOLD = TimeSpan.FromTicks(DEAD_FEED_THRESHOLD.Ticks * 2);
         private static readonly TimeSpan FRESH_PEER_MAX_AGE = TimeSpan.FromMinutes(2);
         private static readonly TimeSpan FEED_SELF_HEAL_DISCONNECT_TIMEOUT = TimeSpan.FromSeconds(120);
         private static readonly TimeSpan FEED_SELF_HEAL_CONNECT_TIMEOUT = TimeSpan.FromSeconds(90);
@@ -115,24 +136,27 @@ namespace NinjaTrader.NinjaScript.AddOns
         // every heartbeat tick (TrySubscribeInstrument dedups by FullName), which
         // makes each roll self-healing. A hardcoded seed list went stale and left
         // only GC/MGC hooked (2026-10-08: tracked=16 scheduled=2).
+        // This list is the floor; /tracked_roots adds any other enabled root at
+        // runtime. ZT added 2026-10-09: its bench seats were enabled with no ZT
+        // seed, so only ZT SEP26 heartbeated (coverage guard roll_mismatch, #2156).
         private static readonly string[] SEED_ROOTS = new string[]
         {
             "CL", "ES", "GC", "HG", "M2K", "MCL", "MES", "MGC", "MNQ", "MYM", "NG",
-            "NQ", "PL", "QM", "RTY", "SI", "UB", "YM", "ZB", "ZF", "ZS",
+            "NQ", "PL", "QM", "RTY", "SI", "UB", "YM", "ZB", "ZF", "ZS", "ZT",
         };
 
         // Static fallback: the contracts the executor trades as of 2026-10-09, in
         // NT FullName form "ROOT MM-YY". Also used to obtain each root's
         // MasterInstrument for front resolution. Hooked too, so a resolver failure
-        // cannot recreate the 2026-10-08 state; a fallback whose contract month has
-        // already passed is skipped at runtime (never seed an expired contract).
+        // cannot recreate the 2026-10-08 state. A fallback NT's rollover table has
+        // already rolled past is skipped at runtime (never seed an expired contract).
         private static readonly string[] FALLBACK_FRONT_CONTRACTS = new string[]
         {
             "CL 11-26", "ES 12-26", "GC 12-26", "HG 12-26", "M2K 12-26",
             "MCL 11-26", "MES 12-26", "MGC 12-26", "MNQ 12-26", "MYM 12-26",
             "NG 11-26", "NQ 12-26", "PL 01-27", "QM 11-26", "RTY 12-26",
             "SI 12-26", "UB 12-26", "YM 12-26", "ZB 12-26", "ZF 12-26",
-            "ZS 11-26",
+            "ZS 11-26", "ZT 12-26",
         };
 
         // Per-root failure keys already logged, so a persistent resolver failure
@@ -140,6 +164,26 @@ namespace NinjaTrader.NinjaScript.AddOns
         private readonly HashSet<string> _seedFailuresLogged =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly object _seedLock = new object();
+
+        // Last-known /tracked_roots result. Both arrays are replaced wholesale,
+        // only by a fully valid response, and never mutated in place. A failed
+        // or malformed fetch keeps them; nothing here ever removes a hook.
+        private string[] _trackedRoots = new string[0];
+        private string[] _trackedContracts = new string[0];
+        private double _trackedRootsNextFetchMono;   // MonotonicSeconds(); 0 = due now
+        private readonly object _trackedLock = new object();
+        private int _trackedRootsFetchInFlight;
+
+        private class TrackedRootsResponse
+        {
+            public List<TrackedRootEntry> roots;
+        }
+
+        private class TrackedRootEntry
+        {
+            public string root;
+            public string nt_contract;
+        }
 
         private HttpClient _http;
         private bool _configured;
@@ -318,6 +362,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                 }
                 // Early-subscribe every traded root's current front contract.
                 EnsureFrontContractSeeds();
+                // Start the first /tracked_roots fetch now (background task);
+                // the next heartbeat tick hooks whatever it returns.
+                MaybeRefreshTrackedRoots();
                 Log($"Active — subscribed to {_subscribed.Count} account(s), {_mdSubscribed.Count} market-data instrument(s)");
             }
             else if (State == State.Terminated)
@@ -456,29 +503,54 @@ namespace NinjaTrader.NinjaScript.AddOns
         //       the current front per NT's rollover table (same call the self-heal
         //       uses to decide which contract is the active front)
         // The front FullName is then built as "ROOT MM-YY" from that DateTime.
+        //
+        // Roots are SEED_ROOTS plus the last-known /tracked_roots set. A root's
+        // MasterInstrument comes from its static fallback when it has one, else
+        // from the executor contract /tracked_roots returned for it.
         private void EnsureFrontContractSeeds()
         {
             DateTime now = DateTime.Now;
             DateTime currentMonth = new DateTime(now.Year, now.Month, 1);
-            for (int i = 0; i < SEED_ROOTS.Length; i++)
+            string[] trackedRoots;
+            string[] trackedContracts;
+            lock (_trackedLock)
             {
-                string root = SEED_ROOTS[i];
+                trackedRoots = _trackedRoots;
+                trackedContracts = _trackedContracts;
+            }
+
+            var roots = new List<string>(SEED_ROOTS);
+            foreach (string tracked in trackedRoots)
+                if (!roots.Contains(tracked))
+                    roots.Add(tracked);
+
+            for (int i = 0; i < roots.Count; i++)
+            {
+                string root = roots[i];
                 string fallbackName = FindFallbackContract(root);
+                string anchorName = fallbackName ?? FindContractForRoot(trackedContracts, root);
                 try
                 {
-                    Instrument fallback = fallbackName == null ? null : Instrument.GetInstrument(fallbackName);
-                    if (fallback == null || fallback.MasterInstrument == null)
+                    Instrument anchor = anchorName == null ? null : Instrument.GetInstrument(anchorName);
+                    if (anchor == null || anchor.MasterInstrument == null)
                     {
-                        LogSeedFailureOnce(root, "fallback_unresolved", $"MD_SEED_UNRESOLVED root={root} instrument={fallbackName}");
+                        LogSeedFailureOnce(root, "fallback_unresolved", $"MD_SEED_UNRESOLVED root={root} instrument={anchorName}");
                         continue;
                     }
 
+                    // frontExpiry stays MinValue unless NT's rollover table yields
+                    // a front. The month check below only rejects a malformed or
+                    // stale table; the table itself is the liveness authority.
+                    DateTime frontExpiry = DateTime.MinValue;
                     string frontName = null;
                     try
                     {
-                        DateTime frontExpiry = fallback.MasterInstrument.GetNextExpiry(now);
-                        if (frontExpiry != DateTime.MinValue && frontExpiry >= currentMonth)
+                        DateTime nextExpiry = anchor.MasterInstrument.GetNextExpiry(now);
+                        if (nextExpiry != DateTime.MinValue && nextExpiry >= currentMonth)
+                        {
+                            frontExpiry = nextExpiry;
                             frontName = root + " " + frontExpiry.ToString("MM-yy", CultureInfo.InvariantCulture);
+                        }
                         else
                             LogSeedFailureOnce(root, "no_front_expiry", $"MD_FRONT_RESOLVE_FAILED root={root} err=no_next_expiry");
                     }
@@ -496,18 +568,203 @@ namespace NinjaTrader.NinjaScript.AddOns
                             LogSeedFailureOnce(root, "front_unresolved:" + frontName, $"MD_FRONT_UNRESOLVED root={root} instrument={frontName}");
                     }
 
-                    // Never seed an expired contract: hook the static fallback only
-                    // while its contract month has not passed.
-                    if (fallback.Expiry >= currentMonth)
-                        TrySubscribeInstrument(fallback);
-                    else
-                        LogSeedFailureOnce(root, "fallback_expired", $"MD_SEED_SKIPPED_EXPIRED root={root} instrument={fallbackName}");
+                    // Never seed an expired contract (#2156 item 5). A month check
+                    // let a fallback through between its last trading day and month
+                    // end. NT rolls before the last trading day, so a fallback is
+                    // live only if it is not before NT's front: Expiry is the same
+                    // value IsActiveFrontInstrument compares with GetNextExpiry.
+                    // Only when the rollover table yields nothing does the coarse
+                    // month check remain: losing every hook blocks entries (the
+                    // 2026-10-08 state), while an expired hook only sits idle.
+                    if (fallbackName != null)
+                    {
+                        bool fallbackLive = frontExpiry != DateTime.MinValue
+                            ? anchor.Expiry >= frontExpiry
+                            : anchor.Expiry >= currentMonth;
+                        if (fallbackLive)
+                            TrySubscribeInstrument(anchor);
+                        else
+                            LogSeedFailureOnce(root, "fallback_expired", $"MD_SEED_SKIPPED_EXPIRED root={root} instrument={fallbackName}");
+                    }
                 }
                 catch (Exception ex)
                 {
                     LogSeedFailureOnce(root, "seed_exception", $"MD_SEED_FAILED root={root} err={ex.Message}");
                 }
             }
+
+            HookTrackedContracts(trackedContracts);
+        }
+
+        // The executor's exact contracts from /tracked_roots. Hooked as well as
+        // NT's front, so an NT-vs-executor roll-date disagreement still leaves the
+        // contract that actually trades heartbeating (#2156 item 8).
+        private void HookTrackedContracts(string[] contracts)
+        {
+            for (int i = 0; i < contracts.Length; i++)
+            {
+                string contract = contracts[i];
+                try
+                {
+                    Instrument inst = Instrument.GetInstrument(contract);
+                    if (inst != null)
+                        TrySubscribeInstrument(inst);
+                    else
+                        LogSeedFailureOnce(contract, "tracked_unresolved", $"MD_TRACKED_UNRESOLVED instrument={contract}");
+                }
+                catch (Exception ex)
+                {
+                    LogSeedFailureOnce(contract, "tracked_exception", $"MD_TRACKED_FAILED instrument={contract} err={ex.Message}");
+                }
+            }
+        }
+
+        private static string FindContractForRoot(string[] contracts, string root)
+        {
+            string prefix = root + " ";
+            foreach (string name in contracts)
+                if (name.StartsWith(prefix, StringComparison.Ordinal))
+                    return name;
+            return null;
+        }
+
+        // ── /tracked_roots refresh (#2156 item 8) ─────────────────────────────
+
+        // Called from NT's Active transition and the heartbeat timer. Never
+        // blocks: the HTTP request runs on a background task, single-flight.
+        private void MaybeRefreshTrackedRoots()
+        {
+            if (!_configured || _isTerminating || _http == null)
+                return;
+            lock (_trackedLock)
+            {
+                if (MonotonicSeconds() < _trackedRootsNextFetchMono)
+                    return;
+            }
+            if (Interlocked.CompareExchange(ref _trackedRootsFetchInFlight, 1, 0) != 0)
+                return;
+
+            try
+            {
+                Task.Run(async () =>
+                {
+                    bool ok = false;
+                    try { ok = await FetchTrackedRootsAsync().ConfigureAwait(false); }
+                    catch (Exception ex) { Log($"TRACKED_ROOTS_FETCH_FAILED err={ex.Message} kept_last_known=true"); }
+                    finally
+                    {
+                        TimeSpan wait = ok ? TRACKED_ROOTS_REFRESH_INTERVAL : TRACKED_ROOTS_RETRY_INTERVAL;
+                        lock (_trackedLock)
+                            _trackedRootsNextFetchMono = MonotonicSeconds() + wait.TotalSeconds;
+                        Interlocked.Exchange(ref _trackedRootsFetchInFlight, 0);
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                Interlocked.Exchange(ref _trackedRootsFetchInFlight, 0);
+                Log($"TRACKED_ROOTS_SCHEDULE_FAILED err={ex.Message}");
+            }
+        }
+
+        // Primary then fallback URL. Returns true only when a fully valid list
+        // replaced the last-known set; every failure keeps it and logs.
+        private async Task<bool> FetchTrackedRootsAsync()
+        {
+            string[] urls = new string[] { TRACKED_ROOTS_PRIMARY, TRACKED_ROOTS_FALLBACK };
+            for (int i = 0; i < urls.Length; i++)
+            {
+                string url = urls[i];
+                HttpClient http = _http;
+                if (http == null || _isTerminating)
+                    return false;
+                try
+                {
+                    // GetAsync buffers the whole body before it completes, so the
+                    // 5s token bounds the read as well as the connect.
+                    using (var cts = new CancellationTokenSource(TRACKED_ROOTS_TIMEOUT))
+                    using (var response = await http.GetAsync(url, cts.Token).ConfigureAwait(false))
+                    {
+                        response.EnsureSuccessStatusCode();
+                        string body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        string[] roots;
+                        string[] contracts;
+                        string reason;
+                        if (!TryParseTrackedRoots(body, out roots, out contracts, out reason))
+                        {
+                            Log($"TRACKED_ROOTS_REJECTED url={url} reason={reason} kept_last_known=true");
+                            return false;
+                        }
+                        lock (_trackedLock)
+                        {
+                            _trackedRoots = roots;
+                            _trackedContracts = contracts;
+                        }
+                        Log($"TRACKED_ROOTS_UPDATED roots={roots.Length} contracts={string.Join(",", contracts)} url={url}");
+                        return true;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log($"TRACKED_ROOTS_FETCH_RETRY url={url} err={ex.Message} kept_last_known=true");
+                }
+            }
+            return false;
+        }
+
+        // All-or-nothing: one invalid entry rejects the whole response, so a
+        // partial list is never applied. Roots are A-Z0-9 (1-4 chars); a contract
+        // must be "ROOT MM-YY" for its own root.
+        private static bool TryParseTrackedRoots(string body, out string[] roots, out string[] contracts, out string reason)
+        {
+            roots = null;
+            contracts = null;
+            if (string.IsNullOrEmpty(body) || body.Length > TRACKED_ROOTS_MAX_BODY_CHARS)
+            {
+                reason = "bad_body_length";
+                return false;
+            }
+            TrackedRootsResponse parsed;
+            try { parsed = JsonConvert.DeserializeObject<TrackedRootsResponse>(body); }
+            catch (Exception)
+            {
+                reason = "bad_json";
+                return false;
+            }
+            if (parsed == null || parsed.roots == null || parsed.roots.Count > TRACKED_ROOTS_MAX)
+            {
+                reason = "bad_roots_field";
+                return false;
+            }
+            var rootList = new List<string>();
+            var contractList = new List<string>();
+            foreach (TrackedRootEntry entry in parsed.roots)
+            {
+                if (entry == null || entry.root == null || entry.nt_contract == null)
+                {
+                    reason = "missing_entry_field";
+                    return false;
+                }
+                if (!TRACKED_ROOT_RE.IsMatch(entry.root))
+                {
+                    reason = "bad_root";
+                    return false;
+                }
+                Match m = TRACKED_CONTRACT_RE.Match(entry.nt_contract);
+                if (!m.Success || m.Groups[1].Value != entry.root)
+                {
+                    reason = "bad_contract";
+                    return false;
+                }
+                if (!rootList.Contains(entry.root))
+                    rootList.Add(entry.root);
+                if (!contractList.Contains(entry.nt_contract))
+                    contractList.Add(entry.nt_contract);
+            }
+            roots = rootList.ToArray();
+            contracts = contractList.ToArray();
+            reason = null;
+            return true;
         }
 
         private static string FindFallbackContract(string root)
@@ -677,6 +934,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                 }
             }
 
+            try { MaybeRefreshTrackedRoots(); }
+            catch (Exception ex) { Log($"TRACKED_ROOTS_SCHEDULE_FAILED err={ex.Message}"); }
+
             try { FireHeartbeats(); }
             catch (Exception ex) { Log($"HEARTBEAT_TICK_FAILED err={ex.Message}"); }
         }
@@ -817,6 +1077,14 @@ namespace NinjaTrader.NinjaScript.AddOns
         // Of those in-session eligible fronts, at least three and at least 50%
         // must be dead for two consecutive evaluations. Calibration (2026-10-08):
         // heals an 18-of-20 failure, but not a one-instrument grain session break.
+        //
+        // The peer branch can never fire when EVERY front is dead: no fresh peer
+        // exists. That was the item-7 root cause (#2156). Every front froze on
+        // 2026-10-08 from 09:00 to 16:47 UTC (7.8 h) and on 2026-10-09 from 04:02
+        // to 04:12 UTC, with IBKR connection and price status green; an IB
+        // re-subscription after a price-feed reset leaves a random subset dead,
+        // sometimes all of it. ShouldSelfHealAllDead covers that case under a
+        // stricter rule. Its trigger is logged as trigger=peer|all_dead.
         private static bool ShouldSelfHeal(
             DateTime nowUtc,
             DateTime oldestDeadArrivalUtc,
@@ -844,6 +1112,38 @@ namespace NinjaTrader.NinjaScript.AddOns
                 freshPeerCount > 0 &&
                 hasDeadArrival &&
                 hasFreshPeer &&
+                consecutiveSuspectEvaluations >= FEED_SELF_HEAL_REQUIRED_EVALUATIONS;
+        }
+
+        // Stricter all-dead rule (#2156): a green connection and price feed, at
+        // least three in-session eligible fronts, ALL of them dead, every one of
+        // them in session across the whole ALL_DEAD_FEED_THRESHOLD window, and the
+        // FRESHEST dead arrival at least ALL_DEAD_FEED_THRESHOLD (2x
+        // DEAD_FEED_THRESHOLD) old, for the same required consecutive evaluations.
+        // Measuring from the freshest arrival means the whole fleet has been
+        // silent for the full window, not just its oldest member (Sol r1). The daily cap,
+        // ineffective lockout, single-flight, kill switch and session filter
+        // apply exactly as for the peer branch.
+        private static bool ShouldSelfHealAllDead(
+            DateTime nowUtc,
+            DateTime freshestDeadArrivalUtc,
+            bool connectionConnected,
+            bool priceConnected,
+            int deadCount,
+            int eligibleCount,
+            int allDeadWindowEligibleCount,
+            int consecutiveSuspectEvaluations)
+        {
+            bool allDeadLongEnough = freshestDeadArrivalUtc != DateTime.MinValue &&
+                freshestDeadArrivalUtc <= nowUtc &&
+                nowUtc - freshestDeadArrivalUtc >= ALL_DEAD_FEED_THRESHOLD;
+
+            return connectionConnected &&
+                priceConnected &&
+                eligibleCount >= 3 &&
+                deadCount == eligibleCount &&
+                allDeadWindowEligibleCount == eligibleCount &&
+                allDeadLongEnough &&
                 consecutiveSuspectEvaluations >= FEED_SELF_HEAL_REQUIRED_EVALUATIONS;
         }
 
@@ -943,6 +1243,11 @@ namespace NinjaTrader.NinjaScript.AddOns
         // is excluded (false), and only intraday sessions count (true).
         private static bool IsInSessionForDeadFeedWindow(FeedInstrumentSnapshot snapshot)
         {
+            return IsInSessionForWindow(snapshot, DEAD_FEED_THRESHOLD);
+        }
+
+        private static bool IsInSessionForWindow(FeedInstrumentSnapshot snapshot, TimeSpan window)
+        {
             if (snapshot == null || snapshot.Instrument == null ||
                 string.IsNullOrWhiteSpace(snapshot.FullName))
                 return false;
@@ -954,7 +1259,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     return false;
 
                 DateTime nowLocal = DateTime.Now;
-                DateTime windowStartLocal = nowLocal - DEAD_FEED_THRESHOLD;
+                DateTime windowStartLocal = nowLocal - window;
 
                 SessionIterator windowStartIterator = new SessionIterator(tradingHours);
                 if (!windowStartIterator.IsInSession(windowStartLocal, false, true))
@@ -1037,7 +1342,9 @@ namespace NinjaTrader.NinjaScript.AddOns
             var dead = new List<string>();
             var freshPeers = new List<string>();
             int eligibleCount = 0;
+            int allDeadWindowEligibleCount = 0;
             DateTime oldestDead = DateTime.MinValue;
+            DateTime freshestDead = DateTime.MinValue;
             DateTime freshestPeer = DateTime.MinValue;
             foreach (FeedInstrumentSnapshot instrument in evidence.ActiveFrontInstruments)
             {
@@ -1046,10 +1353,15 @@ namespace NinjaTrader.NinjaScript.AddOns
                     continue;
                 DateTime arrival = instrument.LastMarketDataArrivalUtc;
                 eligibleCount++;
+                // The all-dead branch needs session coverage across its longer
+                // window too, so a session boundary inside it cannot fake a freeze.
+                if (IsInSessionForWindow(instrument, ALL_DEAD_FEED_THRESHOLD))
+                    allDeadWindowEligibleCount++;
                 if (arrival <= nowUtc && nowUtc - arrival >= DEAD_FEED_THRESHOLD)
                 {
                     dead.Add(instrument.FullName);
                     if (oldestDead == DateTime.MinValue || arrival < oldestDead) oldestDead = arrival;
+                    if (arrival > freshestDead) freshestDead = arrival;
                 }
                 if (arrival <= nowUtc && nowUtc - arrival <= FRESH_PEER_MAX_AGE)
                 {
@@ -1074,9 +1386,16 @@ namespace NinjaTrader.NinjaScript.AddOns
                 return;
             }
 
-            bool condition = ShouldSelfHeal(nowUtc, oldestDead, freshestPeer, connected,
-                priceConnected, dead.Count, eligibleCount, freshPeers.Count,
-                FEED_SELF_HEAL_REQUIRED_EVALUATIONS);
+            string trigger = null;
+            if (ShouldSelfHeal(nowUtc, oldestDead, freshestPeer, connected,
+                    priceConnected, dead.Count, eligibleCount, freshPeers.Count,
+                    FEED_SELF_HEAL_REQUIRED_EVALUATIONS))
+                trigger = "peer";
+            else if (ShouldSelfHealAllDead(nowUtc, freshestDead, connected,
+                    priceConnected, dead.Count, eligibleCount, allDeadWindowEligibleCount,
+                    FEED_SELF_HEAL_REQUIRED_EVALUATIONS))
+                trigger = "all_dead";
+            bool condition = trigger != null;
             bool suppressDailyCap = false;
             int healsToday = 0;
             bool start = false;
@@ -1136,7 +1455,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             try
             {
-                Log($"FEED_SELF_HEAL_RECONNECT provider=IBKR dead=[{string.Join(",", dead)}] fresh_peers=[{string.Join(",", freshPeers)}]");
+                Log($"FEED_SELF_HEAL_RECONNECT provider=IBKR trigger={trigger} dead=[{string.Join(",", dead)}] fresh_peers=[{string.Join(",", freshPeers)}]");
                 evidence.Connection.Disconnect();
             }
             catch (Exception ex)

@@ -141,7 +141,9 @@ def test_any_non_disconnected_matching_connection_blocks_duplicate_connect():
 
 def test_session_eligibility_uses_a_fresh_iterator_per_query_oldest_first():
     assert "_sessionIterators" not in CS and "_sessionIteratorLock" not in CS
-    body = _code_only(_method("private static bool IsInSessionForDeadFeedWindow("))
+    wrapper = _code_only(_method("private static bool IsInSessionForDeadFeedWindow("))
+    assert "return IsInSessionForWindow(snapshot, DEAD_FEED_THRESHOLD);" in wrapper
+    body = _code_only(_method("private static bool IsInSessionForWindow("))
     assert body.count("new SessionIterator(tradingHours)") == 2
     assert body.count(".IsInSession(") == 2
     old = body.index("windowStartIterator.IsInSession(windowStartLocal, false, true)")
@@ -149,7 +151,7 @@ def test_session_eligibility_uses_a_fresh_iterator_per_query_oldest_first():
     assert old < now
     # The "now" iterator is constructed only after the older query finished.
     assert old < body.index("SessionIterator nowIterator = new SessionIterator(tradingHours);")
-    assert "DateTime windowStartLocal = nowLocal - DEAD_FEED_THRESHOLD;" in body
+    assert "DateTime windowStartLocal = nowLocal - window;" in body
 
 
 # ── Finding 3 + self-audit: _healInFlight can never be orphaned ────────────────
@@ -225,4 +227,4 @@ def test_loaded_checker_markers_remain_present():
     for marker in ("HEARTBEAT_TICK_SKIPPED reason=batch_in_flight counters_preserved=true",
                    "HEARTBEAT_POSTED", "RALPH_NT_WEBHOOK_TOKEN", "heartbeat-config-"):
         assert marker in CS
-    assert 'private const string ADDON_VERSION = "v2026-10-09-heartbeat-front-seeds";' in CS
+    assert 'private const string ADDON_VERSION = "v2026-10-09-tracked-roots";' in CS
