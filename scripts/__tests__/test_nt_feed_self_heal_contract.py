@@ -102,6 +102,35 @@ def test_status_read_failure_while_connecting_never_authorizes_connect():
     assert "matchingActive = true;" in catch
 
 
+def test_first_connect_after_disconnect_uses_the_matching_connection_guard():
+    # Round 6: Disconnected -> Connecting must not dispatch Connect when a
+    # matching IBKR connection is already active (no first-attempt double dispatch).
+    ADVANCE_CORE = _advance_core()
+    disc_read = ADVANCE_CORE.split("if (phase == FeedSelfHealPhase.Disconnecting && connection != null)", 1)[1].split(
+        "else if (phase == FeedSelfHealPhase.Connecting)", 1)[0]
+    assert disc_read.index("status = connection.Status;") < disc_read.index(
+        "if (status == ConnectionStatus.Disconnected)") < disc_read.index(
+        "ReadMatchingConnectionStatus(options,")
+    assert "out matchingActive);" in disc_read
+    # A failed read while Disconnecting fails closed (treated as active).
+    catch = ADVANCE_CORE.split("catch (Exception ex)", 1)[1].split("double nowMono", 1)[0]
+    assert "else if (phase == FeedSelfHealPhase.Disconnecting)" in catch
+    assert catch.count("matchingActive = true;") == 2
+
+    NEXT = _next()
+    disc = NEXT.split("else if (state == FeedSelfHealPhase.Disconnecting)", 1)[1].split(
+        "else if (state == FeedSelfHealPhase.Connecting)", 1)[0]
+    observed = disc.split("if (status == ConnectionStatus.Disconnected)", 1)[1].split("else if", 1)[0]
+    assert "result.NextPhase = FeedSelfHealPhase.Connecting;" in observed
+    assert "result.NextAttempts = 1;" in observed
+    assert re.search(r"result\.Action = matchingConnectionActive\s*\?\s*FeedSelfHealAction\.ConnectSuppressedMatchingActive"
+                     r"\s*:\s*FeedSelfHealAction\.Connect;", observed)
+    # The suppressed action never reaches the single Connection.Connect site.
+    suppressed = ADVANCE_CORE.split("if (transition.Action == FeedSelfHealAction.ConnectSuppressedMatchingActive)", 1)[1].split(
+        "else if", 1)[0]
+    assert "Connection.Connect(" not in suppressed and "FEED_SELF_HEAL_CONNECT_SUPPRESSED" in suppressed
+
+
 def test_any_non_disconnected_matching_connection_blocks_duplicate_connect():
     body = _code_only(_method("private static void ReadMatchingConnectionStatus("))
     assert "if (candidateStatus != ConnectionStatus.Disconnected)" in body
@@ -115,8 +144,8 @@ def test_session_eligibility_uses_a_fresh_iterator_per_query_oldest_first():
     body = _code_only(_method("private static bool IsInSessionForDeadFeedWindow("))
     assert body.count("new SessionIterator(tradingHours)") == 2
     assert body.count(".IsInSession(") == 2
-    old = body.index("windowStartIterator.IsInSession(windowStartLocal, true, true)")
-    now = body.index("nowIterator.IsInSession(nowLocal, true, true)")
+    old = body.index("windowStartIterator.IsInSession(windowStartLocal, false, true)")
+    now = body.index("nowIterator.IsInSession(nowLocal, false, true)")
     assert old < now
     # The "now" iterator is constructed only after the older query finished.
     assert old < body.index("SessionIterator nowIterator = new SessionIterator(tradingHours);")
@@ -196,4 +225,4 @@ def test_loaded_checker_markers_remain_present():
     for marker in ("HEARTBEAT_TICK_SKIPPED reason=batch_in_flight counters_preserved=true",
                    "HEARTBEAT_POSTED", "RALPH_NT_WEBHOOK_TOKEN", "heartbeat-config-"):
         assert marker in CS
-    assert 'private const string ADDON_VERSION = "v2026-10-08-issue2115-feed-self-heal-r5";' in CS
+    assert 'private const string ADDON_VERSION = "v2026-10-08-issue2115-feed-self-heal-r6";' in CS

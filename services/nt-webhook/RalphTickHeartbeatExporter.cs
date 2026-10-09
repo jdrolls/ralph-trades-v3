@@ -71,7 +71,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ── Configuration ──────────────────────────────────────────────────────
         // Bump ADDON_VERSION on every recompile so the deploy step can visually
         // confirm the new DLL loaded (look for the version string in NT Output).
-        private const string ADDON_VERSION = "v2026-10-08-issue2115-feed-self-heal-r5";
+        private const string ADDON_VERSION = "v2026-10-08-issue2115-feed-self-heal-r6";
         private const string AUTH_TOKEN_ENV = "RALPH_NT_WEBHOOK_TOKEN";
         private const bool FEED_SELF_HEAL_ENABLED = true;
         private const string FEED_SELF_HEAL_ENV = "RALPH_NT_FEED_SELF_HEAL";
@@ -212,6 +212,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             Recovered,
             AbortedTerminating,
             ConnectAttemptTimedOut,
+            ConnectSuppressedMatchingActive,
             HealDeadlineCritical,
         }
 
@@ -833,8 +834,10 @@ namespace NinjaTrader.NinjaScript.AddOns
         // the session containing `now`, a query for an EARLIER time is not
         // reliable. Each query therefore gets its own freshly constructed
         // iterator (never cached, never shared), and the older instant is
-        // queried first (#2115 r5). Both instants are local wall-clock times,
-        // so timeLocal=true.
+        // queried first (#2115 r5). NT8 signature is
+        // IsInSession(DateTime timeLocal, bool includesEndTimeStamp, bool isIntraDay):
+        // both instants are local DateTime.Now-based, the session end timestamp
+        // is excluded (false), and only intraday sessions count (true).
         private static bool IsInSessionForDeadFeedWindow(FeedInstrumentSnapshot snapshot)
         {
             if (snapshot == null || snapshot.Instrument == null ||
@@ -851,11 +854,11 @@ namespace NinjaTrader.NinjaScript.AddOns
                 DateTime windowStartLocal = nowLocal - DEAD_FEED_THRESHOLD;
 
                 SessionIterator windowStartIterator = new SessionIterator(tradingHours);
-                if (!windowStartIterator.IsInSession(windowStartLocal, true, true))
+                if (!windowStartIterator.IsInSession(windowStartLocal, false, true))
                     return false;
 
                 SessionIterator nowIterator = new SessionIterator(tradingHours);
-                return nowIterator.IsInSession(nowLocal, true, true);
+                return nowIterator.IsInSession(nowLocal, false, true);
             }
             catch (Exception ex)
             {
@@ -1090,7 +1093,19 @@ namespace NinjaTrader.NinjaScript.AddOns
             try
             {
                 if (phase == FeedSelfHealPhase.Disconnecting && connection != null)
+                {
                     status = connection.Status;
+                    // The first Connect uses the same duplicate guard as retries:
+                    // once the original connection is Disconnected, a matching
+                    // IBKR connection that is already active (e.g. NT's own
+                    // reconnect) must not receive a second Connect (#2115 r6).
+                    if (status == ConnectionStatus.Disconnected)
+                    {
+                        ConnectionStatus? ignoredStatus;
+                        ConnectionStatus? ignoredPriceStatus;
+                        ReadMatchingConnectionStatus(options, out ignoredStatus, out ignoredPriceStatus, out matchingActive);
+                    }
+                }
                 else if (phase == FeedSelfHealPhase.Connecting)
                     ReadMatchingConnectionStatus(options, out status, out priceStatus, out matchingActive);
                 else if (phase == FeedSelfHealPhase.Verifying)
@@ -1107,6 +1122,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                     priceStatus = null;
                     matchingActive = true;
                 }
+                else if (phase == FeedSelfHealPhase.Disconnecting)
+                    matchingActive = true;
                 Log($"FEED_SELF_HEAL_STATUS_FAILED provider=IBKR phase={phase} err={ex.Message}");
             }
 
@@ -1142,6 +1159,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                     catch (Exception ex) { Log($"FEED_SELF_HEAL_CONNECT_ATTEMPT_FAILED provider=IBKR attempt={transition.NextAttempts} err={ex.Message}"); }
                 }
             }
+            else if (transition.Action == FeedSelfHealAction.ConnectSuppressedMatchingActive)
+                Log("FEED_SELF_HEAL_CONNECT_SUPPRESSED provider=IBKR attempt=1 reason=matching_connection_active");
             else if (transition.Action == FeedSelfHealAction.ConnectAttemptTimedOut)
                 Log($"FEED_SELF_HEAL_CONNECT_ATTEMPT_TIMEOUT provider=IBKR attempt={transition.NextAttempts} matching_connection_active=true connect_suppressed=true");
             else if (transition.Action == FeedSelfHealAction.ResultOk)
@@ -1208,8 +1227,13 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 if (status == ConnectionStatus.Disconnected)
                 {
+                    // Enter CONNECTING either way; attempt 1 is either our
+                    // Connect or the already-active matching connection. The
+                    // CONNECTING guards then verify or time it out as usual.
                     result.NextPhase = FeedSelfHealPhase.Connecting;
-                    result.Action = FeedSelfHealAction.Connect;
+                    result.Action = matchingConnectionActive
+                        ? FeedSelfHealAction.ConnectSuppressedMatchingActive
+                        : FeedSelfHealAction.Connect;
                     result.NextAttempts = 1;
                 }
                 else if (phaseElapsedSeconds >= FEED_SELF_HEAL_DISCONNECT_TIMEOUT.TotalSeconds)
