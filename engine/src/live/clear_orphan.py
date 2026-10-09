@@ -15,8 +15,10 @@ Workflow:
 
 #2186 broker contradiction (OCO double fill seen only as a reversal / over-size):
 the executor quarantines the seat with recovery suppressed, stamps the open
-live_positions row close_reason='unresolved_broker_contradiction', and refuses to
-book ANY ordinary strategy exit against it (the delayed native history may hold
+live_positions row close_reason='unresolved_broker_contradiction' (same
+transaction as the gate), and refuses to book ANY ordinary strategy exit against
+it — after a restart, for every quarantined + recovery-suppressed seat with an
+open row, marker or not — (the delayed native history may hold
 only the reversing leg, which would book the wrong price and P&L). Resolve it by
 hand: verify the true broker position and working orders in NinjaTrader, flatten
 the residual position there, then run ``--strategy-id N --confirm`` below. The
