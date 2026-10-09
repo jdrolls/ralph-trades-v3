@@ -958,6 +958,7 @@ def _install_real_reconcile_seams(ex, *, store: SeatStore, broker: FakeNinjaTrad
       * ``_try_save_bracket_order_ids`` — CrossTrade REST /orders; stamps the
         bracket leg ids the NT broker created.
       * operator pages — recorded in ``recorder.pages``.
+      * ``_update_position_prices`` — unrealized-P&L mark writer (observation).
     """
     for name in ("_quarantine_unconfirmed_entry", "_clear_orphan_state"):
         ex.__dict__.pop(name, None)  # the real methods
@@ -1018,6 +1019,14 @@ def _install_real_reconcile_seams(ex, *, store: SeatStore, broker: FakeNinjaTrad
         lambda *a, **k: recorder.pages.append({"kind": "ambiguous_positions", "args": a}))
     ex._last_mismatch_alert_sent = {}
     ex._post_session_flatten_failures = {}
+
+    async def _no_marks():
+        # Mark-to-market writer at the end of the fill pass (live_positions
+        # current_price / unrealized_pnl). Observation only for these seats
+        # (no DLL); the default replay does not run it either.
+        return None
+
+    ex._update_position_prices = _no_marks
 
 
 def feed_now(broker: FakeNinjaTrader) -> datetime:
@@ -1220,7 +1229,10 @@ class LiveReplay:
         if self.ex._pending_orders:
             # Production keeps _pending_orders in memory only; a restart loses
             # them. The durable unconfirmed-entry gate is what survives.
+            seqs = [self.recorder.orders[p["order_db_id"] - 1].get("broker_seq") for p in self.ex._pending_orders]
+            sent = [o.sent_at.floor("min") for o in self.broker.orders if o.seq in seqs]
             self.technical.append({"kind": "restart_with_unresolved_entry", "at": self.clock.now,
+                                   "decision_entry_bar": min(sent) if sent else None,
                                    "pending": [p.get("order_db_id") for p in self.ex._pending_orders]})
         self.ex = build_executor(self.mp, store=self.store, feed=self.feed, broker=self.broker,
                                  recorder=self.recorder, real_reconcile=self.real_reconcile)
@@ -1277,9 +1289,7 @@ class LiveReplay:
         await self._real_fill_pass(label)
         for fill in self.broker.process_brackets(label, bar):
             if fill["kind"] == "reversal":
-                self.technical.append({"kind": "oco_over_fill_reversal", "at": label, "seq": fill["seq"],
-                                       "net_after": fill["net_after"]})
-                continue
+                continue  # not flat: the real reconciler owns what happens next
             await self._book(fill, label)
 
     async def _real_fill_pass(self, label: pd.Timestamp) -> None:
@@ -1320,6 +1330,10 @@ class LiveReplay:
                                or label - self._last_reconcile >= pd.Timedelta(minutes=5)):
             self._last_reconcile = label
             await self.ex._reconcile_positions()
+        # run() sleeps between passes, so tasks the pass scheduled (pages via
+        # asyncio.ensure_future) execute before the next one.
+        for _ in range(3):
+            await asyncio.sleep(0)
 
     async def _book(self, fill: dict, label: pd.Timestamp) -> None:
         s = self.strategy
@@ -1422,9 +1436,21 @@ class LiveReplay:
         trades = list(self.trades)
         if self._open is not None:
             trades.append(dataclasses.replace(self._open, exit_reason="OPEN"))
+        technical = list(self.technical)
+        # Broker-side technical faults (over-fills) and entries still unresolved
+        # at the end of the replay — never strategy trades.
+        for ev in self.broker.events:
+            if ev["kind"] == "oco_double_fill":
+                technical.append({"kind": "oco_over_fill", "at": ev["at"], "seq": ev["seq"], "mode": ev["mode"]})
+        for p in getattr(self.ex, "_pending_orders", []) if self.real_reconcile else []:
+            rec = self.recorder.orders[p["order_db_id"] - 1] if p.get("order_db_id") else {}
+            order = next((o for o in self.broker.orders if o.seq == rec.get("broker_seq")), None)
+            technical.append({"kind": "unresolved_entry", "at": pd.Timestamp(p["placed_at"]),
+                              "decision_entry_bar": order.sent_at.floor("min") if order else None,
+                              "order_db_id": p.get("order_db_id")})
         return ReplayResult(trades, list(self.broker.orders), list(self.ticks),
                             list(self.broker.events), self.recorder, self.ex, self.strategy,
-                            technical=list(self.technical))
+                            technical=technical)
 
 
 def _configure_settings(monkeypatch, env: dict) -> None:
@@ -1534,34 +1560,39 @@ def diff_trades(bt: list[ParityTrade], live: list[ParityTrade], *, tp_ticks: int
 # Technical-fault attribution (#1901 principle)
 # ---------------------------------------------------------------------------
 
-TECHNICAL_BLOCKS = {"orphan_quarantined"}
-
-
 def _diff_entry_bar(d: str) -> Optional[pd.Timestamp]:
     if "entry_bar=" not in d:
         return None
     return pd.Timestamp(" ".join(d.split("entry_bar=")[1].split(" ")[:2]))
 
 
+def _session_day_end(ts: pd.Timestamp) -> pd.Timestamp:
+    """17:00 ET of the CME session day containing ``ts`` (tz-naive UTC)."""
+    et = pd.Timestamp(ts).tz_localize(UTC).tz_convert(ET)
+    day = et.normalize() + (pd.Timedelta(days=1) if et.hour >= 17 else pd.Timedelta(0))
+    return (day + pd.Timedelta(hours=17)).tz_convert(UTC).tz_localize(None)
+
+
 def technical_windows(result: "ReplayResult") -> list[tuple[pd.Timestamp, pd.Timestamp, str]]:
-    """Intervals during which the seat was held by a technical fault.
+    """Intervals during which the seat's trades are attributable to a technical fault.
 
     A window opens at the backtest entry bar the faulted order was meant to
-    fill (or the fault bar) and closes when production released the seat: the
-    technically-booked trip's exit, or the last tick the seat was blocked by the
-    unconfirmed-entry / orphan quarantine. Open-ended faults run to the end.
+    fill (or the fault bar). Faults production contains by quarantining the
+    seat (unresolved entry, restart with an unresolved entry, OCO over-fill
+    orphan) are open-ended: the seat stays held until an operator acts.
+    A late acknowledgement that production DID reconcile closes at the end of
+    that session day: the displaced trip shifts the seat's exit schedule and so
+    its later entries (flat gate, #2173 exit-bar guard) — path dependence that
+    the session close (forced flat on both sides) resets. The following session
+    day must then match the backtest exactly.
     """
-    last = result.ticks[-1][0] if result.ticks else None
-    blocked = [lbl for lbl, o in result.ticks if o.blocked in TECHNICAL_BLOCKS]
+    last = result.ticks[-1][0] if result.ticks else pd.Timestamp.max
     out = []
     for ev in result.technical:
         start = pd.Timestamp(ev.get("decision_entry_bar") or ev["at"]).floor("min")
         end = last
         if ev["kind"] == "late_ack_booked":
-            trip = next((t for t in result.trades if t.technical == "late_ack" and t.entry_bar == ev["entry_bar"]), None)
-            end = trip.exit_bar if trip is not None and trip.exit_bar is not None else last
-            # The backtest trip the late fill displaced may run past the live one.
-            end = max([end] + [b + pd.Timedelta(minutes=1) for b in blocked if b >= start])
+            end = min(last, _session_day_end(start))
         out.append((start, end, ev["kind"]))
     return out
 
