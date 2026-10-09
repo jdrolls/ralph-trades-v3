@@ -20448,6 +20448,11 @@ class StrategyExecutor:
 
     async def _retry_orphan_gate_repersists(self) -> None:
         """#2134: retry queued durable gate re-asserts (called every sweep pass)."""
+        # #2186 (Sol r5): retry an uncommitted gate + contradiction-marker write.
+        contradiction_pending = getattr(self, "_contradiction_persist_pending", None)
+        if contradiction_pending:
+            for strategy in list(contradiction_pending.values()):
+                await self._retry_contradiction_persist(strategy)
         pending = getattr(self, "_orphan_gate_repersist", None)
         if not pending:
             return
@@ -27543,8 +27548,8 @@ class StrategyExecutor:
             and getattr(strategy, "orphan_quarantined_at", None) is not None
             and getattr(strategy, "orphan_recovery_suppressed", False)
         ):
-            if not (getattr(strategy, "_broker_contradiction_marked", False) is True):
-                await self._ensure_contradiction_rows_marked(strategy)
+            if sid in (getattr(self, "_contradiction_persist_pending", None) or {}):
+                await self._retry_contradiction_persist(strategy)
             return "contained"
         epoch = StrategyExecutor._seat_position_epoch(strategy)
         try:
@@ -27662,57 +27667,59 @@ class StrategyExecutor:
             strategy.orphan_quarantined_at = datetime.utcnow()
         strategy.orphan_recovery_suppressed = True
         strategy._session_close_recovery_suppressed = True
-        if already_contained:
-            if not (getattr(strategy, "_broker_contradiction_marked", False) is True):
-                await self._ensure_contradiction_rows_marked(strategy)
+        if already_contained and sid not in (getattr(self, "_contradiction_persist_pending", None) or {}):
             return
-        log.critical(
-            "broker_position_contradicts_ledger: strategy_id=%d account=%s instrument=%s "
-            "ledger_qty=%d broker_qty=%d source=%s — NOT adopted; seat quarantined with "
-            "recovery suppressed, no automatic close (#2186)",
-            sid, strategy.broker_account_name, instrument, ledger_qty, broker_qty, source,
-        )
-        try:
-            self._schedule_recovery_suppressed_page(
-                strategy, instrument,
-                "the broker position contradicts the open ledger row (OCO over-fill or "
-                "reversal); verify broker position and working orders",
-            )
-        except Exception as exc:  # noqa: BLE001
+        if not already_contained:
             log.critical(
-                "broker_contradiction_review_page_not_scheduled: strategy_id=%d error_type=%s",
-                sid, type(exc).__name__,
-            )
-        try:
-            await self._reassert_orphan_gate_locked(strategy, "broker_position_contradiction")
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 — runtime containment stands; retry queued
-            log.critical(
-                "broker_contradiction_persist_failed: strategy_id=%d error_type=%s "
-                "— runtime containment retained, durable gate queued for retry",
-                sid, type(exc).__name__,
+                "broker_position_contradicts_ledger: strategy_id=%d account=%s instrument=%s "
+                "ledger_qty=%d broker_qty=%d source=%s — NOT adopted; seat quarantined with "
+                "recovery suppressed, no automatic close (#2186)",
+                sid, strategy.broker_account_name, instrument, ledger_qty, broker_qty, source,
             )
             try:
-                self._queue_orphan_gate_repersist(strategy, "broker_position_contradiction")
-            except Exception:  # noqa: BLE001
-                pass
-        await self._ensure_contradiction_rows_marked(strategy)
+                self._schedule_recovery_suppressed_page(
+                    strategy, instrument,
+                    "the broker position contradicts the open ledger row (OCO over-fill or "
+                    "reversal); verify broker position and working orders",
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.critical(
+                    "broker_contradiction_review_page_not_scheduled: strategy_id=%d error_type=%s",
+                    sid, type(exc).__name__,
+                )
+        await self._persist_contradiction_containment_locked(strategy)
 
-    def _mark_contradiction_rows_bounded(self, strategy_id: int) -> bool:
-        """#2186: stamp the seat's OPEN ledger row(s) with the durable
-        ``unresolved_broker_contradiction`` marker (bounded; run off-loop).
+    def _persist_contradiction_containment_bounded(self, strategy_id: int, quarantined_at) -> bool:
+        """#2186 (Sol r5): durably write the quarantine gate AND the open-row
+        contradiction marker in ONE bounded transaction (run off-loop).
 
-        Overwrites any pre-close attribution on the still-open row: that row's
-        ordinary close is now refused, so an earlier expected-exit literal would
-        mislabel it. Returns True when the write committed. Never raises."""
+        Gate: monotonic (COALESCE timestamp, suppression forced TRUE) — never
+        weakens the row. Marker: ``close_reason='unresolved_broker_contradiction'``
+        on every open row of the seat (overwrites a pre-close attribution: that
+        row's ordinary close is now refused). Both commit or neither does.
+        Returns True only when the gate matched exactly one row and the
+        transaction committed. Never raises."""
         from sqlalchemy import text
+
+        class _GateNotApplied(Exception):
+            pass
 
         try:
             with get_db_bounded(
                 statement_timeout=PRE_SEND_STATEMENT_TIMEOUT,
                 lock_timeout=PRE_SEND_LOCK_TIMEOUT,
             ) as db:
+                gate = db.execute(
+                    text("""
+                        UPDATE live_strategies
+                        SET orphan_quarantined_at = COALESCE(orphan_quarantined_at, :ts),
+                            orphan_recovery_suppressed = TRUE
+                        WHERE id = :id
+                    """),
+                    {"id": int(strategy_id), "ts": quarantined_at},
+                )
+                if getattr(gate, "rowcount", None) != 1:
+                    raise _GateNotApplied()  # roll back the marker with it
                 db.execute(
                     text("""
                         UPDATE live_positions
@@ -27722,27 +27729,49 @@ class StrategyExecutor:
                     {"reason": _CLOSE_REASON_BROKER_CONTRADICTION, "sid": int(strategy_id)},
                 )
             return True
-        except Exception as exc:  # noqa: BLE001 — runtime marker stands; retried
+        except Exception as exc:  # noqa: BLE001 — runtime containment stands; retried
             log.critical(
-                "broker_contradiction_row_mark_failed: strategy_id=%d error_type=%s "
-                "— runtime booking block retained; retrying",
+                "broker_contradiction_persist_failed: strategy_id=%d error_type=%s — gate and "
+                "row marker NOT committed (atomic); runtime containment retained, retrying",
                 strategy_id, type(exc).__name__,
             )
             return False
 
-    async def _ensure_contradiction_rows_marked(self, strategy: LiveStrategy) -> None:
-        """#2186: persist the row marker off-loop (shielded); retried on later
-        observations until it commits. Never raises (except cancellation)."""
+    async def _persist_contradiction_containment_locked(self, strategy: LiveStrategy) -> bool:
+        """#2186 (Sol r5): persist gate + marker together. Caller holds the seat's
+        orphan-gate lock. Shielded offload (``_offload_through_cancel``): a
+        cancel waits for the worker so the outcome is always known, recorded,
+        then re-raised. On failure the seat stays queued in
+        ``_contradiction_persist_pending`` (retried every sweep pass by
+        ``_retry_orphan_gate_repersists`` and on later observations); the
+        in-memory containment holds meanwhile."""
+        sid = int(strategy.id)
+        pending: dict = vars(self).setdefault("_contradiction_persist_pending", {})
+        pending[sid] = strategy
+        quarantined_at = getattr(strategy, "orphan_quarantined_at", None) or datetime.utcnow()
         try:
             ok, error, cancel = await StrategyExecutor._offload_through_cancel(
-                self._mark_contradiction_rows_bounded, int(strategy.id),
+                self._persist_contradiction_containment_bounded, sid, quarantined_at,
             )
         except Exception as exc:  # noqa: BLE001
             ok, error, cancel = False, exc, None
         if ok and error is None:
+            pending.pop(sid, None)
             strategy._broker_contradiction_marked = True
         if cancel is not None:
             raise cancel
+        return bool(ok and error is None)
+
+    async def _retry_contradiction_persist(self, strategy: LiveStrategy) -> bool:
+        """#2186: retry a pending gate + marker persist under the seat lock
+        (never waits for the lock; a busy seat is retried next pass)."""
+        lock = StrategyExecutor._orphan_gate_lock_for(self, strategy)
+        if lock.locked():
+            return False
+        async with lock:
+            if int(strategy.id) not in (getattr(self, "_contradiction_persist_pending", None) or {}):
+                return True
+            return await self._persist_contradiction_containment_locked(strategy)
 
     def _contradiction_blocks_booking(
         self, strategy: LiveStrategy, instrument: str, source: str,
@@ -27754,15 +27783,26 @@ class StrategyExecutor:
         native history can hold only the reversing leg, and the normal exit
         resolver would book that as the strategy's exit (wrong price, wrong P&L).
         Until the operator resolves it (``clear_orphan --strategy-id N
-        --confirm``), nothing is booked. Also refuses, conservatively, a
-        quarantined + recovery-suppressed seat whose restart hydration check has
-        not yet read its ledger marker. Logs and pages once per seat object.
-        Never raises."""
+        --confirm``), nothing is booked. Fails closed after a restart (Sol r5):
+        a quarantined + recovery-suppressed seat is refused until hydration has
+        read its ledger, and stays refused when it hydrated with an open row —
+        regardless of the row marker — until its gate is cleared (operator
+        ``clear_orphan`` or the existing gate-clear path). Logs and pages once
+        per seat object. Never raises."""
         try:
-            blocked = (getattr(strategy, "_broker_contradiction_unresolved", False) is True) or (
-                not (getattr(strategy, "_ledger_hydration_checked", False) is True)
-                and isinstance(getattr(strategy, "orphan_quarantined_at", None), datetime)
+            suppressed_quarantine = (
+                isinstance(getattr(strategy, "orphan_quarantined_at", None), datetime)
                 and getattr(strategy, "orphan_recovery_suppressed", False) is True
+            )
+            blocked = (getattr(strategy, "_broker_contradiction_unresolved", False) is True) or (
+                suppressed_quarantine
+                and (
+                    # restart hydration has not read the ledger yet, or
+                    not (getattr(strategy, "_ledger_hydration_checked", False) is True)
+                    # Sol r5: it hydrated suppressed-quarantined WITH an open row
+                    # (marker or not) — fail closed until the gate is cleared.
+                    or getattr(strategy, "_restart_booking_refusal", False) is True
+                )
             )
         except Exception:  # noqa: BLE001 — fail closed
             blocked = True
@@ -27939,6 +27979,13 @@ class StrategyExecutor:
                 continue  # changed during the read; re-check next cycle
             rows = by_sid.get(sid, [])
             instrument = s.live_instrument_id or s.instrument_id
+            if (
+                rows
+                and isinstance(getattr(s, "orphan_quarantined_at", None), datetime)
+                and getattr(s, "orphan_recovery_suppressed", False) is True
+            ):
+                # Sol r5: fail closed for booking regardless of the row marker.
+                s._restart_booking_refusal = True
             if any(r[2] == _CLOSE_REASON_BROKER_CONTRADICTION for r in rows):
                 # Sol r4: a restart must keep refusing ordinary exit booking.
                 s._broker_contradiction_unresolved = True

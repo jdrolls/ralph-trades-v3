@@ -105,6 +105,8 @@ class _DB:
         self.off_loop_ledger_reads = 0
         self.bounded_calls: list[dict] = []
         self.seat = {"orphan_quarantined_at": None, "orphan_recovery_suppressed": False}
+        self._txn = threading.local()
+        self.on_execute = None
 
     def __call__(self, **kwargs):
         if kwargs:
@@ -112,15 +114,25 @@ class _DB:
         return self
 
     def __enter__(self):
+        import copy
+        stack = self._txn.__dict__.setdefault("stack", [])
+        stack.append((copy.deepcopy(self.ledger_rows), dict(self.seat)))
         return self
 
-    def __exit__(self, *_):
+    def __exit__(self, exc_type, *_):
+        rows, seat = self._txn.stack.pop()
+        if exc_type is not None:          # rollback: nothing in the txn committed
+            self.ledger_rows[:] = rows
+            self.seat.clear()
+            self.seat.update(seat)
         return False
 
     def execute(self, statement, params=None):
         sql = " ".join(str(statement).split())
         params = dict(params or {})
         thread = threading.current_thread().name
+        if self.on_execute is not None:
+            self.on_execute(sql)
         self.executions.append((sql, params))
         if "live_strategy_id = ANY(:strategy_ids)" in sql and thread != "MainThread":
             self.off_loop_ledger_reads += 1
@@ -643,12 +655,12 @@ async def test_persist_failure_keeps_runtime_containment_and_queues_retry(monkey
     assert s.orphan_quarantined_at is not None and s.orphan_recovery_suppressed is True
     assert s.current_position == -1 and ex.closes == [] and ex.recoveries == []
     assert db.seat["orphan_quarantined_at"] is None
-    assert s.id in getattr(ex, "_orphan_gate_repersist", {}), "durable gate queued for retry"
+    assert s.id in getattr(ex, "_contradiction_persist_pending", {}), "durable gate queued for retry"
     # The existing sweep retry persists it once the DB recovers.
     db.fail_gate_write = False
     await ex._retry_orphan_gate_repersists()
     assert db.seat["orphan_quarantined_at"] is not None and db.seat["orphan_recovery_suppressed"] is True
-    assert s.id not in getattr(ex, "_orphan_gate_repersist", {})
+    assert s.id not in getattr(ex, "_contradiction_persist_pending", {})
 
 
 # ---------------------------------------------------------------------------
@@ -1026,3 +1038,131 @@ def test_clear_orphan_resolves_the_marked_row_without_strategy_pnl(monkeypatch):
 def datetime_now():
     from datetime import datetime
     return datetime.utcnow()
+
+
+# ---------------------------------------------------------------------------
+# Sol r5: gate + marker are one atomic write; restart fails closed for booking
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_sol_r5_marker_failure_rolls_back_the_gate_and_retries_both(monkeypatch):
+    """Probe 1: the marker UPDATE fails inside the combined transaction, so the
+    gate does not commit either (never a gate without its marker). In-memory
+    containment holds; the sweep retry later commits both together."""
+    s, db, trader, ex = _contain_long_reversed_to_short(monkeypatch)
+    db.fail_row_mark = True
+    for _ in range(2):
+        await ex._check_fills_crosstrade()
+        await _drain()
+    assert s.orphan_quarantined_at is not None and s.orphan_recovery_suppressed is True
+    assert s._broker_contradiction_unresolved is True
+    assert db.seat["orphan_quarantined_at"] is None, "gate rolled back with the failed marker"
+    assert db.ledger_rows[0].get("close_reason") is None
+    assert s.id in ex._contradiction_persist_pending
+    trader.reads = [[]]                                     # operator flattened meanwhile
+    await ex._check_fills_crosstrade()
+    await _drain()
+    assert ex.closes == [], "runtime containment still refuses booking"
+    db.fail_row_mark = False
+    await ex._retry_orphan_gate_repersists()                # the existing sweep hook
+    assert db.seat["orphan_quarantined_at"] is not None and db.seat["orphan_recovery_suppressed"] is True
+    assert db.ledger_rows[0]["close_reason"] == "unresolved_broker_contradiction"
+    assert s.id not in ex._contradiction_persist_pending
+
+
+@pytest.mark.asyncio
+async def test_sol_r5_cancel_after_the_gate_statement_still_commits_both_or_neither(monkeypatch):
+    """Probe 2: the polling task is cancelled right after the gate UPDATE runs.
+    The shielded offload waits for the worker, so the combined transaction
+    finishes and its outcome is recorded before the cancel propagates: gate and
+    marker are both committed, never just the gate."""
+    s, db, trader, ex = _contain_long_reversed_to_short(monkeypatch)
+    await ex._check_fills_crosstrade()                      # observation 1: held
+    await _drain()
+    loop = asyncio.get_running_loop()
+    holder: dict = {}
+
+    def _cancel_on_gate(sql):
+        if sql.startswith("UPDATE live_strategies") and "orphan_quarantined_at = COALESCE" in sql:
+            loop.call_soon_threadsafe(holder["task"].cancel)
+            time.sleep(0.05)                                # let the cancel land mid-transaction
+
+    db.on_execute = _cancel_on_gate
+    holder["task"] = asyncio.create_task(ex._check_fills_crosstrade())
+    with pytest.raises(asyncio.CancelledError):
+        await holder["task"]
+    db.on_execute = None
+    assert db.seat["orphan_quarantined_at"] is not None
+    assert db.ledger_rows[0]["close_reason"] == "unresolved_broker_contradiction"
+    assert s.id not in ex._contradiction_persist_pending
+    assert s._broker_contradiction_marked is True
+
+
+@pytest.mark.asyncio
+async def test_sol_r5_cancel_with_failed_marker_leaves_neither_and_stays_queued(monkeypatch):
+    s, db, trader, ex = _contain_long_reversed_to_short(monkeypatch)
+    await ex._check_fills_crosstrade()
+    await _drain()
+    db.fail_row_mark = True
+    loop = asyncio.get_running_loop()
+    holder: dict = {}
+
+    def _cancel_on_gate(sql):
+        if sql.startswith("UPDATE live_strategies") and "orphan_quarantined_at = COALESCE" in sql:
+            loop.call_soon_threadsafe(holder["task"].cancel)
+            time.sleep(0.05)
+
+    db.on_execute = _cancel_on_gate
+    holder["task"] = asyncio.create_task(ex._check_fills_crosstrade())
+    with pytest.raises(asyncio.CancelledError):
+        await holder["task"]
+    db.on_execute = None
+    assert db.seat["orphan_quarantined_at"] is None and db.ledger_rows[0].get("close_reason") is None
+    assert s.id in ex._contradiction_persist_pending
+    assert s._broker_contradiction_unresolved is True and s.orphan_recovery_suppressed is True
+
+
+@pytest.mark.asyncio
+async def test_sol_r5_restart_with_gate_but_no_marker_never_books_an_exit(monkeypatch):
+    """Probe 3: a restart lands between a committed gate and a missing marker
+    (e.g. state persisted by an older build). The seat hydrates quarantined +
+    suppressed with an open row and NO marker; the operator has flattened.
+    Booking stays refused before AND after hydration (realized_pnl would have
+    been -200 otherwise)."""
+    db = _DB(ledger_rows=[{"id": 1, "live_strategy_id": SID, "quantity": 1}])   # unmarked
+    db.seat.update(orphan_quarantined_at=datetime_now(), orphan_recovery_suppressed=True)
+    s = _strategy(position=1)
+    s.orphan_quarantined_at = db.seat["orphan_quarantined_at"]
+    s.orphan_recovery_suppressed = True
+    ex = _executor([s], _Trader([]), db, monkeypatch)
+    await ex._check_fills_crosstrade()                      # before hydration
+    await _drain()
+    for _ in range(2):
+        await ex._reconcile_positions()                     # hydrates, broker flat
+        await _drain()
+    for _ in range(3):
+        await ex._check_fills_crosstrade()
+        await _drain()
+    assert s._ledger_hydration_checked is True and s._restart_booking_refusal is True
+    assert ex.closes == [] and ex.saved == [] and s.current_position == 1
+
+
+@pytest.mark.asyncio
+async def test_sol_r5_gate_clear_lifts_the_restart_refusal(monkeypatch):
+    """Only the gate clear (operator clear_orphan + reload, or the existing
+    gate-clear path) lifts the fail-closed refusal: once the quarantine is
+    cleared, the ordinary exit path runs again."""
+    db = _DB(ledger_rows=[{"id": 1, "live_strategy_id": SID, "quantity": 1}])
+    s = _strategy(position=1)
+    s.orphan_quarantined_at = datetime_now()
+    s.orphan_recovery_suppressed = True
+    ex = _executor([s], _Trader([]), db, monkeypatch)
+    await ex._reconcile_positions()
+    await _drain()
+    assert ex.closes == []
+    s.orphan_quarantined_at = None                          # gate cleared
+    s.orphan_recovery_suppressed = False
+    await ex._check_fills_crosstrade()
+    await _drain()
+    assert len(ex.closes) == 1
