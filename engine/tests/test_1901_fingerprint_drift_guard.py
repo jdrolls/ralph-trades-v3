@@ -495,14 +495,14 @@ def test_waiver_with_order_effect_is_rejected(tmp_path):
     (tmp_path / "scripts").mkdir()
     (tmp_path / "pkg").mkdir()
     (tmp_path / "scripts" / "archetype_verify.py").write_text(AV_TEMPLATE.format(version="sizing/v1"))
-    (tmp_path / "pkg" / "mod.py").write_text(textwrap.dedent(\'\'\'
+    (tmp_path / "pkg" / "mod.py").write_text(textwrap.dedent('''
         class Exec:
             def _notify_and_pause(self, sid):
                 self._failure_pause_until[sid] = 1
 
             def send(self, sid):
                 self._notify_and_pause(sid)
-    \'\'\'))
+    '''))
     manifest = {
         "schema": guard.MANIFEST_SCHEMA,
         "excluded_from_execution_components": [],

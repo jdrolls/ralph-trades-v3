@@ -325,13 +325,137 @@ Each must be mapped in the **same component** or listed in `waived_dependencies`
 
 Each must be mapped, in any component, or listed in `waived_callees` with a reason. Mapping a callee makes it a source, so its own callees and dependencies are checked in turn: coverage is transitive. A waived callee stops the traversal. Functions defined inside a mapped function are already part of its hash.
 
-**Current mapping.** At this revision 255 symbols are mapped across the 7 components, and 43 callees are waived. Waivers fall into three groups:
+**Entry points.** The traversal is rooted at the functions in each component plus these explicit entry points:
 
-- **pure infrastructure:** DB sessions, the settings loader, notifications, audit and evidence persistence, canary and telemetry, logging helpers;
-- **copier/follower observation** (matrix CP-01 to CP-07);
-- **technical-fault containment** entered only on an identified fault: quarantine, SL-reject emergency flatten, naked-bracket response, failed-flatten reporting.
+- `StrategyExecutor.run`: the run loop. Every gate, flatten, reconcile, recovery and containment path it reaches is pulled in transitively.
+- `StrategyExecutor._live_only_entry_block`.
+- `RiskManager.__init__`, `can_trade`, `reset_daily`, `update_global_state`, `disable_strategy`, `enable_strategy`, `is_disabled`, and the `backtest_faithful` and `firm_floor_breaker_enabled` properties. These are every `risk.py` entry the executor reaches.
+- `SessionConfig.can_enter` and `is_active`.
+- The CrossTrade and Tradovate trader methods that send, cancel, flatten or read positions and orders, plus `CrossTradeClient.send_webhook`, `_request` and `_rate_limit`. All of these are called through injected objects the traversal cannot resolve.
+- `CopyEpisodeTracker._arm_halt` and `arm_rejected_entry_halt`, which are also reached through an object.
 
-Healthy-path admission gates, retry rules, flatten send and verify, and exit-price booking are all **mapped**.
+Function references count as callees, so `asyncio.to_thread(self._m, ...)`, `create_task` targets and callbacks are followed too.
+
+**Component assignment (no new components).** Adding a component would change every fingerprint target, so each newly mapped function goes into the closest existing component. A transitively discovered callee inherits the component of the function that reached it.
+
+| Code | Component |
+|---|---|
+| The run loop, risk entry points, entry gates, retry rules, fault containment (quarantine, emergency and SL-overlap flatten, naked-bracket response, orphan recovery, session flatten) and copier/follower handling | `executor_order_translation`: the decision to send, suppress or close an order |
+| Broker send, cancel, flatten and read methods | `crosstrade_route_protocol_order_type` |
+| Session and calendar functions | `timing_session` |
+
+Mapping a function anywhere is enough to cover a callee. A constant or setting must be mapped in the component of the function that reads it.
+
+At this revision 710 symbols are mapped:
+
+| Component | Mapped symbols |
+|---|---|
+| `executor_order_translation` | 560 |
+| `strategy_signal_adapter` | 39 |
+| `crosstrade_route_protocol_order_type` | 29 |
+| `bracket_sizing_quantity` | 7 |
+| `timing_session` | 39 |
+| `instrument_contract_mapping_roll` | 23 |
+| `fill_reconstruction_pnl_comparison` | 13 |
+
+**Waiver policy.** A callee may be waived only if it is pure infrastructure: DB persistence, logging, telemetry, notification or a settings read. **No containment or copier function is waived.** Anything that sends, cancels, flattens, suppresses, pauses, resizes or retries an order is mapped, even when it runs only on a fault: changing containment still changes execution.
+
+Each waiver needs proof in two parts:
+
+1. **A recorded reason.** The test requires one.
+2. **A mechanical audit, `waiver_order_effects`, run by `check`.** A waiver fails with `waiver_has_order_effect` if its body calls anything named like flatten, cancel, place_*, send_webhook, closeposition, quarantine, disable/enable_strategy, failure_pause, `_set_daily_loss_latch` or `_execute_*`. It also fails if the body assigns or mutates executor order and gate state: pending orders, failure pause, consecutive failures, position, quarantine, entry bar, entry counts, eval pending accounts, disabled strategies, DLL latches, flatten pending, live quantity or instrument, strategies, or daily or unrealized P&L.
+
+A symbol that is both mapped and waived also fails. All 68 current waivers pass the audit.
+
+<details>
+<summary>Waived callees and their proof (68)</summary>
+
+| Waived callee | Reason |
+|---|---|
+| `engine/src/config.py::get_settings` | settings loader; every ralph_* field it returns that a mapped function reads is guarded as a Settings.* dependency |
+| `engine/src/database/connection.py::get_async_db` | DB session/timeout infrastructure: opens connections, no order side effect |
+| `engine/src/database/connection.py::get_db` | DB session/timeout infrastructure: opens connections, no order side effect |
+| `engine/src/database/connection.py::get_db_bounded` | DB session/timeout infrastructure: opens connections, no order side effect |
+| `engine/src/live/_alert_dedup.py::acknowledge` | alert dedup/acknowledgement bookkeeping for notifications |
+| `engine/src/live/_alert_dedup.py::should_fire` | alert dedup/acknowledgement bookkeeping for notifications |
+| `engine/src/live/_flatten_recovery.py::format_recovery_exhausted_msg` | message formatting for notifications/logs; returns a string |
+| `engine/src/live/_flatten_recovery.py::format_recovery_success_msg` | message formatting for notifications/logs; returns a string |
+| `engine/src/live/_flatten_recovery.py::log_flatten_attempt` | logging helper; output only |
+| `engine/src/live/canary_signal_evidence.py::exercised_signal_context` | canary telemetry; observe-only |
+| `engine/src/live/copy_episode.py::notify_missed_roundtrip` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._log_copy_master_session_orphan` | logging helper; output only |
+| `engine/src/live/executor.py::StrategyExecutor._log_entry_gate_blocked` | logging helper; output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_auto_flatten` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_bar_export_failed` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_basis_drift_boundary` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_canonical_feed_transition` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_copy_episode_missed_roundtrip` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_copy_follower_alert` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_copy_leg_halt` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_critical_task_down` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_dark_recovery_failing` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_ensure_subscriptions_failing` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_exit_attribution_collision` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_feed_wide_reconnect` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_flatten_cross_close_blocked` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_flatten_deadline_missed` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_flatten_failure` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_follower_account_mismatch` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_follower_divergence` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_grandfather_race` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_ibkr_recovered` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_ibkr_stuck` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_instrument_dark` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_naked_bracket` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_post_session_flatten_stuck` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_reconcile_mismatch` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_recovered_seat_leftover` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_recovery_loop_stalled` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_recovery_suppressed` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_rejection_alert` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_sl_reject_flatten` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_stale_recovery_failing` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_stale_tick_suspect` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_suspect_fill_booked` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._notify_trade` | operator notification (Telegram + alert_fires audit); output only |
+| `engine/src/live/executor.py::StrategyExecutor._persist_runtime_acknowledgements` | DB persistence of operator acknowledgements |
+| `engine/src/live/executor.py::StrategyExecutor._record_containment` | DB audit persistence of a decision already taken by the mapped caller |
+| `engine/src/live/executor.py::StrategyExecutor._record_news_suppression` | DB audit persistence of a decision already taken by the mapped caller |
+| `engine/src/live/executor.py::StrategyExecutor._record_order` | DB audit persistence of a decision already taken by the mapped caller |
+| `engine/src/live/executor.py::StrategyExecutor._record_rejection_event` | DB audit persistence of a decision already taken by the mapped caller |
+| `engine/src/live/executor.py::StrategyExecutor._report_intraday_apex_telemetry` | diagnostic telemetry only since #2022 (matrix OB-02) |
+| `engine/src/live/executor.py::StrategyExecutor._save_strategy_state` | DB persistence of executor state already decided by the mapped caller |
+| `engine/src/live/executor.py::StrategyExecutor._schedule_candidate_evidence_write` | evidence capture; observe-only DB write |
+| `engine/src/live/executor.py::StrategyExecutor._send_telegram` | operator notification; output only |
+| `engine/src/live/executor.py::StrategyExecutor._shadow_execution_ledger` | #1660 shadow evidence ledger factory; observe-only |
+| `engine/src/live/executor.py::StrategyExecutor._should_log_intraday_apex_diagnostic` | alert/log throttling; decides only whether to emit a message |
+| `engine/src/live/executor.py::StrategyExecutor._should_log_intraday_apex_read_failure` | alert/log throttling; decides only whether to emit a message |
+| `engine/src/live/executor.py::StrategyExecutor._timing_finish` | loop timing telemetry |
+| `engine/src/live/executor.py::StrategyExecutor._timing_start` | loop timing telemetry |
+| `engine/src/live/executor.py::_format_copy_fill_divergence_alert` | message formatting for notifications/logs; returns a string |
+| `engine/src/live/executor.py::_format_naked_follower_alert` | message formatting for notifications/logs; returns a string |
+| `engine/src/live/executor.py::_should_alert_for_strategy` | alert/log throttling; decides only whether to emit a message |
+| `engine/src/live/executor.py::emit_canary_evaluation` | canary telemetry; observe-only |
+| `engine/src/live/executor.py::emit_canary_selfcheck` | canary telemetry; observe-only |
+| `engine/src/live/risk.py::RiskManager._throttled_log` | logging helper; output only |
+| `engine/src/live/risk.py::RiskManager._throttled_observation_log` | logging helper; output only |
+| `engine/src/live/signal_evidence.py::build_candidate_decision_evidence` | evidence capture; observe-only DB write |
+
+</details>
+
+### Matrix functions outside the guard
+
+`test_every_matrix_function_is_guarded_or_documented_out_of_scope` parses every row of sections 1-5. Each function named there must be mapped in the manifest or listed in this table with a justification. A second test fails if an entry here is actually mapped, so the table cannot go stale.
+
+| Function | Why it is outside the guard |
+|---|---|
+| `_clear_close_intent_if_no_open_ledger` | Dead code: no caller anywhere in `engine/src` (FL-16 uses the mapped `_clear_verified_close_intent_if_no_open_ledger` and `_release_unexecuted_close_intent`). If a caller is added, the callee closure maps it automatically |
+| `_copy_episode_entry_permitted` | Reached only from `_copy_episode_entry_block_reason`, which has no caller. Copy-episode halts are retired (CP-05). If a caller is added, the callee closure maps it automatically |
+| `scripts/copier_coverage_reconcile.py::_gate_evaluation` | Offline operator pre-deploy gate (DS-29), run by hand before a seat is enabled. Never imported by the executor |
+| `scripts/copier_coverage_reconcile.py::evaluate` | Offline hourly reconcile; pages only (CP-07). Never imported by the executor |
+| `scripts/copier_coverage_reconcile.py::main` | CLI entry of the same offline tool |
+| `scripts/contract_preflight.py::run_preflight` | Offline pre-open probe on `SimRalph-Test` (DS-28). Does not gate executor entries |
+| `live_strategy_entry_eligible` | PostgreSQL function (#1943 migration), not Python. Changes to it go through the migration review path |
 
 ### Workflow when the test fails
 
@@ -361,7 +485,7 @@ Changes to the following do **not** reset execution certification. Each is liste
 
 ### Un-bumped semantic drift found (finding F8, routed, not bumped here)
 
-`diff-since 91496a69` compares the commit that set every component to v1 (2026-07-16, #1105) against HEAD. It shows that **every component's implementing code changed without a version bump**: 28 mapped symbols changed and 131 were added (they did not exist then) across all 7 components. The changed symbols include the roll tables `_BIMONTHLY_MONTHS`, `_QUARTERLY` and `_MONTHLY_EARLY_ROLL_DAYS`.
+`diff-since 91496a69` compares the commit that set every component to v1 (2026-07-16, #1105) against HEAD. It shows that **every component's implementing code changed without a version bump**: 90 mapped symbols changed and 422 were added (they did not exist then) across all 7 components. The changed symbols include the roll tables `_BIMONTHLY_MONTHS`, `_QUARTERLY` and `_MONTHLY_EARLY_ROLL_DAYS`.
 
 Material examples:
 
@@ -428,18 +552,15 @@ The Test owner column names a file for every other row. Some executor tests skip
 
 **Unsanctioned (d) findings with no parity fixture.** F1 to F4 have unit tests for the gate itself, but no differential replay asserting backtest-versus-live behavior at those boundaries. These are candidates for the replay workstream.
 
-**Fingerprint granularity.** Several mapped functions mix admission gates with translation:
+**Fingerprint granularity.** The callee closure is rooted at `StrategyExecutor.run`, so almost any semantic edit to the executor trips the guard. That includes fault containment, copier handling and logging. Each such edit needs a component bump or an `--acknowledge-nonsemantic` record with a reason that is reviewed in the PR.
 
-- `_send_order_now` and `generate_signal`;
-- `load_strategies`, which contains mini-contract scaling inline.
+This is intentional: a change to execution cannot pass silently. The cost is more acknowledgments on non-semantic edits. Extracting order translation into small functions would let `executor_order_translation` be split more precisely in a future schema, but adding a component changes every fingerprint target, so it is not done here.
 
-Because callee coverage is transitive, the admission-gate helpers these functions call (DLL latch and stale mark, news lockout, authorization, dispatcher lease) are also mapped into `executor_order_translation`. Edits to any of them trip the guard and need a bump or an `--acknowledge-nonsemantic` record. Extracting the translation code into small functions would make the mapping more precise.
-
-**Calls that cannot be resolved statically.** Callee coverage follows only calls that resolve to a known in-repo function. At this revision the mapped functions contain about 1,180 non-builtin call sites the guard cannot resolve. They fall into these groups:
+**Calls that cannot be resolved statically.** Callee coverage follows only calls that resolve to a known in-repo function. At this revision the mapped functions contain about 3,900 non-builtin call sites the guard cannot resolve. They fall into these groups:
 
 | Group | Examples | How it is covered instead |
 |---|---|---|
-| Logger | `log.*` (~205) | Logging calls are hashed in the calling function |
+| Logger | `log.*` (~860) | Logging calls are hashed in the calling function |
 | Standard library and third-party | `datetime`, `pd`, `np`, `asyncio`, `math`, `time`, `ZoneInfo`, SQLAlchemy `text` / `db.execute` | Not repo code; dependency upgrades are outside the fingerprint |
 | Methods on injected collaborators | `self.ct_trader.{place_bracket, place_limit_bracket, place_order, flatten_position}` | The CrossTrade order and flatten methods, and `CrossTradeClient.send_webhook`, are mapped explicitly in `crosstrade_route_protocol_order_type` |
 | Unmapped broker methods | `self.ct_trader.get_{positions, orders, executions}` (broker reads), `self.trader.*` and `self.contracts.*` (Tradovate fallback), `self.md_feed.{get_bars, is_ready}` (IBKR feed), `self.client.send_webhook` | Not mapped |

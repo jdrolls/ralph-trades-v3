@@ -344,6 +344,30 @@ def discover_callees(root: Path, path: str, symbol: str, cache: dict) -> tuple:
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n is not node
     }
     resolved, unresolved = set(), []
+    # Function *references* (callbacks, asyncio.to_thread(self._m, ...),
+    # create_task targets, run_in_executor) are callees too.
+    call_funcs = {id(s.func) for s in ast.walk(node) if isinstance(s, ast.Call)}
+    for sub in ast.walk(node):
+        if id(sub) in call_funcs:
+            continue
+        if (
+            isinstance(sub, ast.Attribute)
+            and isinstance(sub.ctx, ast.Load)
+            and isinstance(sub.value, ast.Name)
+            and owner_name
+            and sub.value.id in ("self", "cls", owner_name)
+            and sub.attr in owner_methods
+        ):
+            resolved.add(f"{path}::{owner_name}.{sub.attr}")
+        elif isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id not in nested_defs:
+            if sub.id in module_funcs:
+                resolved.add(f"{path}::{sub.id}")
+            elif sub.id in imports:
+                target, orig = imports[sub.id]
+                if target not in target_funcs:
+                    target_funcs[target] = _defined_functions(_parse(_read(root, target, cache)).body)
+                if orig in target_funcs[target]:
+                    resolved.add(f"{target}::{orig}")
     for sub in ast.walk(node):
         if not isinstance(sub, ast.Call):
             continue
