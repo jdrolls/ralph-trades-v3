@@ -565,6 +565,28 @@ class Settings(BaseSettings):
         finite value is clamped to ``COPY_EPISODE_SECONDS_MAX``."""
         return bounded_copy_episode_seconds(value, _COPY_EPISODE_SECONDS_DEFAULTS[info.field_name])
 
+    # #2122: post-entry copy-follower fill divergence (alert-only, never gates a
+    # trade). WARNING when |master fill - follower fill| exceeds this many ticks;
+    # CRITICAL when the ADVERSE gap reaches this fraction of the dispatched
+    # sl_ticks (the copied stop is likely at/through the follower's market).
+    ralph_copy_fill_divergence_warn_ticks: float = Field(default=20.0)
+    ralph_copy_fill_divergence_critical_sl_fraction: float = Field(default=0.5)
+
+    @field_validator(
+        "ralph_copy_fill_divergence_warn_ticks",
+        "ralph_copy_fill_divergence_critical_sl_fraction",
+        mode="before",
+    )
+    @classmethod
+    def _copy_fill_divergence_bounded(cls, value, info):
+        """#2122: same #2141 precedent — a bad env value never stops Settings
+        construction; garbage/non-finite/negative falls back to the default."""
+        default = {
+            "ralph_copy_fill_divergence_warn_ticks": 20.0,
+            "ralph_copy_fill_divergence_critical_sl_fraction": 0.5,
+        }[info.field_name]
+        return bounded_copy_episode_seconds(value, default)
+
     # #575: Auto-flatten a naked position when a bracket entry FILLS but the
     # protective TP/SL never become trackable Working orders (CrossTrade
     # returned success but a 3x500ms CT REST poll found no matching orders).

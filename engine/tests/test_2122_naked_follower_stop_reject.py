@@ -1,0 +1,572 @@
+"""#2122: page on a NAKED copy follower + detect sim-master fill divergence.
+
+Incident shape (2026-10-08, NG NOV26): copy masters SimCT-Apex-4 /
+SimCT-Bulenox-4 filled long at 3.261 on stale sim data while the real followers
+APEX2573690000066 / BX103090-11 filled at 3.119 — 142 ticks lower at NG's
+0.001 tick, more than the 106-tick SL. The copied stop at 3.155 sat ABOVE the
+follower market, both brokers rejected it (one order named ``External``, no
+``native_reason``), and the followers sat long with no stop for ~28 minutes.
+Nothing paged.
+
+These tests pin:
+  * the pure divergence math / classification,
+  * the bounded follower-state lookup (root equality, no order-name filter,
+    forward-only, statement timeout),
+  * the per-follower watcher's decisions (naked page needs a follower fill;
+    divergence alert levels; entry_suspect mark; dedup; never raises),
+  * the dispatch spawn (one watcher per follower, crosstrade only).
+
+A disposable-Postgres variant runs the real SQL when
+``RALPH_2122_TEST_DATABASE_URL`` points at a local throwaway database.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+pytest.importorskip("ib_async")
+
+import src.live.executor as executor_mod  # noqa: E402
+from src.live.executor import (  # noqa: E402
+    StrategyExecutor,
+    _classify_copy_fill_divergence,
+    _copy_fill_gap_ticks,
+    _format_copy_fill_divergence_alert,
+    _format_naked_follower_alert,
+)
+
+SINCE = datetime(2026, 10, 8, 16, 19, 15)  # naive UTC, pre-send clock
+MASTER_OPENED = datetime(2026, 10, 8, 16, 19, 16)
+FOLLOWER = "BX103090-11"
+
+
+def _strategy(**overrides) -> SimpleNamespace:
+    base = dict(
+        id=1326,
+        winner_name="NG long",
+        strategy_type_id="donchian",
+        instrument_id="NG.v.0",
+        live_instrument_id=None,
+        broker_account_name="SimCT-Bulenox-4",
+        follower_accounts=[FOLLOWER],
+        tick_size=0.001,
+        parameters={"sl_ticks": 106, "tp_ticks": 200},
+        current_position=1,
+    )
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+def _ng_state(*, fill=True, reject=True, master=True, follower_price=3.119):
+    return {
+        "follower_fill": (
+            {
+                "price": follower_price,
+                "quantity": 2,
+                "nt_time": datetime(2026, 10, 8, 16, 19, 17, tzinfo=timezone.utc),
+                "order_id": "f-1",
+                "instrument": "NG NOV26",
+            }
+            if fill
+            else None
+        ),
+        "rejected_stop": (
+            {
+                "order_id": "f-stop-1",
+                "order_action": "Sell",
+                "order_type": "StopMarket",
+                "order_name": "External",
+                "stop_price": 3.155,
+                "nt_time": datetime(2026, 10, 8, 16, 19, 18, tzinfo=timezone.utc),
+                "native_reason": None,
+                "instrument": "NG NOV26",
+            }
+            if reject
+            else None
+        ),
+        "master_position": (
+            {"id": 22595, "avg_entry_price": 3.261, "opened_at": MASTER_OPENED}
+            if master
+            else None
+        ),
+    }
+
+
+def _executor(states, *, warn_ticks=20.0, crit_frac=0.5) -> StrategyExecutor:
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    ex.broker = "crosstrade"
+    ex._strategy_names = {"donchian": "Donchian"}
+    seq = list(states)
+
+    def _lookup(*_args, **_kwargs):
+        item = seq.pop(0) if len(seq) > 1 else seq[0]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    ex._lookup_copy_follower_state = MagicMock(side_effect=_lookup)
+    ex._notify_copy_follower_alert = AsyncMock(return_value=True)
+    ex._mark_position_suspect = MagicMock(return_value=None)
+    ex._copy_follower_settings = MagicMock(return_value=(warn_ticks, crit_frac))
+    return ex
+
+
+@pytest.fixture(autouse=True)
+def _fast_poll(monkeypatch):
+    monkeypatch.setattr(executor_mod, "_COPY_FOLLOWER_WATCH_POLL_INTERVAL_S", 0.001)
+    monkeypatch.setattr(executor_mod, "_COPY_FOLLOWER_WATCH_WINDOW_S", 0.01)
+
+
+async def _run(ex, strategy=None, sl_ticks=106, action="Buy"):
+    await StrategyExecutor._watch_copy_follower_protection(
+        ex, strategy or _strategy(), "NG.v.0", action, SINCE, FOLLOWER, "4242", sl_ticks,
+    )
+
+
+def _alerts(ex):
+    return [c.args for c in ex._notify_copy_follower_alert.await_args_list]
+
+
+# ---------------------------------------------------------------------------
+# Pure math
+# ---------------------------------------------------------------------------
+
+
+def test_gap_ticks_reproduces_the_ng_incident():
+    abs_ticks, adverse = _copy_fill_gap_ticks(3.261, 3.119, "Buy", 0.001)
+    assert abs_ticks == pytest.approx(142.0)
+    assert adverse == pytest.approx(142.0)
+
+
+def test_gap_ticks_sign_follows_the_stop_side():
+    # Short: follower filled HIGHER than master => copied stop closer to market.
+    abs_ticks, adverse = _copy_fill_gap_ticks(100.0, 100.5, "Sell", 0.25)
+    assert (abs_ticks, adverse) == (pytest.approx(2.0), pytest.approx(2.0))
+    # Long, follower filled HIGHER (favourable for the stop): adverse negative.
+    abs_ticks, adverse = _copy_fill_gap_ticks(100.0, 100.5, "Buy", 0.25)
+    assert (abs_ticks, adverse) == (pytest.approx(2.0), pytest.approx(-2.0))
+
+
+@pytest.mark.parametrize("bad", [(0.0, 3.1, "Buy", 0.001), (3.2, None, "Buy", 0.001),
+                                 (3.2, 3.1, "Buy", 0.0), (3.2, 3.1, "Flat", 0.001),
+                                 (float("nan"), 3.1, "Buy", 0.001)])
+def test_gap_ticks_rejects_unusable_inputs(bad):
+    assert _copy_fill_gap_ticks(*bad) is None
+
+
+@pytest.mark.parametrize(
+    "abs_ticks,adverse,sl,expected",
+    [
+        (142, 142, 106, "critical"),   # NG incident: stop is through the market
+        (60, 60, 106, "critical"),     # >= 50% of SL
+        (30, -30, 106, "warning"),     # big gap, but favourable to the stop
+        (25, 25, 106, "warning"),      # past warn, under half the SL
+        (5, 5, 106, None),             # ordinary slippage
+        (20, 20, 106, None),           # threshold is strictly greater-than
+        (30, 30, 0, "warning"),        # no SL dispatched -> no critical rule
+        (3, 3, 4, None),               # tiny absolute gap never pages critical
+    ],
+)
+def test_classify_divergence(abs_ticks, adverse, sl, expected):
+    assert _classify_copy_fill_divergence(abs_ticks, adverse, sl, 20.0, 0.5) == expected
+
+
+def test_naked_message_names_everything_the_operator_needs():
+    msg = _format_naked_follower_alert(
+        follower_account=FOLLOWER, master_account="SimCT-Bulenox-4", strategy_id=1326,
+        strategy_name="Donchian", instrument="NG.v.0", action="Buy",
+        follower_fill=3.119, master_fill=3.261, stop_price=3.155, reason=None,
+        order_name="External", tick_size=0.001,
+    )
+    for needle in (FOLLOWER, "SimCT-Bulenox-4", "1326", "NG.v.0", "3.119", "3.261",
+                   "3.155", "NAKED", "flatten manually", "142"):
+        assert needle in msg, needle
+    assert "no reason text" in msg
+
+
+def test_divergence_message_escapes_html():
+    msg = _format_copy_fill_divergence_alert(
+        level="warning", follower_account="<x>", master_account="SimCT-A",
+        strategy_id=1, strategy_name="S", instrument="ES.v.0", action="Buy",
+        follower_fill=5000.0, master_fill=5006.0, abs_ticks=24.0, adverse_ticks=24.0,
+        sl_ticks=100,
+    )
+    assert "&lt;x&gt;" in msg and "<x>" not in msg
+
+
+# ---------------------------------------------------------------------------
+# Watcher decisions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_ng_incident_pages_naked_follower_and_critical_divergence():
+    ex = _executor([_ng_state()])
+    await _run(ex)
+
+    alerts = _alerts(ex)
+    types = {a[1] for a in alerts}
+    assert types == {"copy_follower_naked", "copy_fill_divergence"}
+    naked = next(a for a in alerts if a[1] == "copy_follower_naked")
+    assert naked[3] == executor_mod.SEVERITY_CRITICAL
+    assert naked[2] == f"1326:{FOLLOWER}:4242"   # dedup subject = (seat, follower, position)
+    assert "NAKED" in naked[4] and "3.155" in naked[4]
+    div = next(a for a in alerts if a[1] == "copy_fill_divergence")
+    assert div[3] == executor_mod.SEVERITY_CRITICAL
+    assert "142" in div[4]
+    ex._mark_position_suspect.assert_called_once_with(1326, 22595)
+
+
+@pytest.mark.asyncio
+async def test_reject_without_follower_fill_does_not_page():
+    ex = _executor([_ng_state(fill=False)])
+    await _run(ex)
+    assert _alerts(ex) == []
+    ex._mark_position_suspect.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_lookup_returning_no_reject_for_other_root_does_not_page_naked():
+    # The root filter lives in SQL (pinned below); a reject on another root
+    # therefore never surfaces here, leaving only the divergence evaluation.
+    ex = _executor([_ng_state(reject=False, follower_price=3.258)])
+    await _run(ex)
+    assert _alerts(ex) == []   # 3-tick gap: nothing to say
+
+
+@pytest.mark.asyncio
+async def test_small_gap_with_no_reject_is_silent_and_unmarked():
+    ex = _executor([_ng_state(reject=False, follower_price=3.255)])
+    await _run(ex)
+    assert _alerts(ex) == []
+    ex._mark_position_suspect.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_warning_divergence_marks_suspect_without_naked_page():
+    ex = _executor([_ng_state(reject=False, follower_price=3.236)])  # 25 ticks
+    await _run(ex)
+    alerts = _alerts(ex)
+    assert [a[1] for a in alerts] == ["copy_fill_divergence"]
+    assert alerts[0][3] == executor_mod.SEVERITY_WARNING
+    ex._mark_position_suspect.assert_called_once_with(1326, 22595)
+
+
+@pytest.mark.asyncio
+async def test_follower_fill_outside_pairing_window_skips_divergence():
+    state = _ng_state(reject=False)
+    state["master_position"]["opened_at"] = MASTER_OPENED + timedelta(seconds=30)
+    ex = _executor([state])
+    await _run(ex)
+    assert _alerts(ex) == []
+
+
+@pytest.mark.asyncio
+async def test_naked_page_fires_before_master_booking_and_divergence_follows():
+    first = _ng_state(master=False)
+    ex = _executor([first, _ng_state()])
+    await _run(ex)
+    alerts = _alerts(ex)
+    assert [a[1] for a in alerts] == ["copy_follower_naked", "copy_fill_divergence"]
+    assert "not yet booked" in alerts[0][4]
+
+
+@pytest.mark.asyncio
+async def test_each_alert_fires_once_per_watcher():
+    ex = _executor([_ng_state(), _ng_state(), _ng_state()])
+    await _run(ex)
+    assert sorted(a[1] for a in _alerts(ex)) == ["copy_fill_divergence", "copy_follower_naked"]
+
+
+@pytest.mark.asyncio
+async def test_lookup_errors_never_escape_and_warn_once(caplog):
+    ex = _executor([RuntimeError("db down")])
+    with caplog.at_level(logging.WARNING, logger="src.live.executor"):
+        await _run(ex)
+    assert _alerts(ex) == []
+    assert caplog.text.count("copy_follower_watch_lookup_error") == 1
+
+
+@pytest.mark.asyncio
+async def test_notify_failure_never_escapes(caplog):
+    ex = _executor([_ng_state()])
+    ex._notify_copy_follower_alert = AsyncMock(side_effect=RuntimeError("boom"))
+    with caplog.at_level(logging.WARNING, logger="src.live.executor"):
+        await _run(ex)   # must not raise
+    assert "copy_follower_watch_error" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Alert transport: dedup + gate + record_fire
+# ---------------------------------------------------------------------------
+
+
+def _alert_executor():
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    ex._send_telegram = AsyncMock(return_value=True)
+    return ex
+
+
+@pytest.mark.asyncio
+async def test_alert_sends_and_records_once(monkeypatch):
+    fires = []
+    monkeypatch.setattr(executor_mod, "record_fire", lambda *a, **k: fires.append((a, k)))
+    monkeypatch.setattr(executor_mod, "suppress_if_gated", lambda *a, **k: False)
+    import src.live._alert_dedup as dedup
+    monkeypatch.setattr(dedup, "should_fire", AsyncMock(return_value=True))
+    ex = _alert_executor()
+
+    ok = await StrategyExecutor._notify_copy_follower_alert(
+        ex, _strategy(), "copy_follower_naked", "1326:BX:4242",
+        executor_mod.SEVERITY_CRITICAL, "msg",
+    )
+
+    assert ok is True
+    ex._send_telegram.assert_awaited_once_with("msg", severity=executor_mod.SEVERITY_CRITICAL)
+    assert len(fires) == 1
+    assert fires[0][1]["delivery_action"] == executor_mod.ACTION_IMMEDIATE
+    assert fires[0][1]["delivered"] is True
+
+
+@pytest.mark.asyncio
+async def test_alert_dedup_suppresses_and_records_drop(monkeypatch):
+    fires = []
+    monkeypatch.setattr(executor_mod, "record_fire", lambda *a, **k: fires.append((a, k)))
+    import src.live._alert_dedup as dedup
+    should = AsyncMock(return_value=False)
+    monkeypatch.setattr(dedup, "should_fire", should)
+    ex = _alert_executor()
+
+    ok = await StrategyExecutor._notify_copy_follower_alert(
+        ex, _strategy(), "copy_follower_naked", "1326:BX:4242",
+        executor_mod.SEVERITY_CRITICAL, "msg",
+    )
+
+    assert ok is False
+    ex._send_telegram.assert_not_awaited()
+    assert should.await_args.args[:2] == ("copy_follower_naked", "1326:BX:4242")
+    assert fires[0][1]["delivery_action"] == executor_mod.ACTION_DROP
+
+
+@pytest.mark.asyncio
+async def test_alert_respects_telegram_mode_gate(monkeypatch):
+    monkeypatch.setattr(executor_mod, "record_fire", lambda *a, **k: None)
+    monkeypatch.setattr(executor_mod, "suppress_if_gated", lambda *a, **k: True)
+    import src.live._alert_dedup as dedup
+    monkeypatch.setattr(dedup, "should_fire", AsyncMock(return_value=True))
+    ex = _alert_executor()
+    ok = await StrategyExecutor._notify_copy_follower_alert(
+        ex, _strategy(), "copy_follower_naked", "s", executor_mod.SEVERITY_CRITICAL, "msg",
+    )
+    assert ok is False
+    ex._send_telegram.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_forward_test_seat_never_pages(monkeypatch):
+    fires = []
+    monkeypatch.setattr(executor_mod, "record_fire", lambda *a, **k: fires.append(k))
+    ex = _alert_executor()
+    ok = await StrategyExecutor._notify_copy_follower_alert(
+        ex, _strategy(broker_account_name="SimRalph-12"), "copy_follower_naked", "s",
+        executor_mod.SEVERITY_CRITICAL, "msg",
+    )
+    assert ok is False
+    ex._send_telegram.assert_not_awaited()
+    assert fires and fires[0]["delivered"] is False
+
+
+# ---------------------------------------------------------------------------
+# Lookup SQL shape (fake DB)
+# ---------------------------------------------------------------------------
+
+
+class _FakeResult:
+    def __init__(self, row):
+        self._row = row
+
+    def fetchone(self):
+        return self._row
+
+
+class _FakeDB:
+    def __init__(self, rows):
+        self.rows = list(rows)
+        self.calls: list[tuple[str, dict]] = []
+
+    def execute(self, stmt, params=None):
+        sql = str(stmt)
+        self.calls.append((sql, params or {}))
+        if "statement_timeout" in sql:
+            return _FakeResult(None)
+        return _FakeResult(self.rows.pop(0) if self.rows else None)
+
+
+def _fake_get_db(db):
+    @contextmanager
+    def _cm():
+        yield db
+    return _cm()
+
+
+def test_lookup_sql_matches_root_account_and_any_order_name(monkeypatch):
+    fill = SimpleNamespace(price=3.119, quantity=2, nt_time=SINCE, order_id="f-1",
+                           instrument="NG NOV26")
+    reject = SimpleNamespace(order_id="s-1", order_action="Sell", order_type="StopMarket",
+                             order_name="External", stop_price=3.155, nt_time=SINCE,
+                             native_reason=None, instrument="NG NOV26")
+    master = SimpleNamespace(id=22595, avg_entry_price=3.261, opened_at=MASTER_OPENED)
+    db = _FakeDB([fill, reject, master])
+    monkeypatch.setattr(executor_mod, "get_db", lambda: _fake_get_db(db))
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+
+    state = StrategyExecutor._lookup_copy_follower_state(
+        ex, FOLLOWER, "NG", "Buy", SINCE, 1326,
+    )
+
+    assert state["follower_fill"]["price"] == pytest.approx(3.119)
+    assert state["rejected_stop"]["order_name"] == "External"
+    assert state["rejected_stop"]["native_reason"] is None
+    assert state["master_position"]["id"] == 22595
+    sqls = [c for c in db.calls if "statement_timeout" not in c[0]]
+    assert any("statement_timeout" in c[0] for c in db.calls)
+    fill_sql, fill_params = sqls[0]
+    assert "FROM nt_executions" in fill_sql
+    assert "split_part(instrument, ' ', 1) = :root" in fill_sql
+    assert fill_params["root"] == "NG" and fill_params["side"] == "Long"
+    assert fill_params["account"] == FOLLOWER
+    assert fill_params["since_ts"].tzinfo is not None
+    reject_sql, reject_params = sqls[1]
+    assert "FROM nt_order_events" in reject_sql
+    assert "order_name" not in reject_sql.split("WHERE", 1)[1]
+    assert "split_part(instrument, ' ', 1) = :root" in reject_sql
+    assert reject_params["action"] == "Buy"
+    master_sql, master_params = sqls[2]
+    assert "FROM live_positions" in master_sql and "closed_at IS NULL" in master_sql
+    assert master_params["sid"] == 1326
+    assert master_params["since_naive"].tzinfo is None
+
+
+def test_lookup_without_fill_skips_dependent_reads(monkeypatch):
+    db = _FakeDB([None])
+    monkeypatch.setattr(executor_mod, "get_db", lambda: _fake_get_db(db))
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    state = StrategyExecutor._lookup_copy_follower_state(ex, FOLLOWER, "NG", "Buy", SINCE, 1326)
+    assert state == {"follower_fill": None, "rejected_stop": None, "master_position": None}
+    assert len([c for c in db.calls if "statement_timeout" not in c[0]]) == 1
+
+
+def test_lookup_rejects_bad_inputs(monkeypatch):
+    monkeypatch.setattr(executor_mod, "get_db", MagicMock(side_effect=AssertionError("no db")))
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    empty = {"follower_fill": None, "rejected_stop": None, "master_position": None}
+    assert StrategyExecutor._lookup_copy_follower_state(ex, "", "NG", "Buy", SINCE, 1) == empty
+    assert StrategyExecutor._lookup_copy_follower_state(ex, FOLLOWER, "NG", "Hold", SINCE, 1) == empty
+
+
+# ---------------------------------------------------------------------------
+# Dispatch spawn
+# ---------------------------------------------------------------------------
+
+
+def test_spawn_creates_one_watcher_per_follower():
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    seen = []
+
+    async def _fake_watch(*args):
+        seen.append(args)
+
+    ex._watch_copy_follower_protection = _fake_watch
+
+    async def _go():
+        StrategyExecutor._spawn_copy_follower_watchers(
+            ex, _strategy(follower_accounts=["A", " ", None, "B"]), "NG.v.0", "Buy",
+            SINCE, "4242", 106,
+        )
+        await asyncio.gather(*list(ex._copy_follower_watchers))
+
+    asyncio.run(_go())
+    assert [a[4] for a in seen] == ["A", "B"]
+    assert all(a[6] == 106 for a in seen)
+
+
+def test_spawn_is_noop_without_followers():
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    ex._watch_copy_follower_protection = MagicMock()
+    StrategyExecutor._spawn_copy_follower_watchers(
+        ex, _strategy(follower_accounts=[]), "NG.v.0", "Buy", SINCE, "1", 106,
+    )
+    ex._watch_copy_follower_protection.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Real SQL against a disposable Postgres (opt-in)
+# ---------------------------------------------------------------------------
+
+PG_URL = os.environ.get("RALPH_2122_TEST_DATABASE_URL")
+
+
+@pytest.mark.skipif(not PG_URL, reason="explicit disposable Postgres URL required")
+def test_real_sql_ng_incident_shape(monkeypatch):
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.orm import Session
+
+    url = make_url(PG_URL)
+    assert url.host in {"127.0.0.1", "localhost", None} and url.database == "ralph_2122_test"
+    engine = create_engine(url)
+    with engine.begin() as conn:
+        conn.execute(text("""
+            DROP TABLE IF EXISTS nt_executions, nt_order_events, live_positions;
+            CREATE TABLE nt_executions(id serial primary key, account text, instrument text,
+              side text, price numeric, quantity int, nt_time timestamptz, order_id text);
+            CREATE TABLE nt_order_events(id bigserial primary key, account varchar,
+              instrument varchar, order_id varchar, order_action varchar, order_type varchar,
+              order_state varchar, order_name varchar, stop_price double precision,
+              nt_time timestamptz, native_reason text);
+            CREATE TABLE live_positions(id int primary key, live_strategy_id int,
+              avg_entry_price numeric, opened_at timestamp, closed_at timestamp);
+        """))
+        conn.execute(text("""
+            INSERT INTO nt_executions(account, instrument, side, price, quantity, nt_time, order_id) VALUES
+              ('BX103090-11', 'NG NOV26', 'Long', 3.119, 2, '2026-10-08 16:19:17+00', 'f-1'),
+              -- Rithmic replay of an OLD fill: before the window, must not match.
+              ('BX103090-11', 'NG NOV26', 'Long', 2.900, 1, '2026-10-08 14:00:00+00', 'old'),
+              ('BX103090-11', 'NGX NOV26', 'Long', 9.999, 1, '2026-10-08 16:19:16+00', 'other-root');
+            INSERT INTO nt_order_events(account, instrument, order_id, order_action, order_type,
+              order_state, order_name, stop_price, nt_time, native_reason) VALUES
+              ('BX103090-11', 'NG NOV26', 's-1', 'Sell', 'StopMarket', 'Rejected', 'External',
+               3.155, '2026-10-08 16:19:18+00', NULL),
+              ('BX103090-11', 'NGX NOV26', 's-2', 'Sell', 'StopMarket', 'Rejected', 'Stop1',
+               1.0, '2026-10-08 16:19:17+00', NULL);
+            INSERT INTO live_positions VALUES
+              (22595, 1326, 3.261, '2026-10-08 16:19:16', NULL),
+              (22000, 1326, 3.000, '2026-10-08 10:00:00', NULL);
+        """))
+
+    @contextmanager
+    def _db():
+        with Session(engine) as s:
+            yield s
+            s.commit()
+
+    monkeypatch.setattr(executor_mod, "get_db", _db)
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    state = StrategyExecutor._lookup_copy_follower_state(ex, "bx103090-11", "NG", "Buy", SINCE, 1326)
+    assert float(state["follower_fill"]["price"]) == pytest.approx(3.119)
+    assert state["rejected_stop"]["order_id"] == "s-1"
+    assert state["rejected_stop"]["order_name"] == "External"
+    assert state["master_position"]["id"] == 22595
+
+    other = StrategyExecutor._lookup_copy_follower_state(ex, "APEX-OTHER", "NG", "Buy", SINCE, 1326)
+    assert other["follower_fill"] is None and other["rejected_stop"] is None
+    short = StrategyExecutor._lookup_copy_follower_state(ex, "BX103090-11", "NG", "Sell", SINCE, 1326)
+    assert short["follower_fill"] is None
+    engine.dispose()
