@@ -386,7 +386,9 @@ def _dll_parse_nt_marks(rows, now_utc: datetime, max_age_s: float) -> dict:
     A quote counts only when ``received_at`` AND both ``bid_utc``/``ask_utc`` are
     within ``max_age_s`` of ``now_utc`` (and not more than 60s in the future),
     both sides are finite and > 0, and the instrument canonicalizes to an exact
-    ``ROOT MM-YY`` contract. Malformed rows are skipped, never raised.
+    ``ROOT MM-YY`` contract. A crossed quote (bid > ask) or an explicit
+    ``quote_snapshot_ok`` other than True is rejected. Malformed rows are
+    skipped, never raised.
     """
     from src.live.stale_tick_detector import canonical_nt_contract
 
@@ -418,6 +420,9 @@ def _dll_parse_nt_marks(rows, now_utc: datetime, max_age_s: float) -> dict:
                 raw = json.loads(raw)
             if not isinstance(raw, dict):
                 continue
+            # An exporter that says its quote snapshot failed proves nothing.
+            if "quote_snapshot_ok" in raw and raw.get("quote_snapshot_ok") is not True:
+                continue
             if not (
                 _fresh(_dll_parse_utc(getattr(row, "received_at", None)))
                 and _fresh(_dll_parse_utc(raw.get("bid_utc")))
@@ -425,8 +430,8 @@ def _dll_parse_nt_marks(rows, now_utc: datetime, max_age_s: float) -> dict:
             ):
                 continue
             bid, ask = _px(raw.get("bid")), _px(raw.get("ask"))
-            if bid is None or ask is None:
-                continue
+            if bid is None or ask is None or bid > ask:
+                continue  # missing, non-positive, or crossed (invalid) quote
             marks[contract] = (bid, ask)
         except Exception:  # noqa: BLE001 — bad telemetry proves nothing; skip it
             continue
@@ -15912,13 +15917,23 @@ class StrategyExecutor:
         IBKR bar that recomputes the same close, or an empty feed falling back
         to the persisted IBKR-only mark cannot lift it. Only a FRESH IBKR bar
         (cleared in the price loop) or the position closing (pruned) resets it.
-        In-memory only. Never raises.
+        With no in-memory entry (first stale tick, or after a restart) the
+        ratchet is seeded from the persisted ``pos.unrealized_pnl``, which holds
+        the last fresh-bar mark or a previously persisted effective mark — so a
+        restart cannot improve the mark either. Never raises.
         """
         ratchet = self._dll_attr("_dll_mark_effective", dict)
         for strategy, pos, value in entries:
             try:
                 current = nt_applied.get(pos.id, value)
                 prior = ratchet.get(pos.id)
+                if prior is None:
+                    try:
+                        persisted = float(pos.unrealized_pnl)
+                    except (TypeError, ValueError):
+                        persisted = None
+                    if persisted is not None and math.isfinite(persisted):
+                        prior = persisted
                 if prior is not None and prior < current:
                     strategy.unrealized_pnl += prior - current
                     current = prior
@@ -21883,6 +21898,28 @@ class StrategyExecutor:
                 """)
             ).fetchall()
 
+    def _persist_dll_effective_marks(self, writes: list) -> None:
+        """#2151: thread-bound persist of LOWER stale effective marks.
+
+        Writes ``unrealized_pnl`` only (``current_price`` stays the last IBKR
+        close) so a restart re-hydrates the ratchet from the worse value. Same
+        ``closed_at IS NULL`` guard as ``_batch_update_position_marks``.
+        """
+        from sqlalchemy import text
+
+        if not writes:
+            return
+        with get_db_bounded() as db:
+            for pos_id, unrealized_pnl in writes:
+                db.execute(
+                    text("""
+                        UPDATE live_positions
+                        SET unrealized_pnl = :upnl
+                        WHERE id = :id AND closed_at IS NULL
+                    """),
+                    {"id": pos_id, "upnl": unrealized_pnl},
+                )
+
     def _batch_update_position_marks(self, marks: list) -> list:
         """Thread-bound batched mark UPDATE in ONE get_db_bounded session (#1694).
 
@@ -22102,6 +22139,11 @@ class StrategyExecutor:
                 and self._last_position_mark_bar_ts.get(pos.id) == bar_ts
             ):
                 continue
+            if _hold_ratchet:
+                # #2151: never overwrite the persisted (possibly worse effective)
+                # mark with a stale IBKR value — e.g. the first tick after a
+                # restart, when the bar_ts dedup map is empty.
+                continue
             pending_marks.append((pos.id, current_price, rounded_pnl, bar_ts))
 
         # #2151: worse-of NT for stale marks. In-memory only (the persisted mark
@@ -22113,6 +22155,27 @@ class StrategyExecutor:
             )
         if _ratchet_entries:
             self._apply_dll_mark_ratchet(_ratchet_entries, _nt_applied)
+            # Persist only an effective mark LOWER than the DB value, so the
+            # write happens once per worsening (no write storm while stale).
+            _effective_writes: list[tuple] = []
+            for _s, _p, _v in _ratchet_entries:
+                try:
+                    _eff = self._dll_mark_effective.get(_p.id)
+                    _db = _p.unrealized_pnl
+                    _db = None if _db is None else float(_db)
+                    if _eff is not None and (
+                        _db is None or not math.isfinite(_db) or _eff < _db - 0.005
+                    ):
+                        _effective_writes.append((_p.id, round(_eff, 2)))
+                except Exception:  # noqa: BLE001 — persistence is best-effort
+                    continue
+            if _effective_writes:
+                try:
+                    await asyncio.to_thread(
+                        self._persist_dll_effective_marks, _effective_writes
+                    )
+                except Exception as e:  # noqa: BLE001
+                    log.warning("dll_mark_effective_persist_failed: error=%s", e)
 
         if pending_marks:
             try:

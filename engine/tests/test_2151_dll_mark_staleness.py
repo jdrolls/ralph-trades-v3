@@ -94,6 +94,8 @@ def _executor(strategies, positions, df, *, market_open=True, nt_rows=None,
         return [(m[0], m[3]) for m in marks if m[3] is not None]
 
     ex._batch_update_position_marks = _persist
+    ex.effective_writes = []
+    ex._persist_dll_effective_marks = lambda writes: ex.effective_writes.extend(writes)
     ex._last_position_mark_bar_ts = {}
     ex._basis_drift_last_alert = {}
     ex._basis_drift_tasks = set()
@@ -595,3 +597,88 @@ def test_ratchet_not_applied_to_non_dll_seat(monkeypatch):
     _tick(ex)
     assert math.isclose(s.unrealized_pnl, -250.0)  # plain carry-forward
     assert not ex.__dict__.get("_dll_mark_effective")
+
+
+# ---- persisted effective mark + restart hydration (Sol review round 2) ----
+
+def test_effective_mark_persisted_only_when_lower(monkeypatch):
+    s = _ng()
+    pos = _pos(upnl=-300.0)  # DB holds the last fresh IBKR mark
+    ex = _executor([s], [pos], _bars(STALE_TS, 3.250),
+                   nt_rows=[_nt_row(bid=3.240)], monkeypatch=monkeypatch)
+    _capture_fires(monkeypatch)
+    _tick(ex)  # submits the NT read; no NT mark yet
+    assert ex.effective_writes == []  # effective == persisted: no write
+    ex._dll_nt_mark_future.result(timeout=5)
+    _tick(ex)  # NT-worse -600 applies
+    assert ex.effective_writes == [(1, -600.0)]
+    pos.unrealized_pnl = -600.0  # the write landed; next SELECT sees it
+    _tick(ex)
+    _tick(ex)
+    assert ex.effective_writes == [(1, -600.0)]  # no write storm
+    assert ex.persisted == []  # the stale IBKR mark is never persisted
+
+
+def test_restart_empty_bars_expired_nt_keeps_persisted_worse_mark(monkeypatch):
+    """Sol probe: effective -450 persisted, restart, bars empty, NT expired."""
+    s = _ng(daily_pnl=-100.0)
+    ex = _executor([s], [_pos(upnl=-450.0)], pd.DataFrame(), monkeypatch=monkeypatch)
+    _capture_fires(monkeypatch)
+    _tick_with_nt(ex)
+    assert math.isclose(s.unrealized_pnl, -450.0)
+    assert ex_mod._unrealized_dll_breached(s.daily_pnl, s.unrealized_pnl, s.daily_loss_limit)
+
+
+def test_restart_stale_bar_expired_nt_keeps_persisted_worse_mark(monkeypatch):
+    s = _ng(daily_pnl=-100.0)
+    ex = _executor([s], [_pos(upnl=-450.0)], _bars(STALE_TS, 3.250),
+                   monkeypatch=monkeypatch)
+    _capture_fires(monkeypatch)
+    _tick_with_nt(ex)
+    # Stale IBKR computes -300, but the persisted effective mark is -450.
+    assert math.isclose(s.unrealized_pnl, -450.0)
+    assert ex_mod._unrealized_dll_breached(s.daily_pnl, s.unrealized_pnl, s.daily_loss_limit)
+    # Empty dedup map after restart must not let the stale IBKR -300 overwrite it.
+    assert ex.persisted == []
+    assert ex.effective_writes == []
+
+
+def test_restart_then_fresh_bar_recovers_and_persists(monkeypatch):
+    s = _ng()
+    ex = _executor([s], [_pos(upnl=-450.0)], _bars(FRESH_TS, 3.270),
+                   monkeypatch=monkeypatch)
+    _capture_fires(monkeypatch)
+    _tick(ex)
+    assert math.isclose(s.unrealized_pnl, -100.0)
+    assert ex.persisted and ex.persisted[0][2] == -100.0
+
+
+@pytest.mark.parametrize("raw_overrides", [
+    {"bid": 3.500, "ask": 3.400},          # crossed
+    {"quote_snapshot_ok": False},
+    {"quote_snapshot_ok": None},
+])
+def test_invalid_nt_quote_ignored(monkeypatch, raw_overrides):
+    """Sol probe: crossed / snapshot-failed NT quote must not drive a flatten."""
+    s = _ng(current_position=-1)
+    pos = _pos(qty=-1, entry=3.500, v0=3.480)
+    row = _nt_row(bid=3.240, ask=3.242)
+    row.raw_json.update(raw_overrides)
+    ex = _executor([s], [pos], _bars(STALE_TS, 3.470),
+                   nt_rows=[row], monkeypatch=monkeypatch)
+    _capture_fires(monkeypatch)
+    _tick_with_nt(ex)
+    assert math.isclose(s.unrealized_pnl, 100.0)  # (3.470-3.480)*-1*1e4, IBKR only
+    asyncio.run(ex._run_protective_dll_flatten())
+    assert ex.flatten_calls == []
+
+
+def test_valid_nt_quote_with_snapshot_ok_true_still_used(monkeypatch):
+    s = _ng()
+    row = _nt_row(bid=3.240)
+    row.raw_json["quote_snapshot_ok"] = True
+    ex = _executor([s], [_pos()], _bars(STALE_TS, 3.250),
+                   nt_rows=[row], monkeypatch=monkeypatch)
+    _capture_fires(monkeypatch)
+    _tick_with_nt(ex)
+    assert math.isclose(s.unrealized_pnl, -600.0)
