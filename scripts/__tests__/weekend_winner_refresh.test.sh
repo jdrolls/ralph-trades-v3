@@ -186,7 +186,7 @@ warning_is_nonfatal() { local rc=0; make_fixture; run_wrapper warning || rc=$?; 
 refresh_failure_restarts_without_marker() { local rc=0; make_fixture; run_wrapper bulk-fail || rc=$?; if [[ "$rc" -eq 6 && -f "$FIXTURE/systemctl-state.started" && ! -f "$FIXTURE/engine/state/complete" ]]; then ok 'failed sweep restarts without completion marker'; else bad "failed sweep posture (rc=$rc)"; fi; rm -rf "$FIXTURE"; }
 # Issue #1872: contention is waited out (bounded flock -w), and a skip is silent only
 # while the last full-population sweep is fresh; a stale or missing marker pages.
-lock_contention_skips() { local fd="$1" label="$2" rc=0; make_fixture; touch "$FIXTURE/engine/state/complete"; FLOCK_FAIL_FD="$fd" run_wrapper healthy || rc=$?; if [[ "$rc" -eq 0 && ! -s "$FIXTURE/systemctl.log" && ! -s "$FIXTURE/python.log" && ! -s "$FIXTURE/curl.log" ]]; then ok "$label contention skips silently while the last sweep is fresh"; else bad "$label contention (rc=$rc)"; fi; rm -rf "$FIXTURE"; }
+lock_contention_skips() { local fd="$1" label="$2" rc=0; make_fixture; printf '{"coverage":"full"}\n' > "$FIXTURE/engine/state/complete"; FLOCK_FAIL_FD="$fd" run_wrapper healthy || rc=$?; if [[ "$rc" -eq 0 && ! -s "$FIXTURE/systemctl.log" && ! -s "$FIXTURE/python.log" && ! -s "$FIXTURE/curl.log" ]]; then ok "$label contention skips silently while the last sweep is fresh"; else bad "$label contention (rc=$rc)"; fi; rm -rf "$FIXTURE"; }
 lock_contention_pages_when_stale() {
     local fd="$1" label="$2" rc=0; make_fixture; touch -t 200001010000 "$FIXTURE/engine/state/complete"; FLOCK_FAIL_FD="$fd" run_wrapper healthy || rc=$?
     if [[ "$rc" -eq 75 && ! -s "$FIXTURE/systemctl.log" && ! -s "$FIXTURE/python.log" ]] \
@@ -199,6 +199,11 @@ lock_contention_pages_when_stale() {
 lock_contention_pages_when_never_completed() {
     local rc=0; make_fixture; rm -f "$FIXTURE/engine/state/complete"; FLOCK_FAIL_FD=8 run_wrapper healthy || rc=$?
     if [[ "$rc" -eq 75 && ! -s "$FIXTURE/systemctl.log" ]] && grep -q 'Weekend Refresh STARVED' "$FIXTURE/curl-text.log" && grep -q 'never ago' "$FIXTURE/curl-text.log"; then ok 'starvation with no completed sweep on record pages'; else bad "never-completed starvation (rc=$rc)"; fi
+    rm -rf "$FIXTURE"
+}
+lock_contention_pages_when_last_sweep_partial() {
+    local rc=0; make_fixture; printf '{"coverage":"partial"}\n' > "$FIXTURE/engine/state/complete"; FLOCK_FAIL_FD=8 run_wrapper healthy || rc=$?
+    if [[ "$rc" -eq 75 && ! -s "$FIXTURE/systemctl.log" ]] && grep -q 'Weekend Refresh STARVED' "$FIXTURE/curl-text.log"; then ok 'a fresh but partial-coverage marker does not suppress the starvation page'; else bad "partial-marker starvation (rc=$rc)"; fi
     rm -rf "$FIXTURE"
 }
 lock_acquisition_waits_with_configured_bound() {
@@ -547,6 +552,7 @@ lock_contention_skips 9 'nightly-batch flock'
 lock_contention_pages_when_stale 8 'weekend flock'
 lock_contention_pages_when_stale 9 'nightly-batch flock'
 lock_contention_pages_when_never_completed
+lock_contention_pages_when_last_sweep_partial
 lock_acquisition_waits_with_configured_bound
 lock_wait_tunable_is_validated
 catchup_rechecks_marker_after_waiting

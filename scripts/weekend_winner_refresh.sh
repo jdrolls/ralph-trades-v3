@@ -237,13 +237,14 @@ skip_if_recently_completed
 trap 'log "Received SIGTERM"; exit 143' TERM
 trap 'log "Received SIGINT"; exit 130' INT
 
-# A skip is only harmless while the last completed sweep is still fresh; once it is
+# A skip is only harmless while the last full-coverage sweep is still fresh; once it is
 # older than STALE_ALERT_HOURS (or there has never been one) the skip itself is the
 # failure and must page instead of exiting 0 into silence (#1872).
 skip_for_lock() {
     local holder="$1" lock_path="$2" marker_mtime="" age_hours="never"
     log "SKIPPED: ${holder} held $lock_path for ${LOCK_WAIT_SECONDS}s"
-    if [[ -e "$COMPLETION_MARKER" ]]; then
+    # Partial sweeps also rewrite the marker; only a full-coverage one proves freshness.
+    if [[ -e "$COMPLETION_MARKER" ]] && grep -q '"coverage":"full"' "$COMPLETION_MARKER" 2>/dev/null; then
         marker_mtime="$(stat -c %Y "$COMPLETION_MARKER" 2>/dev/null || stat -f %m "$COMPLETION_MARKER" 2>/dev/null)"
     fi
     if [[ "$marker_mtime" =~ ^[0-9]+$ ]]; then
