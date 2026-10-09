@@ -67,6 +67,11 @@ import threading  # noqa: E402
 import time  # noqa: E402
 
 ACCOUNT = "SimCT-2186"
+
+
+def _c(ex):
+    """#2186 executor-level containment state (keyed by seat id)."""
+    return StrategyExecutor._c2186_state(ex)
 SID = 2186
 
 
@@ -621,7 +626,7 @@ async def test_300ms_db_latency_does_not_block_the_event_loop(monkeypatch):
         ex_mod, "record_fire",
         lambda alert_type, subject, **kw: ex.recorded_fires.append((alert_type, subject, kw)),
     )
-    s._ledger_hydration_checked = True
+    _c(ex)["hydration_checked"].add(s.id)
 
     async def _two_polls():
         for _ in range(2):
@@ -655,12 +660,12 @@ async def test_persist_failure_keeps_runtime_containment_and_queues_retry(monkey
     assert s.orphan_quarantined_at is not None and s.orphan_recovery_suppressed is True
     assert s.current_position == -1 and ex.closes == [] and ex.recoveries == []
     assert db.seat["orphan_quarantined_at"] is None
-    assert s.id in getattr(ex, "_contradiction_persist_pending", {}), "durable gate queued for retry"
+    assert s.id in _c(ex)["persist_pending"], "durable gate queued for retry"
     # The existing sweep retry persists it once the DB recovers.
     db.fail_gate_write = False
     await ex._retry_orphan_gate_repersists()
     assert db.seat["orphan_quarantined_at"] is not None and db.seat["orphan_recovery_suppressed"] is True
-    assert s.id not in getattr(ex, "_contradiction_persist_pending", {})
+    assert s.id not in _c(ex)["persist_pending"]
 
 
 # ---------------------------------------------------------------------------
@@ -678,7 +683,7 @@ async def test_sol_r2_close_race_during_ledger_read_never_contains(monkeypatch):
     db = _DB(ledger_qty=-1)
     trader = _Trader([_pos(+1)])
     ex = _executor([s], trader, db, monkeypatch)
-    s._ledger_hydration_checked = True
+    _c(ex)["hydration_checked"].add(s.id)
     real_read = ex._read_open_ledger_rows_bounded
     calls = {"n": 0}
 
@@ -714,7 +719,7 @@ async def test_sol_r2_broker_consistent_on_the_locked_reread_never_contains(monk
     # full snapshot obs1, full snapshot obs2, locked strict re-read: consistent.
     trader = _Trader([_pos(+1)], [_pos(+1)], [_pos(-1)])
     ex = _executor([s], trader, db, monkeypatch)
-    s._ledger_hydration_checked = True
+    _c(ex)["hydration_checked"].add(s.id)
     for _ in range(2):
         await ex._reconcile_positions()
         await _drain()
@@ -776,7 +781,7 @@ async def test_sol_r2_pre_patch_adopted_reversal_is_contained_at_hydration(monke
     ex = _executor([s], _Trader([_pos(+1)]), db, monkeypatch)
     await ex._reconcile_positions()
     await _drain()
-    assert s._ledger_hydration_pending is True
+    assert s.id in _c(ex)["hydration_pending"]
     _assert_untouched(ex, s, db)              # first observation: held
     await ex._reconcile_positions()
     await _drain()
@@ -785,7 +790,7 @@ async def test_sol_r2_pre_patch_adopted_reversal_is_contained_at_hydration(monke
     assert ex.saved == [] and ex.closes == [] and ex.recoveries == []
     assert ex.suppressed_pages and ex.suppressed_pages[0][0] == s.id
     assert "MainThread" not in db.threads
-    assert s._ledger_hydration_pending is False
+    assert s.id not in _c(ex)["hydration_pending"]
     reads = len(db.ledger_reads())
     await ex._reconcile_positions()
     await _drain()
@@ -835,7 +840,7 @@ async def test_sol_r3_hydrated_seat_matching_ledger_and_broker_is_untouched(monk
         await ex._reconcile_positions()
         await _drain()
     _assert_untouched(ex, s, db)
-    assert not getattr(s, "_ledger_hydration_pending", False)
+    assert s.id not in _c(ex)["hydration_pending"]
     assert s.current_position == 2 and ex.saved == []
 
 
@@ -862,7 +867,7 @@ async def test_hydration_check_consistent_seat_is_untouched(monkeypatch):
     await ex._reconcile_positions()
     await _drain()
     _assert_untouched(ex, s, db)
-    assert s._ledger_hydration_checked is True
+    assert s.id in _c(ex)["hydration_checked"]
 
 
 @pytest.mark.asyncio
@@ -873,7 +878,7 @@ async def test_sol_r2_close_race_with_lagged_broker_is_dropped_by_the_epoch_chec
     s = _strategy(position=-1)
     db = _DB(ledger_qty=-1)
     ex = _executor([s], _Trader([_pos(+1)]), db, monkeypatch)
-    s._ledger_hydration_checked = True
+    _c(ex)["hydration_checked"].add(s.id)
     real_read = ex._read_open_ledger_rows_bounded
     calls = {"n": 0}
 
@@ -906,7 +911,7 @@ def _contain_long_reversed_to_short(monkeypatch, db=None):
     db = db or _DB(ledger_qty=1)
     trader = _Trader([_pos(-1)])
     ex = _executor([s], trader, db, monkeypatch)
-    s._ledger_hydration_checked = True
+    _c(ex)["hydration_checked"].add(s.id)
     return s, db, trader, ex
 
 
@@ -923,7 +928,7 @@ async def test_sol_r4_operator_flatten_after_reversal_books_no_strategy_exit(mon
         await _drain()
     _assert_contained(ex, s, db, 1)
     assert db.ledger_rows[0]["close_reason"] == "unresolved_broker_contradiction"
-    assert s._broker_contradiction_marked is True
+    assert s.id in _c(ex)["marked"]
     pages_before = len(ex.pages)
 
     trader.reads = [[]]                          # operator flattened the -1
@@ -959,7 +964,7 @@ async def test_sol_r4_restart_keeps_refusing_exit_booking_from_the_durable_marke
         await _drain()
     await ex._check_fills_crosstrade()
     await _drain()
-    assert s._broker_contradiction_unresolved is True
+    assert s.id in _c(ex)["unresolved"]
     assert ex.closes == [] and ex.saved == [] and s.current_position == 1
 
 
@@ -970,7 +975,7 @@ async def test_unmarked_healthy_seat_still_books_its_bracket_exit(monkeypatch):
     s = _strategy(position=1)
     db = _DB(ledger_qty=1)
     ex = _executor([s], _Trader([]), db, monkeypatch)
-    s._ledger_hydration_checked = True
+    _c(ex)["hydration_checked"].add(s.id)
     await ex._check_fills_crosstrade()
     await _drain()
     assert len(ex.closes) == 1
@@ -983,13 +988,13 @@ async def test_row_marker_failure_is_retried_while_booking_stays_refused(monkeyp
     for _ in range(2):
         await ex._check_fills_crosstrade()
         await _drain()
-    assert s._broker_contradiction_unresolved is True
-    assert not getattr(s, "_broker_contradiction_marked", False)
+    assert s.id in _c(ex)["unresolved"]
+    assert s.id not in _c(ex)["marked"]
     assert db.ledger_rows[0].get("close_reason") is None
     db.fail_row_mark = False
     await ex._check_fills_crosstrade()             # contained fast path retries the mark
     await _drain()
-    assert s._broker_contradiction_marked is True
+    assert s.id in _c(ex)["marked"]
     assert db.ledger_rows[0]["close_reason"] == "unresolved_broker_contradiction"
     trader.reads = [[]]
     await ex._check_fills_crosstrade()
@@ -1056,10 +1061,10 @@ async def test_sol_r5_marker_failure_rolls_back_the_gate_and_retries_both(monkey
         await ex._check_fills_crosstrade()
         await _drain()
     assert s.orphan_quarantined_at is not None and s.orphan_recovery_suppressed is True
-    assert s._broker_contradiction_unresolved is True
+    assert s.id in _c(ex)["unresolved"]
     assert db.seat["orphan_quarantined_at"] is None, "gate rolled back with the failed marker"
     assert db.ledger_rows[0].get("close_reason") is None
-    assert s.id in ex._contradiction_persist_pending
+    assert s.id in _c(ex)["persist_pending"]
     trader.reads = [[]]                                     # operator flattened meanwhile
     await ex._check_fills_crosstrade()
     await _drain()
@@ -1068,7 +1073,7 @@ async def test_sol_r5_marker_failure_rolls_back_the_gate_and_retries_both(monkey
     await ex._retry_orphan_gate_repersists()                # the existing sweep hook
     assert db.seat["orphan_quarantined_at"] is not None and db.seat["orphan_recovery_suppressed"] is True
     assert db.ledger_rows[0]["close_reason"] == "unresolved_broker_contradiction"
-    assert s.id not in ex._contradiction_persist_pending
+    assert s.id not in _c(ex)["persist_pending"]
 
 
 @pytest.mark.asyncio
@@ -1095,8 +1100,8 @@ async def test_sol_r5_cancel_after_the_gate_statement_still_commits_both_or_neit
     db.on_execute = None
     assert db.seat["orphan_quarantined_at"] is not None
     assert db.ledger_rows[0]["close_reason"] == "unresolved_broker_contradiction"
-    assert s.id not in ex._contradiction_persist_pending
-    assert s._broker_contradiction_marked is True
+    assert s.id not in _c(ex)["persist_pending"]
+    assert s.id in _c(ex)["marked"]
 
 
 @pytest.mark.asyncio
@@ -1119,8 +1124,8 @@ async def test_sol_r5_cancel_with_failed_marker_leaves_neither_and_stays_queued(
         await holder["task"]
     db.on_execute = None
     assert db.seat["orphan_quarantined_at"] is None and db.ledger_rows[0].get("close_reason") is None
-    assert s.id in ex._contradiction_persist_pending
-    assert s._broker_contradiction_unresolved is True and s.orphan_recovery_suppressed is True
+    assert s.id in _c(ex)["persist_pending"]
+    assert s.id in _c(ex)["unresolved"] and s.orphan_recovery_suppressed is True
 
 
 @pytest.mark.asyncio
@@ -1144,7 +1149,7 @@ async def test_sol_r5_restart_with_gate_but_no_marker_never_books_an_exit(monkey
     for _ in range(3):
         await ex._check_fills_crosstrade()
         await _drain()
-    assert s._ledger_hydration_checked is True and s._restart_booking_refusal is True
+    assert s.id in _c(ex)["hydration_checked"] and s.id in _c(ex)["restart_refusal"]
     assert ex.closes == [] and ex.saved == [] and s.current_position == 1
 
 
@@ -1166,3 +1171,124 @@ async def test_sol_r5_gate_clear_lifts_the_restart_refusal(monkeypatch):
     await ex._check_fills_crosstrade()
     await _drain()
     assert len(ex.closes) == 1
+
+
+# ---------------------------------------------------------------------------
+# Sol r6: all #2186 state is executor-level by seat id and survives a reload
+# ---------------------------------------------------------------------------
+
+
+def _wire_reload(ex, db, monkeypatch):
+    """Drive the REAL ``_reload_strategies``: ``load_strategies`` rebuilds every
+    seat object from the durable row (as production does); everything else in
+    the reload is the production code."""
+    ex._consecutive_failures = {}
+    ex._failure_pause_until = {}
+    ex._follower_divergence_streak = {}
+    ex._follower_divergence_streak_ts = {}
+    ex._copy_leg_halted = {}
+    ex._copy_leg_halt_last_divergence = {}
+    ex._record_containment = lambda *a, **k: None
+    ex._reconcile_deferred_for_session_flatten = lambda: False
+
+    async def _subscribe(_inst):
+        return True
+
+    ex.md_feed.subscribe_instrument = _subscribe
+    ex.md_feed.unsubscribe_instrument = lambda _inst: None
+    ex.durable_position = {SID: None}
+
+    async def _load():
+        old = ex.strategies[0]
+        fresh = _strategy(position=ex.durable_position[SID]
+                          if ex.durable_position[SID] is not None else old.current_position)
+        fresh.orphan_quarantined_at = db.seat["orphan_quarantined_at"]
+        fresh.orphan_recovery_suppressed = bool(db.seat["orphan_recovery_suppressed"])
+        ex.strategies = [fresh]
+
+    ex.load_strategies = _load
+
+
+@pytest.mark.asyncio
+async def test_sol_r6_reload_after_failed_persist_never_books_an_exit(monkeypatch):
+    """Sol r6 probe: the combined gate + marker write failed (nothing durable),
+    the operator flattened, then a hot reload rebuilt the seat object from the
+    unquarantined row. Before: old_contained=True, fresh_quarantine=None,
+    pending_references_old=True, ordinary_exit_calls=1. Now: the containment is
+    keyed by seat id, re-applied to the fresh object, the retry resolves the
+    CURRENT object, and no ordinary exit is booked."""
+    s, db, trader, ex = _contain_long_reversed_to_short(monkeypatch)
+    _wire_reload(ex, db, monkeypatch)
+    db.fail_row_mark = True
+    for _ in range(2):
+        await ex._check_fills_crosstrade()
+        await _drain()
+    assert s.id in _c(ex)["unresolved"] and s.id in _c(ex)["persist_pending"]
+    assert db.seat["orphan_quarantined_at"] is None
+    trader.reads = [[]]                                      # operator flattened
+
+    await ex._reload_strategies()                            # includes the reload reconcile
+    await _drain()
+    fresh = ex.strategies[0]
+    assert fresh is not s
+    assert fresh.orphan_quarantined_at is not None and fresh.orphan_recovery_suppressed is True
+    for _ in range(3):
+        await ex._check_fills_crosstrade()
+        await _drain()
+    await ex._reconcile_positions()
+    await _drain()
+    assert ex.closes == [], "no ordinary exit may be booked against the unresolved row"
+
+    db.fail_row_mark = False
+    await ex._retry_orphan_gate_repersists()                 # retry binds the CURRENT object
+    assert s.id not in _c(ex)["persist_pending"] and s.id in _c(ex)["marked"]
+    assert db.seat["orphan_quarantined_at"] is not None and db.seat["orphan_recovery_suppressed"] is True
+    assert db.ledger_rows[0]["close_reason"] == "unresolved_broker_contradiction"
+    assert ex.closes == []
+
+
+@pytest.mark.asyncio
+async def test_debounce_survives_a_reload(monkeypatch):
+    """Observation 1 is held, a hot reload rebuilds the seat object, and
+    observation 2 (on the NEW object) still confirms and contains."""
+    s, db, trader, ex = _contain_long_reversed_to_short(monkeypatch)
+    _wire_reload(ex, db, monkeypatch)
+    await ex._check_fills_crosstrade()
+    await _drain()
+    assert _c(ex)["unresolved"] == {}
+    ex._reconcile_deferred_for_session_flatten = lambda: True   # isolate: no reload reconcile
+    await ex._reload_strategies()
+    fresh = ex.strategies[0]
+    assert fresh is not s
+    await ex._check_fills_crosstrade()
+    await _drain()
+    assert fresh.orphan_quarantined_at is not None and fresh.orphan_recovery_suppressed is True
+    assert db.seat["orphan_quarantined_at"] is not None
+    assert db.ledger_rows[0]["close_reason"] == "unresolved_broker_contradiction"
+
+
+@pytest.mark.asyncio
+async def test_booking_refusal_survives_a_reload_and_lifts_only_on_gate_clear(monkeypatch):
+    s, db, trader, ex = _contain_long_reversed_to_short(monkeypatch)
+    _wire_reload(ex, db, monkeypatch)
+    for _ in range(2):
+        await ex._check_fills_crosstrade()
+        await _drain()
+    assert s.id in _c(ex)["marked"]
+    trader.reads = [[]]                                      # operator flattened
+    await ex._reload_strategies()
+    await _drain()
+    for _ in range(3):
+        await ex._check_fills_crosstrade()
+        await _drain()
+    assert ex.closes == [] and s.id in _c(ex)["unresolved"]
+
+    # Operator resolution: clear_orphan clears the gate, closes the row (NULL
+    # P&L) and zeroes the position; the next reload lifts the #2186 state.
+    db.seat.update(orphan_quarantined_at=None, orphan_recovery_suppressed=False)
+    db.ledger_rows.clear()
+    ex.durable_position[SID] = 0
+    await ex._reload_strategies()
+    await _drain()
+    assert s.id not in _c(ex)["unresolved"] and s.id not in _c(ex)["marked"]
+    assert ex.closes == []

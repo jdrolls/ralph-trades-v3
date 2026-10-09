@@ -5167,6 +5167,10 @@ class StrategyExecutor:
         await self.load_strategies()
 
         new_strategy_map = {s.id: s for s in self.strategies}
+        # #2186 (Sol r6): carry unresolved broker-contradiction containment onto
+        # the NEW seat objects immediately (synchronous, before any await), so no
+        # tick, reconcile or exit pass sees an un-contained fresh object.
+        self._rebind_contradiction_containment()
 
         # Restore pending orders — update strategy references
         restored_pending = []
@@ -20449,10 +20453,8 @@ class StrategyExecutor:
     async def _retry_orphan_gate_repersists(self) -> None:
         """#2134: retry queued durable gate re-asserts (called every sweep pass)."""
         # #2186 (Sol r5): retry an uncommitted gate + contradiction-marker write.
-        contradiction_pending = getattr(self, "_contradiction_persist_pending", None)
-        if contradiction_pending:
-            for strategy in list(contradiction_pending.values()):
-                await self._retry_contradiction_persist(strategy)
+        for sid in sorted(StrategyExecutor._c2186_state(self)["persist_pending"]):
+            await self._retry_contradiction_persist(sid)
         pending = getattr(self, "_orphan_gate_repersist", None)
         if not pending:
             return
@@ -25536,7 +25538,7 @@ class StrategyExecutor:
                 )
                 if verdict != "none":
                     continue
-            elif not (getattr(strategy, "_ledger_hydration_pending", False) is True):
+            elif int(strategy.id) not in StrategyExecutor._c2186_state(self)["hydration_pending"]:
                 # A consistent (or absent) observation breaks any suspected streak.
                 # (A hydration suspect's runtime already equals the broker, so its
                 # streak is owned by the reconcile-side ledger verification.)
@@ -27548,8 +27550,8 @@ class StrategyExecutor:
             and getattr(strategy, "orphan_quarantined_at", None) is not None
             and getattr(strategy, "orphan_recovery_suppressed", False)
         ):
-            if sid in (getattr(self, "_contradiction_persist_pending", None) or {}):
-                await self._retry_contradiction_persist(strategy)
+            if sid in StrategyExecutor._c2186_state(self)["persist_pending"]:
+                await self._retry_contradiction_persist(sid)
             return "contained"
         epoch = StrategyExecutor._seat_position_epoch(strategy)
         try:
@@ -27660,14 +27662,12 @@ class StrategyExecutor:
             and sid not in pending
         )
         StrategyExecutor._bump_orphan_gate_generation(strategy)
-        # Sol r4: from this point no ordinary strategy exit may be booked against
-        # the open ledger row (see ``_contradiction_blocks_booking``).
-        strategy._broker_contradiction_unresolved = True
-        if getattr(strategy, "orphan_quarantined_at", None) is None:
-            strategy.orphan_quarantined_at = datetime.utcnow()
-        strategy.orphan_recovery_suppressed = True
-        strategy._session_close_recovery_suppressed = True
-        if already_contained and sid not in (getattr(self, "_contradiction_persist_pending", None) or {}):
+        # Sol r4/r6: from this point no ordinary strategy exit may be booked
+        # against the open ledger row (executor-level, keyed by seat id — see
+        # ``_contradiction_blocks_booking``); the runtime gate goes on the seat.
+        StrategyExecutor._c2186_state(self)["unresolved"].setdefault(sid, datetime.utcnow())
+        StrategyExecutor._apply_contradiction_runtime_gate(strategy)
+        if already_contained and sid not in StrategyExecutor._c2186_state(self)["persist_pending"]:
             return
         if not already_contained:
             log.critical(
@@ -27742,12 +27742,13 @@ class StrategyExecutor:
         orphan-gate lock. Shielded offload (``_offload_through_cancel``): a
         cancel waits for the worker so the outcome is always known, recorded,
         then re-raised. On failure the seat stays queued in
-        ``_contradiction_persist_pending`` (retried every sweep pass by
-        ``_retry_orphan_gate_repersists`` and on later observations); the
-        in-memory containment holds meanwhile."""
+        the executor-level ``persist_pending`` set BY SEAT ID (retried every
+        sweep pass by ``_retry_orphan_gate_repersists`` and on later
+        observations, always against the CURRENT seat object); the in-memory
+        containment holds meanwhile."""
         sid = int(strategy.id)
-        pending: dict = vars(self).setdefault("_contradiction_persist_pending", {})
-        pending[sid] = strategy
+        state = StrategyExecutor._c2186_state(self)
+        state["persist_pending"].add(sid)
         quarantined_at = getattr(strategy, "orphan_quarantined_at", None) or datetime.utcnow()
         try:
             ok, error, cancel = await StrategyExecutor._offload_through_cancel(
@@ -27756,22 +27757,130 @@ class StrategyExecutor:
         except Exception as exc:  # noqa: BLE001
             ok, error, cancel = False, exc, None
         if ok and error is None:
-            pending.pop(sid, None)
-            strategy._broker_contradiction_marked = True
+            state["persist_pending"].discard(sid)
+            state["marked"].add(sid)
         if cancel is not None:
             raise cancel
         return bool(ok and error is None)
 
-    async def _retry_contradiction_persist(self, strategy: LiveStrategy) -> bool:
-        """#2186: retry a pending gate + marker persist under the seat lock
-        (never waits for the lock; a busy seat is retried next pass)."""
+    async def _retry_contradiction_persist(self, strategy_id: int) -> bool:
+        """#2186: retry a pending gate + marker persist under the seat lock.
+
+        Sol r6: keyed by seat id and resolved to the CURRENT seat object at
+        execution time, so a hot reload can never strand the retry on a stale
+        object. The runtime containment is re-applied to the current object
+        first. Never waits for the lock (a busy seat is retried next pass)."""
+        sid = int(strategy_id)
+        strategy = self._current_seat(sid)
+        if strategy is None:
+            return False  # seat not loaded right now; stays pending
+        StrategyExecutor._apply_contradiction_runtime_gate(strategy)
         lock = StrategyExecutor._orphan_gate_lock_for(self, strategy)
         if lock.locked():
             return False
         async with lock:
-            if int(strategy.id) not in (getattr(self, "_contradiction_persist_pending", None) or {}):
+            if sid not in StrategyExecutor._c2186_state(self)["persist_pending"]:
                 return True
             return await self._persist_contradiction_containment_locked(strategy)
+
+    @staticmethod
+    def _c2186_state(executor: Any) -> dict:
+        """#2186 (Sol r6): ALL broker-contradiction containment state, keyed by
+        seat id at EXECUTOR level — never on strategy objects, so a hot reload
+        (which rebuilds every seat object) cannot drop it. ``_reload_strategies``
+        never clears it; only a cleared gate (operator ``clear_orphan`` + reload,
+        or the existing gate-clear path) lifts a seat's entries.
+
+        ``unresolved``        {sid: first_seen}  booking refused, runtime gate held
+        ``persist_pending``   {sid}  gate + marker not yet durably committed
+        ``marked``            {sid}  gate + marker committed
+        ``hydration_checked`` {sid}  restart ledger prefilter done
+        ``hydration_pending`` {sid}  runtime contradicts ledger; verify vs broker
+        ``restart_refusal``   {sid}  hydrated suppressed-quarantined with open row
+        ``block_logged``      {sid}  booking refusal logged/paged once
+        """
+        state = vars(executor).get("_c2186")
+        if state is None:
+            state = {
+                "unresolved": {}, "persist_pending": set(), "marked": set(),
+                "hydration_checked": set(), "hydration_pending": set(),
+                "restart_refusal": set(), "block_logged": set(),
+            }
+            vars(executor)["_c2186"] = state
+        return state
+
+    def _current_seat(self, strategy_id: int) -> Optional[LiveStrategy]:
+        """#2186: the currently loaded seat object for an id (or None)."""
+        for s in getattr(self, "strategies", None) or []:
+            if int(getattr(s, "id", -1)) == int(strategy_id):
+                return s
+        return None
+
+    @staticmethod
+    def _apply_contradiction_runtime_gate(strategy: Any) -> None:
+        """#2186: (re)apply the in-memory containment to a seat object (entries
+        refused, recovery suppressed). Idempotent; strengthen-only."""
+        changed = (
+            getattr(strategy, "orphan_quarantined_at", None) is None
+            or getattr(strategy, "orphan_recovery_suppressed", False) is not True
+        )
+        if getattr(strategy, "orphan_quarantined_at", None) is None:
+            strategy.orphan_quarantined_at = datetime.utcnow()
+        strategy.orphan_recovery_suppressed = True
+        strategy._session_close_recovery_suppressed = True
+        if changed:
+            StrategyExecutor._bump_orphan_gate_generation(strategy)
+
+    def _rebind_contradiction_containment(self) -> None:
+        """#2186 (Sol r6): after a hot reload, carry every unresolved seat's
+        containment onto its NEW seat object.
+
+        * gate + marker not yet committed (``persist_pending``): the reloaded
+          row is still unquarantined, so the runtime gate is re-applied (no
+          entry, no booking) and the retry keeps running by id;
+        * committed and the reloaded seat is still quarantined: nothing to do;
+        * committed but the reloaded seat's gate is CLEARED: the operator
+          resolved it (``clear_orphan``) — the seat's #2186 state is lifted.
+        Never raises."""
+        try:
+            state = StrategyExecutor._c2186_state(self)
+            for sid in list(state["unresolved"]):
+                current = self._current_seat(sid)
+                if current is None:
+                    continue  # seat not loaded; keep its state
+                if sid in state["persist_pending"]:
+                    StrategyExecutor._apply_contradiction_runtime_gate(current)
+                    log.critical(
+                        "broker_contradiction_rebound_after_reload: strategy_id=%d — durable "
+                        "gate still uncommitted; runtime containment re-applied (#2186)",
+                        sid,
+                    )
+                elif not StrategyExecutor._seat_gate_held(current):
+                    StrategyExecutor._lift_contradiction_state(self, sid, "gate_cleared_on_reload")
+        except Exception as exc:  # noqa: BLE001
+            log.critical("broker_contradiction_rebind_failed: error_type=%s", type(exc).__name__)
+
+    @staticmethod
+    def _seat_gate_held(strategy: Any) -> bool:
+        return (
+            isinstance(getattr(strategy, "orphan_quarantined_at", None), datetime)
+            and getattr(strategy, "orphan_recovery_suppressed", False) is True
+        )
+
+    @staticmethod
+    def _lift_contradiction_state(executor: Any, strategy_id: int, reason: str) -> None:
+        """#2186: drop a seat's containment state once its gate is cleared."""
+        state = StrategyExecutor._c2186_state(executor)
+        sid = int(strategy_id)
+        if sid in state["unresolved"] or sid in state["restart_refusal"]:
+            log.warning(
+                "broker_contradiction_state_lifted: strategy_id=%d reason=%s", sid, reason,
+            )
+        state["unresolved"].pop(sid, None)
+        for key in ("persist_pending", "marked", "restart_refusal", "block_logged", "hydration_pending"):
+            state[key].discard(sid)
+        for name in ("_broker_contradiction_obs", "_broker_contradiction_contained"):
+            vars(executor).get(name, {}).pop(sid, None)
 
     def _contradiction_blocks_booking(
         self, strategy: LiveStrategy, instrument: str, source: str,
@@ -27787,32 +27896,38 @@ class StrategyExecutor:
         a quarantined + recovery-suppressed seat is refused until hydration has
         read its ledger, and stays refused when it hydrated with an open row —
         regardless of the row marker — until its gate is cleared (operator
-        ``clear_orphan`` or the existing gate-clear path). Logs and pages once
-        per seat object. Never raises."""
+        ``clear_orphan`` or the existing gate-clear path). All state is
+        executor-level by seat id (Sol r6), so a hot reload cannot drop it.
+        Logs and pages once per seat. Never raises."""
         try:
-            suppressed_quarantine = (
-                isinstance(getattr(strategy, "orphan_quarantined_at", None), datetime)
-                and getattr(strategy, "orphan_recovery_suppressed", False) is True
-            )
-            blocked = (getattr(strategy, "_broker_contradiction_unresolved", False) is True) or (
-                suppressed_quarantine
+            state = StrategyExecutor._c2186_state(self)
+            sid = int(strategy.id)
+            gate_held = StrategyExecutor._seat_gate_held(strategy)
+            if sid in state["unresolved"]:
+                if sid in state["persist_pending"]:
+                    # Sol r6: durable gate not committed — keep (re)holding it.
+                    StrategyExecutor._apply_contradiction_runtime_gate(strategy)
+                    gate_held = True
+                elif not gate_held:
+                    # Committed, then cleared (operator / gate-clear path).
+                    StrategyExecutor._lift_contradiction_state(self, sid, "gate_cleared")
+            blocked = sid in state["unresolved"] or (
+                gate_held
                 and (
                     # restart hydration has not read the ledger yet, or
-                    not (getattr(strategy, "_ledger_hydration_checked", False) is True)
+                    sid not in state["hydration_checked"]
                     # Sol r5: it hydrated suppressed-quarantined WITH an open row
                     # (marker or not) — fail closed until the gate is cleared.
-                    or getattr(strategy, "_restart_booking_refusal", False) is True
+                    or sid in state["restart_refusal"]
                 )
             )
         except Exception:  # noqa: BLE001 — fail closed
             blocked = True
+            state, sid = None, None
         if not blocked:
             return False
-        if not (getattr(strategy, "_broker_contradiction_booking_block_logged", False) is True):
-            try:
-                strategy._broker_contradiction_booking_block_logged = True
-            except Exception:  # noqa: BLE001
-                pass
+        if state is not None and sid not in state["block_logged"]:
+            state["block_logged"].add(sid)
             log.critical(
                 "broker_contradiction_exit_booking_refused: strategy_id=%s account=%s "
                 "instrument=%s source=%s — open ledger row left unresolved; operator "
@@ -27937,13 +28052,14 @@ class StrategyExecutor:
         fast path would never compare it with the ledger. One bounded, off-loop
         bulk read covers every unchecked seat. A seat whose runtime contradicts
         its single open row under the FULL rule (opposite sign, or same-side
-        larger) is flagged ``_ledger_hydration_pending``; ``_reconcile_positions``
+        larger) is flagged ``hydration_pending`` (by seat id); ``_reconcile_positions``
         then routes it through the normal debounced, epoch-checked, locked
         verdict against the CURRENT broker quantity (``force_ledger_check``).
         Everything else is marked verified. Read failures leave seats unchecked
         for the next cycle. Never raises (except cancellation).
         """
-        unchecked = [s for s in self.strategies if not (getattr(s, "_ledger_hydration_checked", False) is True)]
+        state = StrategyExecutor._c2186_state(self)
+        unchecked = [s for s in self.strategies if int(s.id) not in state["hydration_checked"]]
         if not unchecked:
             return
         candidates = []
@@ -27955,7 +28071,7 @@ class StrategyExecutor:
                     and getattr(s, "orphan_recovery_suppressed", False)
                 )
             ):
-                s._ledger_hydration_checked = True  # flat restore is handled by reconcile
+                state["hydration_checked"].add(int(s.id))  # flat restore is handled by reconcile
             else:
                 # Non-flat, or a suppressed quarantine whose row marker (#2186)
                 # must be read before any exit may be booked.
@@ -27985,11 +28101,11 @@ class StrategyExecutor:
                 and getattr(s, "orphan_recovery_suppressed", False) is True
             ):
                 # Sol r5: fail closed for booking regardless of the row marker.
-                s._restart_booking_refusal = True
+                state["restart_refusal"].add(sid)
             if any(r[2] == _CLOSE_REASON_BROKER_CONTRADICTION for r in rows):
                 # Sol r4: a restart must keep refusing ordinary exit booking.
-                s._broker_contradiction_unresolved = True
-                s._broker_contradiction_marked = True
+                state["unresolved"].setdefault(sid, datetime.utcnow())
+                state["marked"].add(sid)
                 log.critical(
                     "hydration_broker_contradiction_unresolved: strategy_id=%d — open ledger "
                     "row carries the #2186 marker; exit booking stays refused until "
@@ -28001,13 +28117,13 @@ class StrategyExecutor:
                 and _broker_position_contradicts_ledger(rows[0][1], int(s.current_position))
                 and self._broker_contradiction_attributable(s, instrument)
             ):
-                s._ledger_hydration_pending = True
+                state["hydration_pending"].add(sid)
                 log.warning(
                     "hydration_runtime_contradicts_ledger: strategy_id=%d runtime_qty=%d "
                     "ledger_qty=%d — verifying against the current broker position (#2186)",
                     sid, int(s.current_position), rows[0][1],
                 )
-            s._ledger_hydration_checked = True
+            state["hydration_checked"].add(sid)
 
     async def _reconcile_positions(self) -> None:
         """Reconcile DB position state with actual NinjaTrader positions.
@@ -28218,16 +28334,17 @@ class StrategyExecutor:
             # through the debounced, locked verdict. A disagreement (db != nt) is
             # judged by the normal branch further down instead (one observation
             # per cycle, never double-counted).
-            if (getattr(strategy, "_ledger_hydration_pending", False) is True):
+            hydration_pending = StrategyExecutor._c2186_state(self)["hydration_pending"]
+            if int(strategy.id) in hydration_pending:
                 if db_pos == 0:
-                    strategy._ledger_hydration_pending = False
+                    hydration_pending.discard(int(strategy.id))
                 elif db_pos == nt_pos:
                     hydration_verdict = await self._broker_contradiction_verdict(
                         strategy, instrument, db_pos, nt_pos, "hydration_runtime_vs_ledger",
                         force_ledger_check=True,
                     )
                     if hydration_verdict != "hold":
-                        strategy._ledger_hydration_pending = False
+                        hydration_pending.discard(int(strategy.id))
                     if hydration_verdict != "none":
                         continue
 
