@@ -159,3 +159,83 @@ async def test_restart_with_unresolved_entry_keeps_the_durable_gate_and_never_du
     assert any(e["kind"] == "unbooked_broker_exit" for e in result.technical)
     strategy_diffs, _technical_diffs = H.split_diffs(diffs, result)
     assert strategy_diffs == [], strategy_diffs[:6]
+
+
+# ---------------------------------------------------------------------------
+# 2. Sibling (OCO) over-fill
+# ---------------------------------------------------------------------------
+
+
+async def _dual_touch_case(monkeypatch):
+    base = two_day_bars()
+    bt0, _r, _d = await replay(_mr_case(base), monkeypatch)
+    target = bt0[3]
+    o, t = float(base.loc[target.entry_bar, "Open"]), 0.25
+    df = H.synthetic_bars("2026-10-05 12:00", "2026-10-07 23:30", seed=11, start_price=20000.0, tick_size=t,
+                          vol_ticks=6, quiet_et=(6, 7),
+                          regimes=[("2026-10-05 12:00", 0, 1.0), ("2026-10-06 14:00", 1.2, 1.0),
+                                   ("2026-10-06 18:00", -1.2, 1.2), ("2026-10-07 15:00", 0, 0.8)],
+                          # Both legs (SL 60 / TP 80 ticks) inside the entry bar's range.
+                          overrides={str(target.entry_bar): (o, o + 84 * t, o - 84 * t, o)})
+    return target, _mr_case(df)
+
+
+async def _oco(monkeypatch, caplog, mode, end_label=None):
+    target, case = await _dual_touch_case(monkeypatch)
+    decision = target.entry_bar - ONE_MIN
+
+    async def _hook(live, label):
+        if label == decision:
+            live.broker.oco_double_fill_next = mode
+
+    caplog.set_level(logging.INFO, logger="src.live.executor")
+    bt, result, diffs, live = await replay_live(case, monkeypatch, on_step=_hook, real_reconcile=True,
+                                                end_label=end_label(target) if end_label else None)
+    assert live.store.unexpected == [], live.store.unexpected[:3]
+    assert [e["mode"] for e in result.broker_events if e["kind"] == "oco_double_fill"] == [mode]
+    return target, bt, result, diffs, live
+
+
+@pytest.mark.asyncio
+async def test_oco_sibling_fill_after_a_booked_exit_is_contained_as_an_orphan(monkeypatch, caplog):
+    """First leg (SL) is observed flat and booked; the sibling TP execution then
+    opens the opposite side. Production: reconcile refuses an automatic close
+    without ledger evidence, quarantines the seat (recovery suppressed) and pages."""
+    target, _bt, result, diffs, live = await _oco(monkeypatch, caplog, "observed_flat_then_reversed")
+    trip = next(t for t in result.trades if t.entry_bar == target.entry_bar)
+    assert (trip.exit_reason, trip.exit_bar) == ("SL", target.entry_bar)   # the strategy's own exit
+    assert "reconcile_orphan_flatten_refused_missing_ledger_evidence" in caplog.text
+    assert live.store.orphan_quarantined_at is not None and live.store.orphan_recovery_suppressed
+    assert any(p["kind"] == "reconcile_mismatch" for p in result.recorder.pages)
+    assert [o for o in result.orders if o.command != "place"] == [], "no automatic close"
+    assert len(_places(result, since=target.entry_bar + ONE_MIN)) == 0, "no new entry on a quarantined seat"
+    # The extra (sibling) fill is never a strategy trade.
+    assert [t.entry_bar for t in result.trades if t.entry_bar > target.entry_bar] == []
+    strategy_diffs, technical_diffs = H.split_diffs(diffs, result)
+    assert strategy_diffs == [], strategy_diffs[:6]
+    assert technical_diffs and all(d.startswith("MISSING_LIVE") for d in technical_diffs)
+
+
+def _before_session_close(target):
+    # Stop before the 16:59 ET session flatten: the replay models that flatten
+    # with a harness closeposition, which is not the production strict-preflight
+    # path, so it must not decide what happens to an over-filled seat.
+    return target.entry_bar + pd.Timedelta(minutes=45)
+
+
+@pytest.mark.asyncio
+async def test_oco_over_fill_observed_reversed_is_paged_and_never_a_strategy_exit(monkeypatch, caplog):
+    """Both legs fill before the next poll: the executor only ever sees the net
+    reversed position. Production pages the mismatch; the strategy's SL exit is
+    not booked and nothing about the over-fill becomes a matched trade."""
+    target, _bt, result, diffs, live = await _oco(monkeypatch, caplog, "observed_reversed",
+                                                  end_label=_before_session_close)
+    assert "reconcile_position_mismatch" in caplog.text
+    assert any(p["kind"] == "reconcile_mismatch" for p in result.recorder.pages)
+    trip = next(t for t in result.trades if t.entry_bar == target.entry_bar)
+    assert trip.exit_reason == "OPEN", "the over-filled trip must not be booked as a strategy exit"
+    assert len(_places(result, since=target.entry_bar + ONE_MIN)) == 0
+    assert [o for o in result.orders if o.command != "place"] == []
+    strategy_diffs, technical_diffs = H.split_diffs(diffs, result)
+    assert strategy_diffs == [], strategy_diffs[:6]
+    assert any(f"entry_bar={target.entry_bar}" in d for d in technical_diffs)

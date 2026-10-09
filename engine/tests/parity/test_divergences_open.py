@@ -25,6 +25,13 @@ D6  Session-open catch-up. Before the window opens can_enter() is False so
     generate_signal never runs and the watermark stays put; on the first in-session
     tick the widened lookback (≤30 bars, ≤30 min) enters a signal formed BEFORE the
     session. The backtest masks that signal (entry bar outside the session).
+D7  #750 marketable-limit A/B entry (``RALPH_CROSSTRADE_LIMIT_FORMAT_SEATS`` /
+    ``RALPH_CROSSTRADE_ORDER_FORMAT=limit``): the webhook carries
+    ``order_type=limit`` + ``limit_price`` (signal close ± buffer) where the
+    declared fill model assumes a MARKET entry at the next open. Dormant unless
+    configured; see test_broker_adverse_1901.py for the detection proof.
+D8  OCO over-fill observed as a net reversal is adopted as the seat's position
+    ("trusting NinjaTrader") with the ledger row unchanged and no quarantine.
 """
 from __future__ import annotations
 
@@ -82,3 +89,31 @@ async def test_D6_session_open_catch_up_of_pre_session_signal(monkeypatch):
                     and t.signal_bar < t.entry_bar - __import__("pandas").Timedelta(minutes=10)]
     assert open_entries, "fixture must contain a pre-session signal caught up at the open"
     assert diffs == [], _fmt(diffs)
+
+
+@pytest.mark.asyncio
+async def test_D8_oco_over_fill_reversal_adopted_without_containment(monkeypatch, caplog):
+    """D8 (#1901 GAP-2): both OCO bracket legs fill before the next poll, so the
+    executor only sees the net REVERSED broker position. ``_check_fills_crosstrade``
+    matches the open position by instrument only (still_open), and the periodic
+    ``_reconcile_positions`` takes the ``db != 0 and nt != 0`` branch:
+    ``reconcile_position_mismatch — trusting NinjaTrader`` sets
+    ``current_position`` to the reversed quantity. The open ``live_positions`` row
+    still carries the original side/basis, and the seat is NOT quarantined, so an
+    unresolved broker state becomes the strategy's position of record (the
+    eventual close is booked through ``_close_position`` against that row).
+    Invariant asserted: after reconciliation the runtime position must agree with
+    the open ledger row, or the seat must be held by quarantine.
+    """
+    from tests.parity.test_broker_adverse_1901 import _before_session_close, _oco
+
+    _target, _bt, result, _diffs, live = await _oco(monkeypatch, caplog, "observed_reversed",
+                                                    end_label=_before_session_close)
+    open_rows = [p for p in live.store.positions.values() if p.closed_at is None]
+    assert len(open_rows) == 1
+    runtime, ledger = int(result.strategy.current_position), int(open_rows[0].quantity)
+    contained = live.store.orphan_quarantined_at is not None
+    assert runtime == ledger or contained, (
+        f"runtime current_position={runtime} contradicts open ledger quantity={ledger} "
+        f"and the seat is not quarantined (broker net={live.broker.position and live.broker.position.side})"
+    )
