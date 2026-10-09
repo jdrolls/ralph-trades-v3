@@ -360,6 +360,31 @@ class BrokerOrder:
     tp_ticks: Optional[int]
     sl_ticks: Optional[int]
     raw: dict
+    limit_price: Optional[float] = None          # order_type=limit entries (#750 A/B)
+    fill_after: Optional[pd.Timestamp] = None    # adverse: late acknowledgement / fill
+    never_fill: bool = False                     # adverse: accepted, never acknowledged
+
+
+# NinjaTrader semantics of the CrossTrade atomic bracket webhook: the
+# ``take_profit=Nticks`` leg is a LIMIT order and ``stop_loss=Nticks`` a STOP
+# (stop-market) order, OCO-linked. The webhook carries ticks, not leg types, so
+# this is the broker's mapping, not something the harness chooses.
+NT_BRACKET_LEG_TYPES = {"take_profit": "limit", "stop_loss": "stop"}
+
+
+def declared_order_mechanics(fill_model) -> dict:
+    """Order types the backtester's DECLARED fill model assumes.
+
+    entry: ``entry_slippage_model='volatility_impact'`` prices a MARKET entry at
+    the next bar open (opens[i+1]); stop: ``stop_gap_model`` is a stop order
+    (at_stop / observed_open); target: ``tp_limit_model`` is a resting LIMIT
+    (touch / trade_through). Any model the kernel adds must be mapped here or
+    this raises, so the replay cannot silently compare against a stale constant.
+    """
+    entry = {"volatility_impact": "market"}[fill_model.entry_slippage_model]
+    stop = {"at_stop": "stop", "observed_open": "stop"}[fill_model.stop_gap_model]
+    target = {"touch": "limit", "trade_through": "limit"}[fill_model.tp_limit_model]
+    return {"entry": entry, "stop": stop, "target": target}
 
 
 @dataclass
@@ -374,7 +399,13 @@ class BrokerPosition:
 
 
 class FakeNinjaTrader:
-    """Records webhooks and fills them under the backtester's declared fill model."""
+    """Records webhooks and fills them under the backtester's declared fill model.
+
+    It is also the CrossTrade REST ``/positions`` surface (``get_positions``) and
+    the source of the native NT execution evidence (``native_fills``) the real
+    fill reconciler reads in ``real_reconcile`` replays — the same broker
+    boundary, read from the other direction.
+    """
 
     def __init__(self, *, tick_size: float, fill_model, clock: ReplayClock):
         self.tick = tick_size
@@ -384,9 +415,21 @@ class FakeNinjaTrader:
         self.pending: list[BrokerOrder] = []
         self.position: Optional[BrokerPosition] = None
         self.events: list[dict] = []
+        # Native NT entry executions by broker order seq (what nt_executions /
+        # nt_order_events would hold once the NT feed reconciler ran).
+        self.native_fills: dict[int, dict] = {}
         # Adverse-path knobs: technical outcomes the fake broker can model honestly.
         self.reject_next: Optional[str] = None
         self.partial_fill_next: Optional[int] = None
+        # Late acknowledgement: the next entry's fill is held for N bars
+        # (math.inf = accepted by CrossTrade but never acknowledged/filled).
+        self.ack_delay_next: Optional[float] = None
+        # Sibling (OCO) over-fill on the next dual-touch bar: both bracket legs
+        # fill. "observed_reversed" — the executor's next poll sees only the net
+        # reversed position; "observed_flat_then_reversed" — the poll sees the
+        # flat state after the first leg, the sibling execution arrives later.
+        self.oco_double_fill_next: Optional[str] = None
+        self._late_sibling: Optional[BrokerPosition] = None
         assert fill_model.intrabar_order == "stop_first", fill_model.intrabar_order
         assert fill_model.tp_limit_model == "touch", fill_model.tp_limit_model
 
@@ -415,13 +458,34 @@ class FakeNinjaTrader:
             tp_ticks=int(tp.removesuffix("ticks")) if tp else None,
             sl_ticks=int(sl.removesuffix("ticks")) if sl else None,
             raw=p,
+            limit_price=float(p["limit_price"]) if p.get("limit_price") else None,
         )
         self.orders.append(order)
         if order.command == "place":
+            if self.ack_delay_next is not None:
+                delay, self.ack_delay_next = self.ack_delay_next, None
+                if math.isinf(delay):
+                    order.never_fill = True
+                    self.events.append({"kind": "ack_withheld", "at": order.sent_at, "seq": order.seq})
+                else:
+                    order.fill_after = order.sent_at.floor("min") + pd.Timedelta(minutes=int(delay))
+                    self.events.append({"kind": "ack_delayed", "at": order.sent_at, "seq": order.seq,
+                                        "fill_after": order.fill_after})
             self.pending.append(order)
         elif order.command in ("closeposition", "flatten"):
             self.pending.append(order)
         return {"status": "ok"}
+
+    # CrossTradeClient REST surface used by CrossTradeTrader.get_positions --------
+    async def get_positions(self, account_name: Optional[str] = None, raise_on_degraded: bool = False):
+        pos = self.position
+        if pos is None or (account_name is not None and account_name.strip() != pos.order.account):
+            return []
+        return [{
+            "account": pos.order.account, "instrument": pos.order.instrument,
+            "marketPosition": "Long" if pos.side > 0 else "Short", "quantity": int(pos.qty),
+            "averagePrice": float(pos.entry_price), "unrealizedProfitLoss": 0.0,
+        }]
 
     # Fill simulation ----------------------------------------------------------
     def _round(self, price: float) -> float:
@@ -429,8 +493,24 @@ class FakeNinjaTrader:
 
     def process_bar(self, label: pd.Timestamp, bar: pd.Series) -> list[dict]:
         """Apply one 1m bar: fill orders sent before it opened, then brackets."""
+        return self.process_entries(label, bar) + self.process_brackets(label, bar)
+
+    def _entry_price(self, order: BrokerOrder, side: int, o: float, h: float, l: float) -> Optional[float]:
+        if order.order_type == "limit" and order.limit_price is not None:
+            lim = order.limit_price
+            if side > 0:
+                return o if o <= lim else (lim if l <= lim else None)
+            return o if o >= lim else (lim if h >= lim else None)
+        return o
+
+    def process_entries(self, label: pd.Timestamp, bar: pd.Series) -> list[dict]:
+        """Orders working at this bar's open: entries and flattens."""
         fills: list[dict] = []
         o, h, l, c = (float(bar[k]) for k in ("Open", "High", "Low", "Close"))
+        if self._late_sibling is not None:
+            # The sibling leg's execution arrives after the poll saw the flat state.
+            self.position, self._late_sibling = self._late_sibling, None
+            self.events.append({"kind": "late_sibling_fill", "at": label, "seq": self.position.order.seq})
         still = []
         for order in self.pending:
             # Declared model: a market order fills at the OPEN of the bar whose
@@ -442,6 +522,9 @@ class FakeNinjaTrader:
                 continue
             if label < order.sent_at.floor("min") :
                 still.append(order)
+                continue
+            if order.never_fill or (order.fill_after is not None and label < order.fill_after):
+                still.append(order)  # adverse: acknowledgement/fill not (yet) delivered
                 continue
             if order.command != "place":
                 if self.position is not None:
@@ -455,18 +538,32 @@ class FakeNinjaTrader:
                 self.events.append({"kind": "order_while_positioned", "at": label, "seq": order.seq})
                 continue
             side = 1 if order.action == "buy" else -1
+            entry = self._entry_price(order, side, o, h, l)
+            if entry is None:
+                self.events.append({"kind": "limit_resting", "at": label, "seq": order.seq})
+                still.append(order)
+                continue
             qty = order.qty
             if self.partial_fill_next is not None:
                 qty, self.partial_fill_next = self.partial_fill_next, None
                 self.events.append({"kind": "partial_fill", "at": label, "seq": order.seq,
                                     "requested": order.qty, "filled": qty})
-            entry = o
             stop = self._round(entry - side * order.sl_ticks * self.tick) if order.sl_ticks else None
             target = self._round(entry + side * order.tp_ticks * self.tick) if order.tp_ticks else None
             self.position = BrokerPosition(order, side, qty, label, entry, stop, target)
+            # Native execution time: never before the send instant.
+            nt_time = (max(label, order.sent_at) + pd.Timedelta(seconds=1)).to_pydatetime()
+            self.native_fills[order.seq] = {"bar": label, "price": entry, "qty": qty, "side": side,
+                                            "nt_time": nt_time, "instrument": order.instrument}
             fills.append({"kind": "entry", "bar": label, "price": entry, "side": side, "qty": qty, "seq": order.seq,
                           "stop": stop, "target": target})
         self.pending = still
+        return fills
+
+    def process_brackets(self, label: pd.Timestamp, bar: pd.Series) -> list[dict]:
+        """Resting OCO bracket legs (stop + limit) against this bar."""
+        fills: list[dict] = []
+        o, h, l, c = (float(bar[k]) for k in ("Open", "High", "Low", "Close"))
         pos = self.position
         if pos is not None and (pos.stop is not None or pos.target is not None):
             hit_stop = pos.stop is not None and (l <= pos.stop if pos.side > 0 else h >= pos.stop)
@@ -474,10 +571,28 @@ class FakeNinjaTrader:
             if hit_stop:  # stop_first: a dual touch resolves to the stop
                 gapped = (o < pos.stop) if pos.side > 0 else (o > pos.stop)
                 px = o if (gapped and self.fill_model.stop_gap_model == "observed_open") else pos.stop
+                if self.oco_double_fill_next and hit_tp and not gapped:
+                    return self._oco_double_fill(label, pos, px)
                 fills.append(self._close(label, px, "SL", at_open=gapped, ambiguous=hit_tp and not gapped))
             elif hit_tp:
                 fills.append(self._close(label, pos.target, "TP", at_open=False))
         return fills
+
+    def _oco_double_fill(self, label, pos: BrokerPosition, stop_px: float) -> list[dict]:
+        """Both OCO legs fill: the stop closes the position, the target (whose
+        OCO cancel lost the race) opens the opposite side with no protection."""
+        mode, self.oco_double_fill_next = self.oco_double_fill_next, None
+        reversed_pos = BrokerPosition(pos.order, -pos.side, pos.qty, label, pos.target, None, None)
+        self.events.append({"kind": "oco_double_fill", "at": label, "seq": pos.order.seq, "mode": mode,
+                            "first": ("SL", stop_px), "second": ("TP", pos.target),
+                            "net_after": -pos.side * pos.qty})
+        if mode == "observed_reversed":
+            self.position = reversed_pos
+            return [{"kind": "reversal", "bar": label, "seq": pos.order.seq, "net_after": -pos.side * pos.qty}]
+        assert mode == "observed_flat_then_reversed", mode
+        fill = self._close(label, stop_px, "SL", at_open=False, ambiguous=True)
+        self._late_sibling = reversed_pos
+        return [fill]
 
     def _close(self, label, price, reason, *, at_open, ambiguous=False) -> dict:
         pos = self.position
@@ -569,7 +684,85 @@ class FakeDB:
             return SimpleNamespace(fetchone=lambda: (1,))
         if sql.startswith("UPDATE live_strategies SET daily_pnl"):
             return SimpleNamespace(rowcount=1)
+        rows = self._real_reconcile_statement(sql, params or {})
+        if rows is not None:
+            return rows
+        st.unexpected.append(sql[:200])
         raise AssertionError(f"parity FakeDB: unexpected statement: {sql[:200]}")
+
+    def _real_reconcile_statement(self, sql: str, params: dict):
+        """Statements of the REAL entry booker / quarantine / reconcile paths.
+
+        Used only by ``real_reconcile`` replays: ``_quarantine_unconfirmed_entry``,
+        ``_clear_orphan_state``, ``_quarantine_orphan``, ``_preflight_ct_entry_booking``,
+        ``_pending_entry_open_position_match``, ``_create_position`` and
+        ``_reconcile_positions`` run for real against this durable store.
+        """
+        st = self.store
+        sid = st.seat_id
+
+        def _open_rows():
+            return sorted((p for p in st.positions.values()
+                           if p.live_strategy_id == sid and p.closed_at is None),
+                          key=lambda p: (p.opened_at, p.id))
+
+        # --- orphan / unconfirmed-entry gate ---------------------------------
+        if sql.startswith("UPDATE live_strategies SET orphan_quarantined_at = :ts, updated_at = NOW()"):
+            if st.orphan_quarantined_at is not None:
+                return SimpleNamespace(rowcount=0)
+            st.orphan_quarantined_at = params["ts"]
+            return SimpleNamespace(rowcount=1)
+        if sql.startswith("UPDATE live_strategies SET orphan_quarantined_at = NULL, orphan_recovery_suppressed = FALSE"):
+            if st.orphan_recovery_suppressed:
+                return SimpleNamespace(rowcount=0)
+            st.orphan_quarantined_at = None
+            return SimpleNamespace(rowcount=1)
+        if sql.startswith("UPDATE live_strategies SET orphan_quarantined_at = COALESCE(orphan_quarantined_at, :ts)"):
+            st.orphan_quarantined_at = st.orphan_quarantined_at or params["ts"]
+            if "orphan_recovery_suppressed = TRUE" in sql or params.get("recovery_suppressed"):
+                st.orphan_recovery_suppressed = True
+            return SimpleNamespace(rowcount=1)
+        if sql.startswith("DELETE FROM alert_dedup"):
+            return SimpleNamespace(rowcount=0)
+        if "copy_path_canary_leases" in sql:
+            return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [])
+        # --- entry booking (preflight, ownership, _create_position) ----------
+        if sql.startswith("SELECT live_order_id, quantity, price, filled_at FROM live_fills"):
+            rows = [_Row(**f) for f in st.live_fills if f["live_order_id"] == params["order_id"]]
+            return SimpleNamespace(fetchall=lambda: rows)
+        if ("FROM live_positions WHERE live_strategy_id = :strategy_id AND closed_at IS NULL "
+                "ORDER BY opened_at ASC" in sql):
+            rows = _open_rows()
+            return SimpleNamespace(fetchall=lambda: rows)
+        if ("FROM live_positions WHERE live_strategy_id = :strategy_id AND closed_at IS NOT NULL "
+                "AND opened_at = :native_time" in sql):
+            rows = [p for p in st.positions.values() if p.live_strategy_id == sid
+                    and p.closed_at is not None and p.opened_at == params["native_time"]]
+            return SimpleNamespace(fetchall=lambda: rows)
+        if sql.startswith("SELECT pg_advisory_xact_lock"):
+            return SimpleNamespace(rowcount=1)
+        if sql.startswith("SELECT is_enabled FROM live_strategies WHERE id = :sid"):
+            return SimpleNamespace(fetchone=lambda: (True,))
+        if "FROM live_positions WHERE live_strategy_id = :sid AND closed_at IS NULL LIMIT 1" in sql:
+            rows = _open_rows()
+            return SimpleNamespace(fetchone=lambda: rows[0] if rows else None)
+        if sql.startswith("INSERT INTO live_positions"):
+            pid = st.next_position_id or (max(st.positions, default=20_000) + 1)
+            st.positions[pid] = _Row(
+                id=pid, live_strategy_id=params["sid"], contract_symbol=params["sym"],
+                quantity=params["qty"], avg_entry_price=params["price"], entry_v0_mark=params["ev0"],
+                opened_at=params["opened_at"], closed_at=None,
+                effective_account=params["effective_account"], stop_order_id=None,
+                take_profit_order_id=None, realized_pnl=None)
+            return SimpleNamespace(rowcount=1)
+        if sql.startswith("UPDATE live_strategies SET current_position = :position"):
+            st.current_position = params["position"]
+            return SimpleNamespace(rowcount=1)
+        # --- periodic reconcile ------------------------------------------------
+        if "FROM live_positions WHERE closed_at IS NULL AND live_strategy_id = ANY(:strategy_ids)" in sql:
+            rows = [p for p in _open_rows() if p.live_strategy_id in params["strategy_ids"]]
+            return SimpleNamespace(fetchall=lambda: rows)
+        return None
 
 
 @dataclass
@@ -600,6 +793,13 @@ class SeatStore:
     booking_time: Optional[datetime] = None
     hydration_error: Optional[Exception] = None    # adverse: ledger read fails
     hydration_delay_s: float = 0.0                 # adverse: slow ledger read
+    # Durable unconfirmed-entry / orphan gate (live_strategies columns) and the
+    # live_fills receipts the real entry booker writes (real_reconcile replays).
+    orphan_quarantined_at: Optional[datetime] = None
+    orphan_recovery_suppressed: bool = False
+    live_fills: list = field(default_factory=list)
+    next_position_id: Optional[int] = None
+    unexpected: list = field(default_factory=list)
 
     def row(self) -> _Row:
         cfg = instrument_config(self.instrument_id.split(".")[0])
@@ -617,8 +817,9 @@ class SeatStore:
             daily_pnl=self.daily_pnl, total_pnl=self.total_pnl,
             last_signal_time=self.last_signal_time, last_trade_date=self.last_trade_date,
             point_value=cfg["point_value"], tick_value=cfg["tick_size"] * cfg["point_value"],
-            strategy_name=self.strategy_type, orphan_quarantined_at=None,
-            orphan_recovery_suppressed=False, entry_timing_mode=self.entry_timing_mode,
+            strategy_name=self.strategy_type, orphan_quarantined_at=self.orphan_quarantined_at,
+            orphan_recovery_suppressed=self.orphan_recovery_suppressed,
+            entry_timing_mode=self.entry_timing_mode,
             follower_accounts=[], follower_firms=[], historical_pnl=0.0,
             has_real_prop_account=False,
         )
@@ -632,10 +833,12 @@ class LiveRecorder:
     evidence: list = field(default_factory=list)
     notifications: list = field(default_factory=list)
     rejections: list = field(default_factory=list)
+    pages: list = field(default_factory=list)           # operator pages (real_reconcile)
+    booked_receipts: list = field(default_factory=list) # _update_order_fill calls
 
 
 def build_executor(monkeypatch, *, store: SeatStore, feed: FakeFeed, broker: FakeNinjaTrader,
-                   recorder: LiveRecorder):
+                   recorder: LiveRecorder, real_reconcile: bool = False):
     """A StrategyExecutor wired to fakes at the I/O seams only."""
     import src.live.executor as ex_mod
     from src.crosstrade.trading import CrossTradeTrader
@@ -673,8 +876,12 @@ def build_executor(monkeypatch, *, store: SeatStore, feed: FakeFeed, broker: Fak
 
     # --- persistence / notification seams (recorded) ---------------------------
     def _record_order(strategy, signal, result, **kw):
+        status = getattr(result, "status", None)
+        # live_orders.id ↔ the webhook the fake broker just accepted (the NT
+        # reconciler's matched_order_id link).
+        broker_seq = broker.orders[-1].seq if (status in ("Sent", "Unknown") and broker.orders) else None
         recorder.orders.append({"strategy_id": strategy.id, "signal": dict(signal),
-                                "status": getattr(result, "status", None), **kw})
+                                "status": status, "broker_seq": broker_seq, **kw})
         return len(recorder.orders)
 
     def _quarantine(strategy, instrument, _qty):
@@ -724,7 +931,93 @@ def build_executor(monkeypatch, *, store: SeatStore, feed: FakeFeed, broker: Fak
         yield FakeDB(store)
 
     ex._last_exit_session_factory = _ledger_session
+    if real_reconcile:
+        _install_real_reconcile_seams(ex, store=store, broker=broker, recorder=recorder)
     return ex
+
+
+def _install_real_reconcile_seams(ex, *, store: SeatStore, broker: FakeNinjaTrader, recorder: LiveRecorder):
+    """Run the REAL fill reconciler, entry booker, quarantine and reconcile code.
+
+    Production decision logic is used unmodified: ``_quarantine_unconfirmed_entry``
+    (pre-send claim), ``_check_fills_crosstrade`` (pending resolution, 60 s
+    timeout, entry-only recovery, re-quarantine), ``_resolve_entry_fill_price``,
+    ``_lookup_broker_fill_time``, ``_preflight_ct_entry_booking``,
+    ``_pending_entry_open_position_match``, ``_create_position``,
+    ``_clear_orphan_state``, ``_quarantine_orphan`` and ``_reconcile_positions``.
+    Their SQL is answered by ``FakeDB`` from the durable ``SeatStore``.
+
+    Faked only at the NT-feed / broker seams:
+      * ``_lookup_bound_entry_fills`` — the nt_executions ⋈ live_orders ⋈
+        nt_order_events read. Answers ``matched`` only when the fake broker
+        actually filled the linked webhook (``broker.native_fills``).
+      * ``_release_native_rejected_entry`` — #2113 native-rejection proof from
+        nt_order_events; the fake broker never natively rejects, so False.
+      * ``_update_order_fill`` / ``_record_fill`` — receipt writers (recorded;
+        ``live_fills`` rows feed the real preflight on later passes).
+      * ``_try_save_bracket_order_ids`` — CrossTrade REST /orders; stamps the
+        bracket leg ids the NT broker created.
+      * operator pages — recorded in ``recorder.pages``.
+    """
+    for name in ("_quarantine_unconfirmed_entry", "_clear_orphan_state"):
+        ex.__dict__.pop(name, None)  # the real methods
+
+    def _unwind(strategy, acquired_at, reason):
+        strategy.orphan_quarantined_at = None
+        store.orphan_quarantined_at = None
+
+    ex._unwind_unconfirmed_entry_quarantine = _unwind
+
+    def _lookup_bound_entry_fills(order_db_id, account, base_symbol, action, expected_quantity,
+                                  expected_strategy_id=None):
+        if not order_db_id or order_db_id > len(recorder.orders):
+            return {"status": "missing_identity"}
+        seq = recorder.orders[order_db_id - 1].get("broker_seq")
+        nf = broker.native_fills.get(seq) if seq else None
+        if nf is None:
+            return {"status": "no_native_fill"}
+        return {"status": "matched", "price": float(nf["price"]), "nt_time": nf["nt_time"],
+                "quantity": int(nf["qty"]), "native_order_id": f"E-{seq}",
+                "native_instrument": nf["instrument"]}
+
+    async def _no_native_rejection(pending):
+        return False
+
+    def _update_order_fill(order_db_id, fill_price, quantity, fill_timestamp=""):
+        recorder.booked_receipts.append({"order_db_id": order_db_id, "price": fill_price,
+                                         "quantity": quantity, "at": fill_timestamp})
+
+    def _record_fill(order_db_id, price, quantity, fill_timestamp=None, **kw):
+        store.live_fills.append({"live_order_id": int(order_db_id), "quantity": int(quantity),
+                                 "price": float(price),
+                                 "filled_at": datetime.fromisoformat(fill_timestamp)})
+        return True
+
+    async def _save_bracket_ids(strategy, account_name):
+        pos = broker.position
+        rows = [p for p in store.positions.values() if p.live_strategy_id == strategy.id and p.closed_at is None]
+        if pos is not None and len(rows) == 1:
+            seq = pos.order.seq
+            rows[0].stop_order_id = f"SL-{seq}" if pos.stop is not None else None
+            rows[0].take_profit_order_id = f"TP-{seq}" if pos.target is not None else None
+
+    def _page(kind):
+        async def _rec(*a, **k):
+            recorder.pages.append({"kind": kind, "args": a, "kw": k})
+        return _rec
+
+    ex._lookup_bound_entry_fills = _lookup_bound_entry_fills
+    ex._release_native_rejected_entry = _no_native_rejection
+    ex._update_order_fill = _update_order_fill
+    ex._record_fill = _record_fill
+    ex._try_save_bracket_order_ids = _save_bracket_ids
+    ex._notify_reconcile_mismatch = _page("reconcile_mismatch")
+    ex._notify_flatten_deadline_missed = _page("flatten_deadline_missed")
+    ex._notify_suspect_fill_booked = _page("suspect_fill")
+    ex._schedule_ambiguous_reconcile_positions_page = (
+        lambda *a, **k: recorder.pages.append({"kind": "ambiguous_positions", "args": a}))
+    ex._last_mismatch_alert_sent = {}
+    ex._post_session_flatten_failures = {}
 
 
 def feed_now(broker: FakeNinjaTrader) -> datetime:
@@ -739,7 +1032,7 @@ def store_save(store: SeatStore, s) -> None:
     store.last_trade_date = s.last_trade_date
 
 
-async def load_seat(ex, monkeypatch, store: SeatStore) -> Any:
+async def load_seat(ex, monkeypatch, store: SeatStore, *, real_reconcile: bool = False) -> Any:
     import src.live.executor as ex_mod
 
     fake_db = FakeDB(store)
@@ -749,6 +1042,8 @@ async def load_seat(ex, monkeypatch, store: SeatStore) -> Any:
         yield fake_db
 
     monkeypatch.setattr(ex_mod, "get_db", _get_db)
+    if real_reconcile:
+        monkeypatch.setattr(ex_mod, "get_db_bounded", lambda **_timeouts: _get_db())
     await ex.load_strategies()
     assert len(ex.strategies) == 1, "load_strategies did not load the parity seat"
     return ex.strategies[0]
@@ -846,6 +1141,10 @@ class ParityTrade:
     order_type: Optional[str] = None
     timing: Optional[str] = None
     signal_bar: Optional[pd.Timestamp] = None
+    limit_price: Optional[float] = None       # entry limit price the webhook carried
+    sl_order_type: Optional[str] = None       # NT leg type of stop_loss=… (stop)
+    tp_order_type: Optional[str] = None       # NT leg type of take_profit=… (limit)
+    technical: Optional[str] = None           # technical fault attached to this trip
 
 
 @dataclass
@@ -857,12 +1156,14 @@ class ReplayResult:
     recorder: LiveRecorder
     executor: Any
     strategy: Any
+    technical: list = field(default_factory=list)   # technical faults (never strategy trades)
 
 
 class LiveReplay:
     """Steps a live executor bar-by-bar against a fixture frame."""
 
-    def __init__(self, monkeypatch, *, df_1m: pd.DataFrame, store: SeatStore, settings_env: Optional[dict] = None):
+    def __init__(self, monkeypatch, *, df_1m: pd.DataFrame, store: SeatStore, settings_env: Optional[dict] = None,
+                 real_reconcile: bool = False):
         import src.live.executor as ex_mod  # noqa: F401  (import after conftest stub)
 
         self.mp = monkeypatch
@@ -882,6 +1183,11 @@ class LiveReplay:
         self._sym = sym
         self._open: Optional[ParityTrade] = None
         self._signal_by_seq: dict[int, Any] = {}
+        # real_reconcile: entries are booked by the REAL _check_fills_crosstrade
+        # (and _reconcile_positions runs on its 300 s cadence) instead of _book.
+        self.real_reconcile = real_reconcile
+        self.technical: list[dict] = []
+        self._last_reconcile: Optional[pd.Timestamp] = None
 
     async def start(self, at_label: pd.Timestamp) -> None:
         """(Re)start an executor process with bars visible through ``at_label``."""
@@ -890,8 +1196,9 @@ class LiveReplay:
         if self.broker is None:
             live_tick_size = None
             self.broker = FakeNinjaTrader(tick_size=1.0, fill_model=declared_fill_model(self._sym), clock=self.clock)
-        self.ex = build_executor(self.mp, store=self.store, feed=self.feed, broker=self.broker, recorder=self.recorder)
-        self.strategy = await load_seat(self.ex, self.mp, self.store)
+        self.ex = build_executor(self.mp, store=self.store, feed=self.feed, broker=self.broker, recorder=self.recorder,
+                                 real_reconcile=self.real_reconcile)
+        self.strategy = await load_seat(self.ex, self.mp, self.store, real_reconcile=self.real_reconcile)
         self.broker.tick = float(self.strategy.tick_size)
         if self.broker.position is not None:
             # Restart with a broker position: production restores current_position
@@ -906,17 +1213,28 @@ class LiveReplay:
         ``_warmup_position_state``. The broker (and any open position with its
         resting brackets) and the market-data feed survive, as they do in prod.
         """
-        assert not self.ex._pending_orders, "restart with an unresolved entry is not modeled"
+        # Without the real reconciler the replay cannot represent an unresolved
+        # entry across a restart (its quarantine would be a harness stub).
+        assert self.real_reconcile or not self.ex._pending_orders, \
+            "restart with an unresolved entry is modeled only with real_reconcile=True"
+        if self.ex._pending_orders:
+            # Production keeps _pending_orders in memory only; a restart loses
+            # them. The durable unconfirmed-entry gate is what survives.
+            self.technical.append({"kind": "restart_with_unresolved_entry", "at": self.clock.now,
+                                   "pending": [p.get("order_db_id") for p in self.ex._pending_orders]})
         self.ex = build_executor(self.mp, store=self.store, feed=self.feed, broker=self.broker,
-                                 recorder=self.recorder)
-        self.strategy = await load_seat(self.ex, self.mp, self.store)
+                                 recorder=self.recorder, real_reconcile=self.real_reconcile)
+        self.strategy = await load_seat(self.ex, self.mp, self.store, real_reconcile=self.real_reconcile)
         await self.ex._warmup_position_state()
         self.restarts = getattr(self, "restarts", 0) + 1
 
     async def step(self, label: pd.Timestamp) -> TickOutcome:
         bar = self.df.loc[label]
-        for fill in self.broker.process_bar(label, bar):
-            await self._book(fill, label)
+        if self.real_reconcile:
+            await self._step_fills_real(label, bar)
+        else:
+            for fill in self.broker.process_bar(label, bar):
+                await self._book(fill, label)
         self.feed.visible_through = label
         if label in getattr(self, "restart_after_fills", ()):
             # Restart between the bar's fills being booked and its close decision.
@@ -941,8 +1259,76 @@ class LiveReplay:
         self.ticks.append((label, outcome))
         return outcome
 
+    async def _step_fills_real(self, label: pd.Timestamp, bar) -> None:
+        """Broker fills for one bar with the REAL reconciler booking entries.
+
+        Order: orders working at the open fill (entries are NOT booked here) →
+        the executor's fill-check pass (run(): ``_check_fills`` precedes the
+        strategy loop) → the 300 s ``_reconcile_positions`` backstop when due →
+        resting bracket legs. Exits that leave the broker FLAT are booked through
+        the real ``_close_position`` exactly as in the default replay; a broker
+        transition that is not flat (OCO over-fill) is left to the real code.
+        """
+        self.clock.set(label + pd.Timedelta(seconds=2))
+        for fill in self.broker.process_entries(label, bar):
+            if fill["kind"] != "entry":
+                await self._book(fill, label)
+        self.clock.set(label + pd.Timedelta(seconds=4))
+        await self._real_fill_pass(label)
+        for fill in self.broker.process_brackets(label, bar):
+            if fill["kind"] == "reversal":
+                self.technical.append({"kind": "oco_over_fill_reversal", "at": label, "seq": fill["seq"],
+                                       "net_after": fill["net_after"]})
+                continue
+            await self._book(fill, label)
+
+    async def _real_fill_pass(self, label: pd.Timestamp) -> None:
+        s, st = self.strategy, self.store
+        pos = self.broker.position
+        st.next_position_id = 10_000 + pos.order.seq if pos is not None else None
+        await self.ex._check_fills_crosstrade()
+        if s.current_position != 0 and self._open is None:
+            rows = [p for p in st.positions.values() if p.live_strategy_id == s.id and p.closed_at is None]
+            assert len(rows) == 1, f"real booker left {len(rows)} open ledger rows"
+            row = rows[0]
+            seq = row.id - 10_000
+            order = next(o for o in self.broker.orders if o.seq == seq)
+            nf = self.broker.native_fills[seq]
+            st.executions.append({"account": s.broker_account_name, "order_id": f"E-{seq}",
+                                  "matched_position_id": row.id, "matched_order_id": seq,
+                                  "nt_time": nf["nt_time"]})
+            sig = next((o for o in self.recorder.orders if o.get("broker_seq") == seq), {})
+            bpos = self.broker.position if (pos is not None and pos.order.seq == seq) else None
+            late = order.fill_after is not None
+            self._open = ParityTrade(
+                entry_bar=nf["bar"], side="Long" if row.quantity > 0 else "Short",
+                exit_bar=None, exit_reason=None, entry_price=float(row.avg_entry_price), exit_price=None,
+                sl_price=bpos.stop if bpos else None, tp_price=bpos.target if bpos else None,
+                quantity=abs(int(row.quantity)), contract=order.instrument, order_type=order.order_type,
+                timing=sig.get("entry_timing_mode"),
+                signal_bar=pd.Timestamp(sig["signal"]["_bar_time"]) if sig.get("signal", {}).get("_bar_time") else None,
+                limit_price=order.limit_price,
+                sl_order_type=NT_BRACKET_LEG_TYPES["stop_loss"] if order.sl_ticks else None,
+                tp_order_type=NT_BRACKET_LEG_TYPES["take_profit"] if order.tp_ticks else None,
+                technical="late_ack" if late else None,
+            )
+            if late:
+                self.technical.append({"kind": "late_ack_booked", "at": label, "seq": seq,
+                                       "decision_entry_bar": order.sent_at.floor("min"), "entry_bar": nf["bar"]})
+        session_active = bool(s.session and s.session.is_active())
+        if session_active and (self._last_reconcile is None
+                               or label - self._last_reconcile >= pd.Timedelta(minutes=5)):
+            self._last_reconcile = label
+            await self.ex._reconcile_positions()
+
     async def _book(self, fill: dict, label: pd.Timestamp) -> None:
         s = self.strategy
+        if fill["kind"] == "exit" and self.real_reconcile and (s.current_position == 0 or self._open is None):
+            # The broker closed exposure the executor never booked (an unresolved
+            # or orphaned entry): technical, never a strategy trade.
+            self.technical.append({"kind": "unbooked_broker_exit", "at": label, "seq": fill["seq"],
+                                   "reason": fill["reason"], "price": fill["price"]})
+            return
         if fill["kind"] == "entry":
             order = next(o for o in self.broker.orders if o.seq == fill["seq"])
             sig = self.recorder.orders[-1] if self.recorder.orders else {}
@@ -972,6 +1358,9 @@ class LiveReplay:
                 quantity=fill["qty"], contract=order.instrument, order_type=order.order_type,
                 timing=sig.get("entry_timing_mode"),
                 signal_bar=getattr(self, "_last_signal_bar", None),
+                limit_price=order.limit_price,
+                sl_order_type=NT_BRACKET_LEG_TYPES["stop_loss"] if order.sl_ticks else None,
+                tp_order_type=NT_BRACKET_LEG_TYPES["take_profit"] if order.tp_ticks else None,
             )
             if order.tp_ticks is None and order.sl_ticks is None and s.id in self.ex._sl_overlap_flatten_pending:
                 # #1854: the signal bar already traded through the SL distance, so the
@@ -1034,7 +1423,8 @@ class LiveReplay:
         if self._open is not None:
             trades.append(dataclasses.replace(self._open, exit_reason="OPEN"))
         return ReplayResult(trades, list(self.broker.orders), list(self.ticks),
-                            list(self.broker.events), self.recorder, self.ex, self.strategy)
+                            list(self.broker.events), self.recorder, self.ex, self.strategy,
+                            technical=list(self.technical))
 
 
 def _configure_settings(monkeypatch, env: dict) -> None:
@@ -1085,8 +1475,15 @@ def expected_brackets(bt: ParityTrade, *, tp_ticks: int, sl_ticks: int, tick_siz
 
 def diff_trades(bt: list[ParityTrade], live: list[ParityTrade], *, tp_ticks: int, sl_ticks: int,
                 bt_tick_size: float, expected_qty: int, expected_contract_prefix: str,
-                expected_timing: str = "signal_close") -> list[str]:
-    """Structural diff. Empty list ⇔ live reproduced the backtest's trades."""
+                order_mechanics: dict, expected_timing: str = "signal_close") -> list[str]:
+    """Structural diff. Empty list ⇔ live reproduced the backtest's trades.
+
+    ``order_mechanics`` is ``declared_order_mechanics(fill_model)``: the entry /
+    stop / target order types the backtest's declared fill model assumes. Live
+    order types are what the real webhook builder emitted (``order_type``) and
+    what NinjaTrader makes of the bracket fields; a live limit entry also
+    reports its limit price, so a non-marketable limit is visible as such.
+    """
     diffs: list[str] = []
     bt_by_entry = {t.entry_bar: t for t in bt}
     live_by_entry = {t.entry_bar: t for t in live}
@@ -1110,7 +1507,11 @@ def diff_trades(bt: list[ParityTrade], live: list[ParityTrade], *, tp_ticks: int
             ("exit_bar", b.exit_bar, l.exit_bar),
             ("exit_price", b.exit_price, l.exit_price),
             ("quantity", expected_qty, l.quantity),
-            ("order_type", "market", l.order_type),
+            ("order_type", order_mechanics["entry"], l.order_type),
+            ("limit_price", None, l.limit_price) if order_mechanics["entry"] == "market"
+            else ("limit_price", l.limit_price, l.limit_price),
+            ("sl_order_type", order_mechanics["stop"], l.sl_order_type),
+            ("tp_order_type", order_mechanics["target"], l.tp_order_type),
             ("timing", expected_timing, l.timing),
         ]
         if b.exit_reason == "DATA_END" and l.exit_reason == "OPEN":
@@ -1127,3 +1528,51 @@ def diff_trades(bt: list[ParityTrade], live: list[ParityTrade], *, tp_ticks: int
         if not str(l.contract or "").startswith(expected_contract_prefix + " "):
             diffs.append(f"MISMATCH entry_bar={k} contract: expected {expected_contract_prefix} <MM-YY> live={l.contract!r}")
     return diffs
+
+
+# ---------------------------------------------------------------------------
+# Technical-fault attribution (#1901 principle)
+# ---------------------------------------------------------------------------
+
+TECHNICAL_BLOCKS = {"orphan_quarantined"}
+
+
+def _diff_entry_bar(d: str) -> Optional[pd.Timestamp]:
+    if "entry_bar=" not in d:
+        return None
+    return pd.Timestamp(" ".join(d.split("entry_bar=")[1].split(" ")[:2]))
+
+
+def technical_windows(result: "ReplayResult") -> list[tuple[pd.Timestamp, pd.Timestamp, str]]:
+    """Intervals during which the seat was held by a technical fault.
+
+    A window opens at the backtest entry bar the faulted order was meant to
+    fill (or the fault bar) and closes when production released the seat: the
+    technically-booked trip's exit, or the last tick the seat was blocked by the
+    unconfirmed-entry / orphan quarantine. Open-ended faults run to the end.
+    """
+    last = result.ticks[-1][0] if result.ticks else None
+    blocked = [lbl for lbl, o in result.ticks if o.blocked in TECHNICAL_BLOCKS]
+    out = []
+    for ev in result.technical:
+        start = pd.Timestamp(ev.get("decision_entry_bar") or ev["at"]).floor("min")
+        end = last
+        if ev["kind"] == "late_ack_booked":
+            trip = next((t for t in result.trades if t.technical == "late_ack" and t.entry_bar == ev["entry_bar"]), None)
+            end = trip.exit_bar if trip is not None and trip.exit_bar is not None else last
+            # The backtest trip the late fill displaced may run past the live one.
+            end = max([end] + [b + pd.Timedelta(minutes=1) for b in blocked if b >= start])
+        out.append((start, end, ev["kind"]))
+    return out
+
+
+def split_diffs(diffs: list[str], result: "ReplayResult") -> tuple[list[str], list[str]]:
+    """(strategy_diffs, technical_diffs): a diff whose entry bar falls inside a
+    technical window is attributed to that fault, never to the strategy."""
+    windows = technical_windows(result)
+    strategy, technical = [], []
+    for d in diffs:
+        bar = _diff_entry_bar(d)
+        hit = bar is not None and any(a <= bar <= b for a, b, _k in windows)
+        (technical if hit else strategy).append(d)
+    return strategy, technical
