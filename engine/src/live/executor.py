@@ -376,9 +376,24 @@ def _dll_persisted_effective_mark(pos, point_value) -> Optional[float]:
     ``unrealized_pnl``. So a row whose P&L is more than 0.01 below its own
     recompute is an effective mark; a consistent row (or one that cannot be
     recomputed) returns None. No schema change needed.
+
+    NULL ``current_price`` with a finite NON-ZERO ``unrealized_pnl`` is also an
+    effective mark: the effective write can land while the IBKR feed has no
+    bar (nothing to fill ``current_price`` with). That shape cannot come from
+    anywhere else — ``live_positions.unrealized_pnl`` defaults to 0, the INSERT
+    never sets ``current_price``/``unrealized_pnl``, and every normal mark write
+    sets ``current_price`` (30 days of prod rows: zero NULL-price rows with a
+    non-zero unrealized). A NULL-price 0 is a fresh insert and is NOT seeded.
     """
     try:
         persisted = float(pos.unrealized_pnl)
+    except (TypeError, ValueError, AttributeError):
+        return None
+    if not math.isfinite(persisted):
+        return None
+    if getattr(pos, "current_price", None) is None:
+        return persisted if persisted != 0 else None
+    try:
         price = float(pos.current_price)
         entry_v0 = getattr(pos, "entry_v0_mark", None)
         if entry_v0 is not None and float(entry_v0) > 0:

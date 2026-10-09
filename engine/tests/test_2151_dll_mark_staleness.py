@@ -704,13 +704,49 @@ def test_old_normal_mark_not_seeded_no_false_flatten(monkeypatch):
     assert ex.flatten_calls == []
 
 
-def test_unrecomputable_mark_not_seeded(monkeypatch):
+def test_fresh_insert_null_price_zero_not_seeded(monkeypatch):
+    """A fresh INSERT (unrealized_pnl DEFAULT 0, current_price NULL) is not an
+    effective mark and must not floor the stale value at 0."""
+    s = _ng()
+    ex = _executor([s], [_pos(upnl=0.0, cprice=None)], _bars(STALE_TS, 3.270),
+                   monkeypatch=monkeypatch)
+    _capture_fires(monkeypatch)
+    _tick(ex)
+    assert math.isclose(s.unrealized_pnl, -100.0)
+
+
+def test_null_price_nonzero_mark_is_effective_and_seeded(monkeypatch):
     s = _ng()
     ex = _executor([s], [_pos(upnl=-600.0, cprice=None)], _bars(STALE_TS, 3.270),
                    monkeypatch=monkeypatch)
     _capture_fires(monkeypatch)
     _tick(ex)
-    assert math.isclose(s.unrealized_pnl, -100.0)
+    assert math.isclose(s.unrealized_pnl, -600.0)
+
+
+def test_empty_initial_mark_restart_stale_bar_keeps_loss(monkeypatch):
+    """Sol round-4 probe: NT-effective -450 persisted while bars were empty
+    (current_price stays NULL); after a restart a stale IBKR bar recomputes -100
+    — the NULL-price effective row must still hydrate and the breach must hold."""
+    s = _ng(daily_pnl=-100.0)
+    p = _pos(upnl=None, cprice=None)
+    ex = _executor([s], [p], pd.DataFrame(), monkeypatch=monkeypatch)
+    _capture_fires(monkeypatch)
+    ex._dll_nt_marks = lambda *a: {"NG 11-26": (3.255, 3.257)}
+    row = {"cp": None, "upnl": None, "closed": False}
+    persist, _ = _real_persist(ex, monkeypatch, row)
+    ex._persist_dll_effective_marks = persist
+    _tick(ex)
+    assert math.isclose(s.unrealized_pnl, -450.0)
+    assert row["upnl"] == -450.0 and row["cp"] is None
+    p.unrealized_pnl, p.current_price = row["upnl"], row["cp"]
+
+    s2 = _ng(daily_pnl=-100.0)
+    ex2 = _executor([s2], [p], _bars(STALE_TS, 3.270), monkeypatch=monkeypatch)
+    ex2._dll_nt_marks = lambda *a: {}
+    _tick(ex2)
+    assert math.isclose(s2.unrealized_pnl, -450.0)
+    assert ex_mod._unrealized_dll_breached(s2.daily_pnl, s2.unrealized_pnl, s2.daily_loss_limit)
 
 
 def test_effective_mark_durable_across_restart(monkeypatch):
