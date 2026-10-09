@@ -46,21 +46,28 @@ EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
 # deploy-plane tooling, not producer code.
 #
 # REPINNING to a new epoch happens only after a deliberate epoch cutover
-# (docs/INVENTORY_CUTOVER.md): change the 40-hex revision in ALL THREE places
-# below (both ExecStartPre lines and RALPH_CODE_REVISION) together with the
-# --target-epoch key. scripts/__tests__/ensure_firm_score_producer_tree.test.sh
-# asserts they agree. The next run repins the clean worktree in place.
+# (docs/INVENTORY_CUTOVER.md): change the 40-hex revision in ALL FOUR places:
+# every ExecStart line plus both ExecStartPre lines, together with every
+# --target-epoch key.
+# scripts/__tests__/ensure_firm_score_producer_tree.test.sh asserts they agree.
+# The next run repins the clean worktree in place.
 ExecStartPre=%h/live/ralph-trades-v3/scripts/ensure-firm-score-producer-tree.sh 339a257b9f75e45d3705052baccf84e3d1fcd5bd %h/live/ralph-trades-v3 %h/ralph-worktrees/firm-score-producer
 ExecStartPre=%h/live/ralph-trades-v3/scripts/verify-firm-score-epoch-source.sh 339a257b9f75e45d3705052baccf84e3d1fcd5bd %h/ralph-worktrees/firm-score-producer
+# issue #2126: Apex is not in ALL_FIRM_CONFIGS; at this pinned revision, --firm
+# apex is the only way to score it. Keep this unit-only pass (no epoch repin).
+# Type=oneshot runs these ExecStart lines sequentially: a failed all-firms pass
+# skips Apex and pages through ExecStopPost. They finish around 07:40 UTC, well
+# before ralph-winner-refresh at 11:00 UTC.
 # Wrapper applies nice + ionice for CPU politeness
 ExecStart=/usr/bin/env RALPH_CODE_REVISION=339a257b9f75e45d3705052baccf84e3d1fcd5bd %h/ralph-worktrees/firm-score-producer/scripts/run-firm-score.sh --max-hours 4 --run-mode nightly --target-epoch firm-score-corrected-economics-v2-339a257b-clean
+ExecStart=/usr/bin/env RALPH_CODE_REVISION=339a257b9f75e45d3705052baccf84e3d1fcd5bd %h/ralph-worktrees/firm-score-producer/scripts/run-firm-score.sh --firm apex --max-hours 2 --run-mode nightly --target-epoch firm-score-corrected-economics-v2-339a257b-clean
 # Page on ANY failure, including an ExecStartPre refusal: the worker's own
 # alerting never runs when the fence stops it, which is exactly how #2107 stayed
 # silent for three weeks. ExecStopPost= (not OnFailure=) per #1341; the observer
 # always exits 0 and sends CRITICAL through notify.sh.
 ExecStopPost=/bin/bash %h/live/ralph-trades-v3/scripts/notify-unit-failure.sh ralph-firm-score.service
-# Hard ceiling: never run longer than 5 hours even if --max-hours slips
-TimeoutStartSec=18000
+# Hard ceiling: 7h covers the sequential 4h all-firms pass, 2h Apex pass, and fences.
+TimeoutStartSec=25200
 StandardOutput=journal
 StandardError=journal
 
