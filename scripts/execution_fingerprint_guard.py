@@ -35,6 +35,8 @@ Standard library only: never imports the files it inspects.
 from __future__ import annotations
 
 import argparse
+import copy
+import functools
 import ast
 import hashlib
 import json
@@ -224,9 +226,16 @@ def _find_symbol(tree: ast.Module, symbol: str) -> ast.AST:
     raise SymbolNotFound(symbol)  # pragma: no cover
 
 
+@functools.lru_cache(maxsize=64)
+def _parse(source: str) -> ast.Module:
+    """Parse once per distinct source text.  Callers must never mutate the
+    returned tree (strip a deep copy instead)."""
+    return ast.parse(source)
+
+
 def symbol_hash_from_source(source: str, symbol: str) -> str:
-    node = _find_symbol(ast.parse(source), symbol)
-    node = _Strip().visit(node)
+    node = _find_symbol(_parse(source), symbol)
+    node = _Strip().visit(copy.deepcopy(node))
     payload = json.dumps(_serialize(node), sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(payload.encode()).hexdigest()
 
@@ -294,11 +303,11 @@ def discover_dependencies(root: Path, path: str, symbol: str, cache: dict) -> se
     """Refs (``path::symbol``) of constants/defaults/settings read by a mapped
     function.  Functions and classes are not reported (see Coverage gaps)."""
     root = Path(root)
-    tree = ast.parse(_read(root, path, cache))
+    tree = _parse(_read(root, path, cache))
     node = _find_symbol(tree, symbol)
     if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return set()
-    node = _Strip().visit(node)
+    node = _Strip().visit(copy.deepcopy(node))
     constants = _assigned_names(tree.body)
     imports = _imported_names(root, path, tree.body)
     imports.update(_imported_names(root, path, ast.walk(node)))
@@ -317,7 +326,7 @@ def discover_dependencies(root: Path, path: str, symbol: str, cache: dict) -> se
             elif sub.id in imports:
                 target, orig = imports[sub.id]
                 if target not in target_constants:
-                    target_constants[target] = _assigned_names(ast.parse(_read(root, target, cache)).body)
+                    target_constants[target] = _assigned_names(_parse(_read(root, target, cache)).body)
                 if orig in target_constants[target]:
                     deps.add(f"{target}::{orig}")
         if (
@@ -337,7 +346,7 @@ def discover_dependencies(root: Path, path: str, symbol: str, cache: dict) -> se
             if settings_fields is None:
                 settings_fields = set()
                 if (root / SETTINGS_PATH).is_file():
-                    for top in ast.parse(_read(root, SETTINGS_PATH, cache)).body:
+                    for top in _parse(_read(root, SETTINGS_PATH, cache)).body:
                         if isinstance(top, ast.ClassDef) and top.name == SETTINGS_CLASS:
                             settings_fields = _assigned_names(top.body)
             if setting in settings_fields:

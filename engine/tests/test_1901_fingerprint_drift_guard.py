@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -130,14 +131,27 @@ def test_semantic_change_changes_hash():
     assert _hash(BASE, "Exec.size") != _hash(semantic, "Exec.size")
 
 
-def test_embedded_sql_comments_are_cosmetic_but_sql_is_not():
+def test_string_literals_are_hashed_verbatim():
+    """Sol review: whitespace inside a quoted SQL literal is data ('a b' != 'a  b')."""
     def src(sql):
         return f"def load(db):\n    return db.execute(text({sql!r}))\n"
-    base = "\n  SELECT a, b -- the a column\n  FROM t\n  WHERE x = 1\n"
-    recommented = "\n    SELECT a,   b -- reworded comment\n    -- whole-line comment\n    FROM t\n    WHERE x = 1\n"
-    changed = base.replace("x = 1", "x = 2")
-    assert _hash(src(base), "load") == _hash(src(recommented), "load")
-    assert _hash(src(base), "load") != _hash(src(changed), "load")
+    base = "\n  SELECT * FROM t\n  WHERE name = 'a b'\n"
+    assert _hash(src(base), "load") != _hash(src(base.replace("'a b'", "'a  b'")), "load")
+    assert _hash(src(base), "load") != _hash(src(base.replace("\n  WHERE", "\n  -- c\n  WHERE")), "load")
+
+
+def test_logging_call_with_side_effect_is_kept_in_hash():
+    """Sol probe: a walrus hidden in a log argument changes quantity."""
+    walrus = BASE.replace('log.info("sizing %s", qty)', 'log.info("sizing %s", (qty := qty * 2))')
+    assert _hash(BASE, "Exec.size") != _hash(walrus, "Exec.size")
+    call = BASE.replace('log.info("sizing %s", qty)', 'log.info("sizing %s", bump(qty))')
+    assert _hash(BASE, "Exec.size") != _hash(call, "Exec.size")
+
+
+def test_pure_logging_variants_are_still_cosmetic():
+    pure = BASE.replace('log.info("sizing %s", qty)',
+                        'log.warning(f"sizing {qty} {self.name}", qty, strategy.cfg["x"], qty > 0, exc_info=True)')
+    assert _hash(BASE, "Exec.size") == _hash(pure, "Exec.size")
 
 
 def test_assignment_symbol_hashes_value():
@@ -271,6 +285,145 @@ def test_cli_check_fails_nonzero_on_drift(tmp_path):
     )
     assert proc.returncode == 1
     assert "semantic_change_without_bump" in proc.stdout + proc.stderr
+
+
+# --------------------------------------------------------------------------
+# Constants, class defaults and settings a mapped function reads.
+# --------------------------------------------------------------------------
+
+DEP_MODULE = textwrap.dedent('''
+    MONTHS = {2, 4, 6}
+
+    class Cfg:
+        cutoff: int = 5
+
+        def can_enter(self, m):
+            return m in MONTHS and self.cutoff > 0
+''')
+
+
+def _make_dep_tree(tmp_path: Path, waive: bool = False, map_deps: bool = True) -> Path:
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "scripts" / "archetype_verify.py").write_text(AV_TEMPLATE.format(version="sizing/v1"))
+    (tmp_path / "pkg" / "mod.py").write_text(DEP_MODULE)
+    sources = [{"path": "pkg/mod.py", "symbol": "Cfg.can_enter"}]
+    if map_deps:
+        sources += [{"path": "pkg/mod.py", "symbol": "MONTHS"}, {"path": "pkg/mod.py", "symbol": "Cfg.cutoff"}]
+    manifest = {
+        "schema": guard.MANIFEST_SCHEMA,
+        "excluded_from_execution_components": [],
+        "waived_dependencies": (
+            [{"ref": "pkg/mod.py::MONTHS", "reason": "t"}, {"ref": "pkg/mod.py::Cfg.cutoff", "reason": "t"}]
+            if waive else []
+        ),
+        "components": {"sizing": {"recorded_version": "sizing/v1", "sources": sources, "acknowledgments": []}},
+    }
+    path = tmp_path / "scripts" / "execution_fingerprint_sources.json"
+    path.write_text(json.dumps(manifest))
+    guard.record(tmp_path, path)
+    return path
+
+
+def test_unmapped_constant_and_class_default_fail_check(tmp_path):
+    manifest = _make_dep_tree(tmp_path, map_deps=False)
+    problems = guard.check(tmp_path, manifest)
+    assert _codes(problems) == ["unmapped_dependency"]
+    assert set(problems[0]["symbols"]) == {"pkg/mod.py::MONTHS", "pkg/mod.py::Cfg.cutoff"}
+
+
+def test_waived_dependencies_pass(tmp_path):
+    manifest = _make_dep_tree(tmp_path, waive=True, map_deps=False)
+    assert guard.check(tmp_path, manifest) == []
+
+
+def test_mapped_constant_change_without_bump_fails(tmp_path):
+    manifest = _make_dep_tree(tmp_path)
+    assert guard.check(tmp_path, manifest) == []
+    (tmp_path / "pkg" / "mod.py").write_text(DEP_MODULE.replace("{2, 4, 6}", "{2, 4, 6, 10}"))
+    assert _codes(guard.check(tmp_path, manifest)) == ["semantic_change_without_bump"]
+    (tmp_path / "pkg" / "mod.py").write_text(DEP_MODULE.replace("cutoff: int = 5", "cutoff: int = 30"))
+    assert _codes(guard.check(tmp_path, manifest)) == ["semantic_change_without_bump"]
+
+
+def test_settings_default_is_discovered_and_only_default_is_hashed(tmp_path):
+    (tmp_path / "engine" / "src").mkdir(parents=True)
+    (tmp_path / "engine" / "src" / "config.py").write_text(textwrap.dedent('''
+        class Settings:
+            ralph_k: float = Field(default=0.5, description="old words")
+    '''))
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "mod.py").write_text("def gate(s):\n    return getattr(s, 'ralph_k', 0.5) > 0\n")
+    deps = guard.discover_dependencies(tmp_path, "pkg/mod.py", "gate", {})
+    assert deps == {"engine/src/config.py::Settings.ralph_k"}
+    cfg = (tmp_path / "engine" / "src" / "config.py").read_text()
+    h = guard.symbol_hash_from_source(cfg, "Settings.ralph_k")
+    assert h == guard.symbol_hash_from_source(cfg.replace("old words", "new words"), "Settings.ralph_k")
+    assert h != guard.symbol_hash_from_source(cfg.replace("0.5", "0.7"), "Settings.ralph_k")
+
+
+def _copy_repo_subset(tmp_path: Path) -> Path:
+    manifest = json.loads(MANIFEST_PATH.read_text())
+    paths = {"scripts/archetype_verify.py", "scripts/execution_fingerprint_sources.json", guard.SETTINGS_PATH}
+    for entry in manifest["components"].values():
+        paths.update(src["path"] for src in entry["sources"])
+    # Import targets of mapped modules (dependency discovery parses them).
+    paths.update({"engine/src/data/resampling.py", "engine/src/strategies/__init__.py",
+                  "engine/src/utils/trading_calendar.py"})
+    for rel in paths:
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO / rel, tmp_path / rel)
+    return tmp_path / "scripts" / "execution_fingerprint_sources.json"
+
+
+def _mutate(path: Path, old: str, new: str) -> None:
+    text = path.read_text()
+    assert text.count(old) == 1, f"probe anchor not unique in {path}: {old!r}"
+    path.write_text(text.replace(old, new))
+
+
+def test_repo_copy_is_clean(tmp_path):
+    manifest = _copy_repo_subset(tmp_path)
+    assert guard.check(tmp_path, manifest) == []
+
+
+def test_sol_probe_october_gold_roll_month_trips_guard(tmp_path):
+    manifest = _copy_repo_subset(tmp_path)
+    _mutate(tmp_path / "engine/src/crosstrade/trading.py",
+            "_BIMONTHLY_MONTHS = {2, 4, 6, 8, 12}", "_BIMONTHLY_MONTHS = {2, 4, 6, 8, 10, 12}")
+    problems = guard.check(tmp_path, manifest)
+    assert [(p["code"], p["component"]) for p in problems] == [
+        ("semantic_change_without_bump", "instrument_contract_mapping_roll")]
+
+
+def test_sol_probe_session_no_new_entries_default_trips_guard(tmp_path):
+    manifest = _copy_repo_subset(tmp_path)
+    _mutate(tmp_path / "engine/src/live/session.py",
+            "no_new_entries_minutes: int = 5", "no_new_entries_minutes: int = 30")
+    problems = guard.check(tmp_path, manifest)
+    assert [(p["code"], p["component"]) for p in problems] == [("semantic_change_without_bump", "timing_session")]
+
+
+def test_sol_probe_walrus_in_send_order_now_log_trips_guard(tmp_path):
+    manifest = _copy_repo_subset(tmp_path)
+    executor = tmp_path / "engine/src/live/executor.py"
+    text = executor.read_text()
+    anchor = "strategy.id, instrument, action, quantity, tp_ticks, sl_ticks,"
+    assert text.count(anchor) == 1
+    executor.write_text(text.replace(anchor, "strategy.id, instrument, action, (quantity := quantity * 2), tp_ticks, sl_ticks,"))
+    problems = guard.check(tmp_path, manifest)
+    assert [(p["code"], p["component"]) for p in problems] == [
+        ("semantic_change_without_bump", "executor_order_translation")]
+
+
+def test_sol_probe_order_format_default_trips_guard(tmp_path):
+    manifest = _copy_repo_subset(tmp_path)
+    _mutate(tmp_path / "engine/src/config.py",
+            'ralph_crosstrade_order_format: str = Field(default="atomic")',
+            'ralph_crosstrade_order_format: str = Field(default="limit")')
+    problems = guard.check(tmp_path, manifest)
+    assert [(p["code"], p["component"]) for p in problems] == [
+        ("semantic_change_without_bump", "executor_order_translation")]
 
 
 # --------------------------------------------------------------------------
