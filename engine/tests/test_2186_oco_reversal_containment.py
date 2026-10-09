@@ -99,6 +99,7 @@ class _DB:
             ]
         self.latency = latency
         self.fail_gate_write = fail_gate_write
+        self.fail_row_mark = False
         self.executions: list[tuple[str, dict]] = []
         self.threads: set[str] = set()
         self.off_loop_ledger_reads = 0
@@ -131,6 +132,13 @@ class _DB:
         if "live_strategy_id = ANY(:strategy_ids)" in sql:
             return _Result(rows=[SimpleNamespace(**r) for r in self.ledger_rows
                                  if r["live_strategy_id"] in set(params["strategy_ids"])])
+        if "UPDATE live_positions SET close_reason = :reason" in sql:
+            if self.fail_row_mark:
+                raise RuntimeError("statement timeout")
+            for r in self.ledger_rows:
+                if r["live_strategy_id"] == params["sid"]:
+                    r["close_reason"] = params["reason"]
+            return _Result(rowcount=1)
         if "UPDATE live_strategies" in sql and "orphan_quarantined_at = COALESCE" in sql:
             if self.fail_gate_write:
                 raise RuntimeError("statement timeout")
@@ -200,6 +208,12 @@ def _executor(strategies, trader, db, monkeypatch):
         ex.pages.append((strategy.id, instrument, db_pos, nt_pos, suppress_telegram))
 
     ex._notify_reconcile_mismatch = notify
+
+    async def contradiction_page(strategy, instrument, ledger_qty, broker_qty):
+        ex.pages.append((strategy.id, instrument, ledger_qty, broker_qty, False))
+
+    # The #2186 page body (real one exercised in the timing test below).
+    ex._send_broker_contradiction_page = contradiction_page
     ex._save_strategy_state = lambda s: ex.saved.append((s.id, s.current_position))
     ex._schedule_recovery_suppressed_page = lambda s, i, reason: ex.suppressed_pages.append((s.id, i, reason))
     ex._spawn_orphan_recovery = lambda s, i: ex.recoveries.append((s.id, i))
@@ -551,19 +565,70 @@ async def _max_loop_stall(coro_factory, period=0.005):
 
 @pytest.mark.asyncio
 async def test_300ms_db_latency_does_not_block_the_event_loop(monkeypatch):
+    """Sol r1 + r4: every DB statement takes 300 ms and the Telegram POST takes
+    500 ms. The REAL #2186 page helper runs (gate, shared ``_send_telegram``
+    transport, ``record_fire``, ``nt_rejection_events`` audit) with only the HTTP
+    transport faked. The loop never stalls and the fill pass never waits for
+    the page."""
+    import httpx
+
+    posts: list[float] = []
+
+    class _Resp:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"ok": True}
+
+    class _Client:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        async def post(self, url, json=None):
+            await asyncio.sleep(0.5)
+            posts.append(time.perf_counter())
+            return _Resp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _Client)
+    monkeypatch.setenv("RALPH_TELEGRAM_MODE", "all")
     s = _strategy(position=-1)
     db = _DB(ledger_qty=-1, latency=0.3)
     ex = _executor([s], _Trader([_pos(+1)]), db, monkeypatch)
+    del ex._send_broker_contradiction_page          # the REAL helper from here on
+    ex.recorded_fires: list[tuple] = []
+    monkeypatch.setattr(
+        ex_mod, "record_fire",
+        lambda alert_type, subject, **kw: ex.recorded_fires.append((alert_type, subject, kw)),
+    )
+    s._ledger_hydration_checked = True
 
     async def _two_polls():
         for _ in range(2):
             await ex._check_fills_crosstrade()
+        # The pass that contained the seat returned without waiting on the page.
+        assert posts == [], "the fill pass must not await the Telegram send"
 
     stall = await _max_loop_stall(_two_polls)
-    await _drain()
+    tasks = list(vars(ex).get("_broker_contradiction_page_tasks", set()))
+    assert tasks, "the page is a detached task"
+    await asyncio.gather(*tasks)
     _assert_contained(ex, s, db, -1)
     assert db.ledger_reads() and db.gate_writes()
-    assert stall < 0.1, f"event loop stalled {stall:.3f}s behind containment DB work"
+    assert stall < 0.1, f"event loop stalled {stall:.3f}s behind containment DB / alert work"
+    assert len(posts) == 1
+    assert [f[0] for f in ex.recorded_fires] == ["reconcile_mismatch"]
+    assert ex.recorded_fires[0][2]["delivered"] is True
+    audit = [sql for sql, _ in db.executions if "INSERT INTO nt_rejection_events" in sql]
+    assert audit, "audit row written"
 
 
 @pytest.mark.asyncio
@@ -816,3 +881,148 @@ async def test_sol_r2_close_race_with_lagged_broker_is_dropped_by_the_epoch_chec
     assert calls["n"] == 2
     _assert_untouched(ex, s, db)
     assert vars(ex).get("_broker_contradiction_obs", {}).get(s.id) is None
+
+
+# ---------------------------------------------------------------------------
+# Sol r4: no ordinary exit booking against an unresolved contradiction
+# ---------------------------------------------------------------------------
+
+
+def _contain_long_reversed_to_short(monkeypatch, db=None):
+    """Ledger +1 (original long); TP and SL both filled, so the broker shows -1."""
+    s = _strategy(position=1)
+    db = db or _DB(ledger_qty=1)
+    trader = _Trader([_pos(-1)])
+    ex = _executor([s], trader, db, monkeypatch)
+    s._ledger_hydration_checked = True
+    return s, db, trader, ex
+
+
+@pytest.mark.asyncio
+async def test_sol_r4_operator_flatten_after_reversal_books_no_strategy_exit(monkeypatch):
+    """Sol r4 HIGH-1 scenario: TP closes the original long, the SL leg reverses
+    it (broker -1), the operator flattens, and delayed native history would let
+    the ordinary flat-poll / reconcile close book the SL fill as the strategy
+    exit (wrong price and P&L). While the contradiction is unresolved nothing is
+    booked; the open row stays visible with the durable marker, paged once."""
+    s, db, trader, ex = _contain_long_reversed_to_short(monkeypatch)
+    for _ in range(2):
+        await ex._check_fills_crosstrade()
+        await _drain()
+    _assert_contained(ex, s, db, 1)
+    assert db.ledger_rows[0]["close_reason"] == "unresolved_broker_contradiction"
+    assert s._broker_contradiction_marked is True
+    pages_before = len(ex.pages)
+
+    trader.reads = [[]]                          # operator flattened the -1
+    for _ in range(4):
+        await ex._check_fills_crosstrade()
+        await _drain()
+    for _ in range(2):
+        await ex._reconcile_positions()
+        await _drain()
+    assert ex.closes == [], "no ordinary strategy exit may be booked"
+    assert s.current_position == 1 and ex.saved == []
+    assert db.ledger_rows and db.ledger_rows[0].get("closed_at") is None, "row stays open/unresolved"
+    refusal_pages = [p for p in ex.pages[pages_before:] if p[3] == 0]
+    assert len(refusal_pages) == 1, "booking refusal paged once"
+
+
+@pytest.mark.asyncio
+async def test_sol_r4_restart_keeps_refusing_exit_booking_from_the_durable_marker(monkeypatch):
+    """After a restart the seat hydrates quarantined + suppressed with the row
+    marker; the broker is flat. Neither the fill poll (before hydration has
+    read the marker) nor reconcile (after it) books an exit."""
+    db = _DB(ledger_rows=[{"id": 1, "live_strategy_id": SID, "quantity": 1,
+                           "close_reason": "unresolved_broker_contradiction"}])
+    s = _strategy(position=1)
+    s.orphan_quarantined_at = datetime_now()
+    s.orphan_recovery_suppressed = True
+    ex = _executor([s], _Trader([]), db, monkeypatch)
+    await ex._check_fills_crosstrade()            # before the hydration read
+    await _drain()
+    assert ex.closes == []
+    for _ in range(2):
+        await ex._reconcile_positions()
+        await _drain()
+    await ex._check_fills_crosstrade()
+    await _drain()
+    assert s._broker_contradiction_unresolved is True
+    assert ex.closes == [] and ex.saved == [] and s.current_position == 1
+
+
+@pytest.mark.asyncio
+async def test_unmarked_healthy_seat_still_books_its_bracket_exit(monkeypatch):
+    """Control: an ordinary seat (no contradiction, not quarantined) whose
+    broker goes flat still books its bracket exit through the normal path."""
+    s = _strategy(position=1)
+    db = _DB(ledger_qty=1)
+    ex = _executor([s], _Trader([]), db, monkeypatch)
+    s._ledger_hydration_checked = True
+    await ex._check_fills_crosstrade()
+    await _drain()
+    assert len(ex.closes) == 1
+
+
+@pytest.mark.asyncio
+async def test_row_marker_failure_is_retried_while_booking_stays_refused(monkeypatch):
+    s, db, trader, ex = _contain_long_reversed_to_short(monkeypatch)
+    db.fail_row_mark = True
+    for _ in range(2):
+        await ex._check_fills_crosstrade()
+        await _drain()
+    assert s._broker_contradiction_unresolved is True
+    assert not getattr(s, "_broker_contradiction_marked", False)
+    assert db.ledger_rows[0].get("close_reason") is None
+    db.fail_row_mark = False
+    await ex._check_fills_crosstrade()             # contained fast path retries the mark
+    await _drain()
+    assert s._broker_contradiction_marked is True
+    assert db.ledger_rows[0]["close_reason"] == "unresolved_broker_contradiction"
+    trader.reads = [[]]
+    await ex._check_fills_crosstrade()
+    await _drain()
+    assert ex.closes == []
+
+
+def test_clear_orphan_resolves_the_marked_row_without_strategy_pnl(monkeypatch):
+    """Operator resolution: ``clear_orphan --strategy-id N --confirm`` (after
+    verifying the broker flat) closes the marked row with realized_pnl left
+    NULL — never a strategy trade — and clears the quarantine + suppression."""
+    from src.live import clear_orphan
+
+    statements: list[tuple[str, dict]] = []
+
+    class _Nested:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    class _ClearDB:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def begin_nested(self):
+            return _Nested()
+
+        def execute(self, statement, params=None):
+            statements.append((" ".join(str(statement).split()), dict(params or {})))
+            return _Result(rowcount=1)
+
+    monkeypatch.setattr(clear_orphan, "get_db", lambda: _ClearDB())
+    assert clear_orphan.clear_in_db(SID) == (1, 1)
+    strat = next(sql for sql, _ in statements if sql.startswith("UPDATE live_strategies"))
+    rows = next(sql for sql, _ in statements if sql.startswith("UPDATE live_positions"))
+    assert "orphan_quarantined_at = NULL" in strat and "orphan_recovery_suppressed = FALSE" in strat
+    assert "closed_at = NOW()" in rows and "realized_pnl = COALESCE(realized_pnl, NULL)" in rows
+    assert "close_reason" not in rows, "the #2186 marker is kept as the row's audit trail"
+
+
+def datetime_now():
+    from datetime import datetime
+    return datetime.utcnow()
