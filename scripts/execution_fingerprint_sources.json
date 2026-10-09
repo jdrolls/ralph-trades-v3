@@ -49,6 +49,10 @@
     {
       "ref": "engine/src/utils/trading_calendar.py::logger",
       "reason": "module logger object; logging calls themselves are hashed"
+    },
+    {
+      "ref": "engine/src/crosstrade/client.py::log",
+      "reason": "module logger object; logging calls themselves are hashed"
     }
   ],
   "waived_callees": [
@@ -1095,6 +1099,41 @@
           "path": "engine/src/crosstrade/trading.py",
           "symbol": "CrossTradeTrader.place_order",
           "sha256": "sha256:1732d1032f65c7d912a870dbf949281716fb2e6b1ba4afd4c36ec084a22ebae8"
+        },
+        {
+          "path": "engine/src/crosstrade/trading.py",
+          "symbol": "CrossTradeTrader.flatten_position",
+          "sha256": "sha256:6d9c826d96118893f16cda28fb818fe65a09748ce80f71cd5b07c58a6b91f98b"
+        },
+        {
+          "path": "engine/src/crosstrade/trading.py",
+          "symbol": "CrossTradeTrader.flatten_position_with_status",
+          "sha256": "sha256:f59828de24ca1f4866fcb01a981b24456b03500dc53c3b77d1c579274286c8a9"
+        },
+        {
+          "path": "engine/src/crosstrade/client.py",
+          "symbol": "CrossTradeClient.send_webhook",
+          "sha256": "sha256:6461215e946ec04f6056882d33f135a5b6ceee99864e37bc1ee033287d9e40d1"
+        },
+        {
+          "path": "engine/src/crosstrade/client.py",
+          "symbol": "CrossTradeClient._get_client",
+          "sha256": "sha256:099a39400f85c8289aca1559127827e5191783a14875ba6d91d62b8483794e2c"
+        },
+        {
+          "path": "engine/src/config.py",
+          "symbol": "Settings.ralph_crosstrade_webhook_jitter_ms",
+          "sha256": "sha256:d22227a9028d02d80ad9298caef96a04195beec6f0ca743faa697289cc34674e"
+        },
+        {
+          "path": "engine/src/config.py",
+          "symbol": "Settings.ralph_crosstrade_webhook_max_concurrency",
+          "sha256": "sha256:d51dcd0554df798fecb9cf3221744d000e3b3accf6356c6f0299f67502e00f4b"
+        },
+        {
+          "path": "engine/src/config.py",
+          "symbol": "Settings.ralph_crosstrade_webhook_timeout_s",
+          "sha256": "sha256:168e7d7814a6c82be94402e77cc654432473d2952b853f9a1b7fd57e1de4547e"
         }
       ],
       "acknowledgments": []
