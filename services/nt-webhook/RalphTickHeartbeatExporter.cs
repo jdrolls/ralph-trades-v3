@@ -71,7 +71,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ── Configuration ──────────────────────────────────────────────────────
         // Bump ADDON_VERSION on every recompile so the deploy step can visually
         // confirm the new DLL loaded (look for the version string in NT Output).
-        private const string ADDON_VERSION = "v2026-10-08-issue2115-feed-self-heal-r4";
+        private const string ADDON_VERSION = "v2026-10-08-issue2115-feed-self-heal-r5";
         private const string AUTH_TOKEN_ENV = "RALPH_NT_WEBHOOK_TOKEN";
         private const bool FEED_SELF_HEAL_ENABLED = true;
         private const string FEED_SELF_HEAL_ENV = "RALPH_NT_FEED_SELF_HEAL";
@@ -90,6 +90,16 @@ namespace NinjaTrader.NinjaScript.AddOns
         private static readonly TimeSpan FEED_SELF_HEAL_DISCONNECT_TIMEOUT = TimeSpan.FromSeconds(120);
         private static readonly TimeSpan FEED_SELF_HEAL_CONNECT_TIMEOUT = TimeSpan.FromSeconds(90);
         private static readonly TimeSpan FEED_SELF_HEAL_INEFFECTIVE_CHECK_DELAY = TimeSpan.FromMinutes(5);
+        // Every non-terminal phase is bounded by elapsed real time, measured on a
+        // monotonic clock so a wall-clock step cannot stall a deadline (#2115 r5).
+        // CONNECTING consumes one attempt per FEED_SELF_HEAL_CONNECT_TIMEOUT even
+        // while a matching connection is still Connecting (or Connected without
+        // price), so it reaches STUCK after at most MAX_CONNECT_ATTEMPTS timeouts.
+        // MAX_DURATION is an independent backstop over the whole recovery:
+        // 120s disconnect + 4 x 90s connect + 300s verify = 780s < 900s.
+        private const int FEED_SELF_HEAL_MAX_CONNECT_ATTEMPTS = 4;
+        private static readonly TimeSpan FEED_SELF_HEAL_MAX_DURATION = TimeSpan.FromMinutes(15);
+        private static readonly Stopwatch FEED_SELF_HEAL_CLOCK = Stopwatch.StartNew();
         private const int FEED_SELF_HEAL_REQUIRED_EVALUATIONS = 2;
         private const int FEED_SELF_HEAL_MAX_RECONNECTS_PER_UTC_DAY = 2;
         private static readonly HashSet<string> FEED_SELF_HEAL_PROVIDERS =
@@ -201,6 +211,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             IneffectiveCritical,
             Recovered,
             AbortedTerminating,
+            ConnectAttemptTimedOut,
+            HealDeadlineCritical,
         }
 
         private class FeedSelfHealTransition
@@ -209,13 +221,6 @@ namespace NinjaTrader.NinjaScript.AddOns
             public FeedSelfHealAction Action;
             public int NextAttempts;
         }
-
-        // SessionIterator is stateful and is therefore used only under this lock.
-        // An iterator failure is discarded; the affected instrument is ineligible
-        // for that watchdog evaluation rather than risking a cross-session heal.
-        private readonly Dictionary<string, SessionIterator> _sessionIterators =
-            new Dictionary<string, SessionIterator>(StringComparer.OrdinalIgnoreCase);
-        private readonly object _sessionIteratorLock = new object();
 
         // All recovery state is global: only IBKR is eligible, and connection-name
         // keys can change as NT replaces a connection during reconnect. Never call
@@ -226,6 +231,13 @@ namespace NinjaTrader.NinjaScript.AddOns
         private Connection _healConnection;
         private ConnectOptions _healOptions;
         private DateTime _healPhaseStartedUtc;
+        // Monotonic seconds (FEED_SELF_HEAL_CLOCK) for deadlines only; the UTC
+        // phase start above is kept for comparison with tick-arrival times.
+        private double _healPhaseStartedMono;
+        private double _healStartedMono;
+        // Incremented on every phase write so a stale evaluation can never apply
+        // a transition computed against an older phase instance.
+        private long _healGeneration;
         private int _healConnectAttempts;
         private HashSet<string> _healDeadInstruments;
         private int _consecutiveSuspectEvaluations;
@@ -300,6 +312,10 @@ namespace NinjaTrader.NinjaScript.AddOns
                 _isTerminating = true;
                 _configured = false;
                 _feedSelfHealEnabled = false;
+                // The heartbeat timer is disposed below, so no later watchdog
+                // evaluation is guaranteed to observe _isTerminating. Clear any
+                // in-flight recovery here, directly, on every termination (#2115 r5).
+                AbortFeedSelfHealForTermination();
                 WriteConfigReceipt(false);
                 Account.AccountStatusUpdate -= OnAccountStatusUpdate;
                 lock (_subscribed)
@@ -540,7 +556,13 @@ namespace NinjaTrader.NinjaScript.AddOns
                     NinjaTrader.Core.Globals.MainThreadDispatcher.InvokeAsync(() =>
                     {
                         try { EvaluateFeedSelfHeal(); }
-                        catch (Exception ex) { Log($"FEED_SELF_HEAL_WATCHDOG_FAILED err={ex.Message}"); }
+                        catch (Exception ex)
+                        {
+                            Log($"FEED_SELF_HEAL_WATCHDOG_FAILED err={ex.Message}");
+                            // Backstop: an unexpected failure never leaves a
+                            // recovery in flight with no owner.
+                            FailInFlightFeedSelfHealClosed("watchdog_exception");
+                        }
                         finally { Interlocked.Exchange(ref _feedSelfHealEvaluationInFlight, 0); }
                     });
                 }
@@ -805,9 +827,15 @@ namespace NinjaTrader.NinjaScript.AddOns
         // A front is counted only when its own TradingHours says it is in an
         // intraday session both now and one complete dead-feed window ago. This
         // excludes holidays, early closes, and session boundaries from dead, fresh,
-        // and denominator evidence. SessionIterator exceptions fail closed and
-        // invalidate the cached iterator so a later evaluation can recreate it.
-        private bool IsInSessionForDeadFeedWindow(FeedInstrumentSnapshot snapshot)
+        // and denominator evidence. SessionIterator exceptions fail closed.
+        //
+        // SessionIterator is stateful and forward-only: once it has advanced to
+        // the session containing `now`, a query for an EARLIER time is not
+        // reliable. Each query therefore gets its own freshly constructed
+        // iterator (never cached, never shared), and the older instant is
+        // queried first (#2115 r5). Both instants are local wall-clock times,
+        // so timeLocal=true.
+        private static bool IsInSessionForDeadFeedWindow(FeedInstrumentSnapshot snapshot)
         {
             if (snapshot == null || snapshot.Instrument == null ||
                 string.IsNullOrWhiteSpace(snapshot.FullName))
@@ -815,25 +843,22 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             try
             {
-                lock (_sessionIteratorLock)
-                {
-                    SessionIterator iterator;
-                    if (!_sessionIterators.TryGetValue(snapshot.FullName, out iterator))
-                    {
-                        iterator = new SessionIterator(
-                            snapshot.Instrument.MasterInstrument.TradingHours);
-                        _sessionIterators[snapshot.FullName] = iterator;
-                    }
+                TradingHours tradingHours = snapshot.Instrument.MasterInstrument.TradingHours;
+                if (tradingHours == null)
+                    return false;
 
-                    DateTime nowLocal = DateTime.Now;
-                    return iterator.IsInSession(nowLocal, false, true) &&
-                        iterator.IsInSession(nowLocal - DEAD_FEED_THRESHOLD, false, true);
-                }
+                DateTime nowLocal = DateTime.Now;
+                DateTime windowStartLocal = nowLocal - DEAD_FEED_THRESHOLD;
+
+                SessionIterator windowStartIterator = new SessionIterator(tradingHours);
+                if (!windowStartIterator.IsInSession(windowStartLocal, true, true))
+                    return false;
+
+                SessionIterator nowIterator = new SessionIterator(tradingHours);
+                return nowIterator.IsInSession(nowLocal, true, true);
             }
             catch (Exception ex)
             {
-                lock (_sessionIteratorLock)
-                    _sessionIterators.Remove(snapshot.FullName);
                 Log($"FEED_SELF_HEAL_SESSION_ELIGIBILITY_FAILED instrument={snapshot.FullName} err={ex.Message}");
                 return false;
             }
@@ -965,8 +990,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                 else
                     _consecutiveSuspectEvaluations++;
 
+                // Re-check the phase under the lock: only an IDLE, not-in-flight
+                // machine may dispatch Disconnect, so a recovery can never be
+                // started twice (single-flight).
                 if (_consecutiveSuspectEvaluations < FEED_SELF_HEAL_REQUIRED_EVALUATIONS ||
-                    _healInFlight || _ineffectiveLockoutUtcDay == nowUtc.Date)
+                    _healInFlight || _feedSelfHealPhase != FeedSelfHealPhase.Idle ||
+                    _isTerminating || _ineffectiveLockoutUtcDay == nowUtc.Date)
                     return;
                 if (_healsToday >= FEED_SELF_HEAL_MAX_RECONNECTS_PER_UTC_DAY)
                 {
@@ -980,12 +1009,11 @@ namespace NinjaTrader.NinjaScript.AddOns
                 else
                 {
                     FeedSelfHealTransition transition = NextHealState(FeedSelfHealPhase.Idle,
-                        true, null, null, false, false, 0, 0, false);
-                    _feedSelfHealPhase = transition.NextPhase;
-                    _healInFlight = true;
+                        true, null, null, false, false, 0, 0, 0, false);
+                    SetHealPhaseLocked(transition.NextPhase, nowUtc);
+                    _healStartedMono = _healPhaseStartedMono;
                     _healConnection = evidence.Connection;
                     _healOptions = options;
-                    _healPhaseStartedUtc = nowUtc;
                     _healConnectAttempts = transition.NextAttempts;
                     _healDeadInstruments = new HashSet<string>(dead, StringComparer.OrdinalIgnoreCase);
                     _consecutiveSuspectEvaluations = 0;
@@ -1000,8 +1028,11 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             if (!start) return;
 
-            Log($"FEED_SELF_HEAL_RECONNECT provider=IBKR dead=[{string.Join(",", dead)}] fresh_peers=[{string.Join(",", freshPeers)}]");
-            try { evidence.Connection.Disconnect(); }
+            try
+            {
+                Log($"FEED_SELF_HEAL_RECONNECT provider=IBKR dead=[{string.Join(",", dead)}] fresh_peers=[{string.Join(",", freshPeers)}]");
+                evidence.Connection.Disconnect();
+            }
             catch (Exception ex)
             {
                 SetFeedSelfHealStuck();
@@ -1011,10 +1042,30 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         private void AdvanceFeedSelfHealState(DateTime nowUtc, List<FeedInstrumentSnapshot> snapshots)
         {
+            // Every exit from this method leaves the machine either unchanged
+            // (bounded by its deadlines) or in a phase written by
+            // SetHealPhaseLocked. An unexpected exception fails closed to STUCK so
+            // _healInFlight can never be orphaned (#2115 r5).
+            try
+            {
+                AdvanceFeedSelfHealStateCore(nowUtc, snapshots);
+            }
+            catch (Exception ex)
+            {
+                FailInFlightFeedSelfHealClosed("advance_exception");
+                Log($"FEED_SELF_HEAL_ADVANCE_FAILED_CRITICAL provider=IBKR err={ex.Message}");
+            }
+        }
+
+        private void AdvanceFeedSelfHealStateCore(DateTime nowUtc, List<FeedInstrumentSnapshot> snapshots)
+        {
             FeedSelfHealPhase phase;
             Connection connection;
             ConnectOptions options;
             DateTime startedUtc;
+            double phaseStartedMono;
+            double healStartedMono;
+            long generation;
             int attempts;
             HashSet<string> dead;
             lock (_feedSelfHealLock)
@@ -1023,10 +1074,13 @@ namespace NinjaTrader.NinjaScript.AddOns
                 connection = _healConnection;
                 options = _healOptions;
                 startedUtc = _healPhaseStartedUtc;
+                phaseStartedMono = _healPhaseStartedMono;
+                healStartedMono = _healStartedMono;
+                generation = _healGeneration;
                 attempts = _healConnectAttempts;
                 dead = _healDeadInstruments == null ? null : new HashSet<string>(_healDeadInstruments, StringComparer.OrdinalIgnoreCase);
             }
-            if (phase == FeedSelfHealPhase.Stuck || phase == FeedSelfHealPhase.Idle)
+            if (!IsHealInFlightPhase(phase))
                 return;
 
             ConnectionStatus? status = null;
@@ -1044,41 +1098,60 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             catch (Exception ex)
             {
-                // Unknown status never authorizes a duplicate Connect. A missing
+                // Unknown status never authorizes a duplicate Connect. It still
+                // consumes attempts at each connect timeout, and a missing
                 // Disconnected observation still reaches its 120s STUCK boundary.
                 if (phase == FeedSelfHealPhase.Connecting)
+                {
+                    status = null;
+                    priceStatus = null;
                     matchingActive = true;
+                }
                 Log($"FEED_SELF_HEAL_STATUS_FAILED provider=IBKR phase={phase} err={ex.Message}");
             }
 
-            double elapsed = startedUtc == DateTime.MinValue ? 0 : Math.Max(0, (nowUtc - startedUtc).TotalSeconds);
+            double nowMono = MonotonicSeconds();
+            double phaseElapsed = Math.Max(0, nowMono - phaseStartedMono);
+            double totalElapsed = Math.Max(0, nowMono - healStartedMono);
             FeedSelfHealTransition transition = NextHealState(phase, false, status, priceStatus,
-                matchingActive, recoveredArrival, elapsed, attempts, _isTerminating);
-            if (transition.Action == FeedSelfHealAction.None)
+                matchingActive, recoveredArrival, phaseElapsed, totalElapsed, attempts, _isTerminating);
+            if (transition.Action == FeedSelfHealAction.None &&
+                transition.NextPhase == phase &&
+                transition.NextAttempts == attempts)
                 return;
 
             lock (_feedSelfHealLock)
             {
-                if (_feedSelfHealPhase != phase || _healPhaseStartedUtc != startedUtc)
+                // Compare-and-set: apply only to the exact phase instance that was
+                // read above. A concurrent termination or a later evaluation bumps
+                // the generation, so a stale transition can never be applied.
+                if (_feedSelfHealPhase != phase || _healGeneration != generation)
                     return;
-                _feedSelfHealPhase = transition.NextPhase;
                 _healConnectAttempts = transition.NextAttempts;
-                _healPhaseStartedUtc = nowUtc;
-                if (transition.NextPhase == FeedSelfHealPhase.Idle || transition.NextPhase == FeedSelfHealPhase.Stuck)
-                    _healInFlight = false;
+                SetHealPhaseLocked(transition.NextPhase, nowUtc);
             }
 
             if (transition.Action == FeedSelfHealAction.Connect)
             {
-                try { Connection.Connect(options); }
-                catch (Exception ex) { Log($"FEED_SELF_HEAL_CONNECT_ATTEMPT_FAILED provider=IBKR attempt={transition.NextAttempts} err={ex.Message}"); }
+                // Never dispatch a reconnect into a terminating AddOn instance.
+                if (_isTerminating)
+                    Log($"FEED_SELF_HEAL_ABORTED_TERMINATING provider=IBKR phase={phase} connect_suppressed=true");
+                else
+                {
+                    try { Connection.Connect(options); }
+                    catch (Exception ex) { Log($"FEED_SELF_HEAL_CONNECT_ATTEMPT_FAILED provider=IBKR attempt={transition.NextAttempts} err={ex.Message}"); }
+                }
             }
+            else if (transition.Action == FeedSelfHealAction.ConnectAttemptTimedOut)
+                Log($"FEED_SELF_HEAL_CONNECT_ATTEMPT_TIMEOUT provider=IBKR attempt={transition.NextAttempts} matching_connection_active=true connect_suppressed=true");
             else if (transition.Action == FeedSelfHealAction.ResultOk)
                 Log("FEED_SELF_HEAL_RESULT provider=IBKR status=Connected price_status=Connected");
             else if (transition.Action == FeedSelfHealAction.DisconnectUnobservedCritical)
                 Log("FEED_SELF_HEAL_DISCONNECT_UNOBSERVED_CRITICAL provider=IBKR");
             else if (transition.Action == FeedSelfHealAction.ReconnectFailedCritical)
-                Log($"FEED_SELF_HEAL_RECONNECT_FAILED_CRITICAL provider=IBKR attempts={attempts}");
+                Log($"FEED_SELF_HEAL_RECONNECT_FAILED_CRITICAL provider=IBKR attempts={attempts} status={status} price_status={priceStatus}");
+            else if (transition.Action == FeedSelfHealAction.HealDeadlineCritical)
+                Log($"FEED_SELF_HEAL_DEADLINE_CRITICAL provider=IBKR phase={phase} elapsed_s={(int)totalElapsed}");
             else if (transition.Action == FeedSelfHealAction.IneffectiveCritical)
             {
                 lock (_feedSelfHealLock) _ineffectiveLockoutUtcDay = nowUtc.Date;
@@ -1093,21 +1166,37 @@ namespace NinjaTrader.NinjaScript.AddOns
         // Pure and intentionally NT-object-free transition table. Calibration
         // (2026-10-08): preserve the two-evaluation, >=3 and >=50% dead rule;
         // transitions only sequence its bounded IBKR recovery safely.
+        //
+        // Liveness invariant (#2115 r5): from every in-flight phase
+        // (Disconnecting, Connecting, Verifying) there is a time bound after
+        // which the result leaves that phase or strictly increases attempts:
+        //   - termination                  -> Idle (any in-flight phase)
+        //   - totalElapsed >= MAX_DURATION -> Stuck (backstop over everything)
+        //   - Disconnecting >= 120s        -> Stuck
+        //   - Connecting >= 90s            -> attempts+1 (Connect only when no
+        //                                     matching connection is active), or
+        //                                     Stuck at the attempt cap
+        //   - Verifying >= 300s            -> Idle
         private static FeedSelfHealTransition NextHealState(FeedSelfHealPhase state,
             bool shouldSelfHeal, ConnectionStatus? status, ConnectionStatus? priceStatus,
             bool matchingConnectionActive, bool previouslyDeadHaveNewArrival,
-            double elapsedSeconds, int attempts, bool isTerminating)
+            double phaseElapsedSeconds, double totalElapsedSeconds, int attempts, bool isTerminating)
         {
             var result = new FeedSelfHealTransition { NextPhase = state, Action = FeedSelfHealAction.None, NextAttempts = attempts };
             if (isTerminating)
             {
-                if (state == FeedSelfHealPhase.Disconnecting || state == FeedSelfHealPhase.Connecting)
+                if (IsHealInFlightPhase(state))
                 {
                     result.NextPhase = FeedSelfHealPhase.Idle;
                     result.Action = FeedSelfHealAction.AbortedTerminating;
                 }
-                else if (state == FeedSelfHealPhase.Verifying)
-                    result.NextPhase = FeedSelfHealPhase.Idle;
+                return result;
+            }
+            if (IsHealInFlightPhase(state) &&
+                totalElapsedSeconds >= FEED_SELF_HEAL_MAX_DURATION.TotalSeconds)
+            {
+                result.NextPhase = FeedSelfHealPhase.Stuck;
+                result.Action = FeedSelfHealAction.HealDeadlineCritical;
                 return result;
             }
             if (state == FeedSelfHealPhase.Idle && shouldSelfHeal)
@@ -1123,7 +1212,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     result.Action = FeedSelfHealAction.Connect;
                     result.NextAttempts = 1;
                 }
-                else if (elapsedSeconds >= FEED_SELF_HEAL_DISCONNECT_TIMEOUT.TotalSeconds)
+                else if (phaseElapsedSeconds >= FEED_SELF_HEAL_DISCONNECT_TIMEOUT.TotalSeconds)
                 {
                     result.NextPhase = FeedSelfHealPhase.Stuck;
                     result.Action = FeedSelfHealAction.DisconnectUnobservedCritical;
@@ -1136,9 +1225,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                     result.NextPhase = FeedSelfHealPhase.Verifying;
                     result.Action = FeedSelfHealAction.ResultOk;
                 }
-                else if (elapsedSeconds >= FEED_SELF_HEAL_CONNECT_TIMEOUT.TotalSeconds)
+                else if (phaseElapsedSeconds >= FEED_SELF_HEAL_CONNECT_TIMEOUT.TotalSeconds)
                 {
-                    if (attempts >= 4)
+                    if (attempts >= FEED_SELF_HEAL_MAX_CONNECT_ATTEMPTS)
                     {
                         result.NextPhase = FeedSelfHealPhase.Stuck;
                         result.Action = FeedSelfHealAction.ReconnectFailedCritical;
@@ -1148,16 +1237,55 @@ namespace NinjaTrader.NinjaScript.AddOns
                         result.Action = FeedSelfHealAction.Connect;
                         result.NextAttempts = attempts + 1;
                     }
+                    else
+                    {
+                        // A matching connection is still Connecting, or Connected
+                        // without price. Do not dispatch a duplicate Connect, but
+                        // consume the attempt so this phase cannot livelock.
+                        result.Action = FeedSelfHealAction.ConnectAttemptTimedOut;
+                        result.NextAttempts = attempts + 1;
+                    }
                 }
             }
             else if (state == FeedSelfHealPhase.Verifying &&
-                elapsedSeconds >= FEED_SELF_HEAL_INEFFECTIVE_CHECK_DELAY.TotalSeconds)
+                phaseElapsedSeconds >= FEED_SELF_HEAL_INEFFECTIVE_CHECK_DELAY.TotalSeconds)
             {
                 result.NextPhase = FeedSelfHealPhase.Idle;
                 result.Action = previouslyDeadHaveNewArrival
                     ? FeedSelfHealAction.Recovered : FeedSelfHealAction.IneffectiveCritical;
             }
             return result;
+        }
+
+        private static bool IsHealInFlightPhase(FeedSelfHealPhase phase)
+        {
+            return phase == FeedSelfHealPhase.Disconnecting ||
+                phase == FeedSelfHealPhase.Connecting ||
+                phase == FeedSelfHealPhase.Verifying;
+        }
+
+        private static double MonotonicSeconds()
+        {
+            return FEED_SELF_HEAL_CLOCK.Elapsed.TotalSeconds;
+        }
+
+        // The ONLY writer of _feedSelfHealPhase and _healInFlight. Caller holds
+        // _feedSelfHealLock. _healInFlight is derived from the phase, so the two
+        // can never disagree, and every non-in-flight phase drops its references.
+        private void SetHealPhaseLocked(FeedSelfHealPhase next, DateTime nowUtc)
+        {
+            _feedSelfHealPhase = next;
+            _healInFlight = IsHealInFlightPhase(next);
+            _healGeneration++;
+            _healPhaseStartedUtc = nowUtc;
+            _healPhaseStartedMono = MonotonicSeconds();
+            if (!_healInFlight)
+            {
+                _healConnection = null;
+                _healOptions = null;
+                _healDeadInstruments = null;
+                _healConnectAttempts = 0;
+            }
         }
 
         private void ResetFeedSelfHealDayIfNeeded(DateTime nowUtc)
@@ -1170,13 +1298,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 _dailyCapSuppressedLogged = false;
                 _ineffectiveLockoutUtcDay = DateTime.MinValue;
                 if (_feedSelfHealPhase == FeedSelfHealPhase.Stuck)
-                {
-                    _feedSelfHealPhase = FeedSelfHealPhase.Idle;
-                    _healInFlight = false;
-                    _healConnection = null;
-                    _healOptions = null;
-                    _healDeadInstruments = null;
-                }
+                    SetHealPhaseLocked(FeedSelfHealPhase.Idle, nowUtc);
             }
         }
 
@@ -1192,9 +1314,54 @@ namespace NinjaTrader.NinjaScript.AddOns
         private void SetFeedSelfHealStuck()
         {
             lock (_feedSelfHealLock)
+                SetHealPhaseLocked(FeedSelfHealPhase.Stuck, DateTime.UtcNow);
+        }
+
+        // Exception backstop: only an in-flight recovery is moved, and it moves to
+        // STUCK (no further automatic Connect/Disconnect this UTC day).
+        private void FailInFlightFeedSelfHealClosed(string reason)
+        {
+            FeedSelfHealPhase phase = FeedSelfHealPhase.Idle;
+            bool failed = false;
+            try
             {
-                _feedSelfHealPhase = FeedSelfHealPhase.Stuck;
-                _healInFlight = false;
+                lock (_feedSelfHealLock)
+                {
+                    phase = _feedSelfHealPhase;
+                    if (IsHealInFlightPhase(phase))
+                    {
+                        SetHealPhaseLocked(FeedSelfHealPhase.Stuck, DateTime.UtcNow);
+                        failed = true;
+                    }
+                }
+                if (failed)
+                    Log($"FEED_SELF_HEAL_FAILED_CLOSED_CRITICAL provider=IBKR phase={phase} reason={reason}");
+            }
+            catch (Exception) { }
+        }
+
+        // Called from OnStateChange(Terminated). Clears every recovery state,
+        // including STUCK, and never calls a NinjaTrader connection API. An abort
+        // while Disconnecting/Connecting may leave IBKR disconnected, so it is
+        // logged for a manual reconnect check.
+        private void AbortFeedSelfHealForTermination()
+        {
+            FeedSelfHealPhase phase = FeedSelfHealPhase.Idle;
+            try
+            {
+                lock (_feedSelfHealLock)
+                {
+                    phase = _feedSelfHealPhase;
+                    SetHealPhaseLocked(FeedSelfHealPhase.Idle, DateTime.UtcNow);
+                    _consecutiveSuspectEvaluations = 0;
+                    _suspectOptions = null;
+                }
+                if (IsHealInFlightPhase(phase))
+                    Log($"FEED_SELF_HEAL_ABORTED_TERMINATING provider=IBKR phase={phase} manual_reconnect_check={(phase == FeedSelfHealPhase.Verifying ? "false" : "true")}");
+            }
+            catch (Exception ex)
+            {
+                Log($"FEED_SELF_HEAL_TERMINATION_RESET_FAILED err={ex.Message}");
             }
         }
 
@@ -1220,7 +1387,10 @@ namespace NinjaTrader.NinjaScript.AddOns
                     candidate.Options.Provider != Provider.InteractiveBrokers)
                     continue;
                 ConnectionStatus candidateStatus = candidate.Status;
-                if (candidateStatus == ConnectionStatus.Connecting || candidateStatus == ConnectionStatus.Connected)
+                // Any matching connection that is not fully Disconnected (Connecting,
+                // Connected, ConnectionLost while NT auto-reconnects, Disconnecting)
+                // still owns the session: a second Connect would double-dispatch.
+                if (candidateStatus != ConnectionStatus.Disconnected)
                     active = true;
                 if (candidateStatus == ConnectionStatus.Connected)
                 {
