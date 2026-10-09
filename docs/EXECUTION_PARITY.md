@@ -108,7 +108,7 @@ The flag is consumed in exactly **one** place: `StrategyExecutor._live_only_entr
 | DS-07 | CME halt at dispatch | `_send_order_now` :6929; `_in_cme_maintenance_halt` :6534 | Inside the halt buffer | Entry suppressed | b / d | Same buffer as RL-03 (finding F2) | No | `test_cme_halt_executor_gate.py` |
 | DS-08 | Grain hours at dispatch | `_send_order_now` :6941 | `grain_can_enter` is false | Entry suppressed | b | Product hours | No | `test_cme_halt_executor_gate.py` |
 | DS-09 | Zero quantity | `_send_order_now` :6986 | Resolved quantity ≤ 0 | Skipped | c | Config fault | No | `test_1653_audit_outcome_evidence.py` |
-| DS-10 | Fractional size to mini contract | `load_strategies` :3519-3546; `config.MINI_INSTRUMENT_MAP` | `contract_size < 1` and the instrument has a mini | Instrument switched; quantity = round(size × 10) | b | Fractional contracts do not exist | No | GAP |
+| DS-10 | Fractional size to mini contract | `load_strategies` :3519-3546; `config.MINI_INSTRUMENT_MAP` | `contract_size < 1` and the instrument has a mini | Instrument switched; quantity = round(size × 10). If that rounds to 0 the seat is **not loaded** (`invalid_mini_quantity`, :3545) | b | Fractional contracts do not exist | No | GAP |
 | DS-11 | SL-overlap bracket strip | `_send_order_now` :7042-7072, :7127 | Signal bar already traded through the SL (signal_close mode on CrossTrade) | Entry sent without TP/SL, then flattened on fill (FL-03) | b | NT rejects stops through the market; the flatten stands in for the backtest SL loss | No | `test_1854_sl_overlap_flatten.py`, `test_executor_sl_bar_overlap_fidelity.py` |
 | DS-12 | Firm news lockout | `_send_order_now` :7081-7106; `_check_firm_news_lockout` :7735 | A news-enforced follower firm is in its window; fails closed on calendar error | Entry suppressed | b | Firm rule | No | `test_live_executor_news_gate.py` |
 | DS-13 | Authorization snapshot recheck | `_entry_eligibility_snapshot` :3737; :7167-7186, :7265-7286, :7356-7375 | Not eligible, fingerprint or revision changed, or DB error | Entry refused | b | #1943 contract; fails closed | No | `test_1943_executor_authorization.py` |
@@ -121,8 +121,8 @@ The flag is consumed in exactly **one** place: `StrategyExecutor._live_only_entr
 | DS-20 | Webhook timeout treated as unknown | `_send_order_now` :7566-7581; `CrossTradeClient.send_webhook` client.py:201-270 | 15 s timeout | Never resent; pending kept; seat quarantined | c | Avoids double fills (#1379) | No | `test_1379_webhook_timeout_unknown.py` |
 | DS-21 | Untracked-order quarantine | `_send_order_now` :7714-7723 | Webhook OK but no `live_orders` row | Seat quarantined | c | Orphan risk | No | GAP |
 | DS-22 | Entry concurrency cap and jitter | `send_webhook` client.py:272-286 | Entry burst | At most 8 in flight, 0-150 ms jitter | c | #1379 timeouts on bursts | No | `test_1379_webhook_timeout_unknown.py` |
-| DS-23 | Order-format resolution | `_resolve_crosstrade_order_format` :19943; `_crosstrade_limit_eligible` :19924; `CrossTradeTrader.place_limit_bracket` trading.py:326 | Seat is in `ralph_crosstrade_limit_format_seats`, or global format is `limit` | Marketable-limit entry, which may not fill | d | A/B experiment. Inert in production: the default is atomic and the seat list is empty (finding F6) | No | `test_crosstrade_order_format.py` |
-| DS-24 | Bracket and order-type mapping | `CrossTradeTrader.place_bracket` trading.py:241; `place_order` :387; `_build_signal` :230 | Every entry | market vs limit, `tif=day`, TP/SL in ticks; an error body becomes Rejected | b | Broker protocol | No | `test_crosstrade_order_format.py` |
+| DS-23 | Order-format resolution | `_resolve_crosstrade_order_format` :19943; `_crosstrade_limit_eligible` :19924 (checked at send :7233-7237 and route :20002); `CrossTradeTrader.place_limit_bracket` trading.py:326 | Seat is in `ralph_crosstrade_limit_format_seats` (wins), else global `ralph_crosstrade_order_format == "limit"` | Marketable-limit entry priced `ralph_crosstrade_limit_buffer_ticks` (default 4) through the reference and tick-aligned; it may not fill. **Downgraded to atomic** when (1) the seat has any `follower_accounts`, i.e. funded copy followers (:19971-19977, `crosstrade_limit_downgraded_funded_followers`, so a money-path seat never uses limit); (2) the order is not limit-eligible (TP and SL > 0, positive entry price and tick size); (3) settings cannot be read or parsed (:19979-19984) | d | A/B experiment, structurally sim-only. Inert in production: the default is atomic and the seat list is empty (finding F6) | No | `test_crosstrade_order_format.py` |
+| DS-24 | Bracket and order-type mapping | `StrategyExecutor._execute_crosstrade` :19986-20036; `CrossTradeTrader.place_bracket` trading.py:241; `place_order` :387; `_build_signal` :230 | Every entry | TP > 0 and SL > 0: atomic market bracket (`place_bracket`, `tif=day`, TP/SL in ticks) or the DS-23 limit bracket. **Otherwise a plain MARKET order with no TP/SL** (`place_order`, :20029-20036). That path is also taken when DS-11 strips the legs. An error body becomes Rejected | b | Broker protocol; the unbracketed path relies on FL-03 or the strategy exit | No | `test_crosstrade_order_format.py` |
 | DS-25 | REST retry and rate limit | `CrossTradeClient._request` client.py:98-181; `_rate_limit` :76 | 5xx, connection error or 429; more than 60 requests/min | Up to 3 tries with backoff; throttled | b | API limits. Reads only, never order sends | No | `test_crosstrade_get_executions_strict.py` (5xx/429 branches and rate limit are a GAP) |
 | DS-26 | Tradovate missing contract | `_execute_tradovate` :20044 | `contract_id` is None | Synthetic Rejected | c | Config fault (fallback broker) | No | GAP |
 | DS-27 | Front-month roll | `_get_front_month_mmyy` trading.py:84; `_instrument_for_nt` :162 | Calendar | Chooses the contract: index futures roll Tuesday of expiry week; physicals roll before delivery; October gold is excluded | b | Exchange and firm liquidation-only months | No | `test_crosstrade_front_month.py` |
@@ -218,7 +218,7 @@ These are routed, not fixed. "Active in faithful mode" means the control fires o
 | F3 | RL-13: failure-pause duration | 3 rejects pause entries for 30 minutes plus 60 s (`_send_order_now` :7484-7494, :23930-23937). The docstring at :5576-5580 deliberately keeps it on in faithful mode | The trigger is a technical fault (c), but the fixed 30-minute duration is a discretionary cooldown. A signal arriving after the broker recovers is still suppressed |
 | F4 | SG-12: dedup armed before dispatch refusals | `execute_signal` :6306 records `_last_entry_bar_time` before `_send_order_now` runs DS-04 to DS-16 | When dispatch is refused for a transient reason (halt buffer, lease, news, authorization race), that signal bar is consumed and never retried. The refusal then reads as a missed trade with no further attempt. Class (c); flagged because it turns a transient refusal into a permanent miss |
 | F5 | RL-09 / DS-05: #2151 DLL stale-mark entry block | `_dll_mark_stale_blocks_entry` :15711 applies only when `_dll_seat_has_limit` (:358). Production has 8 of 64 enabled live seats with a finite DLL of 500-2500 (read-only query, 2026-10-09) | The same stale-mark condition blocks entries on DLL seats and not on others. That is technical containment in service of sanctioned stop 2. Correctly (c), but it is a live-only suppression path that the differential replay should model as a technical fault, not a strategy no-trade |
-| F6 | DS-23: marketable-limit A/B entry | `_resolve_crosstrade_order_format` :19943; `place_limit_bracket` trading.py:326 | Inert today: no production `.env` override, so the format is atomic and the seat list is empty. If a seat is listed, its entries can go unfilled where the backtest assumed a fill. No faithful check |
+| F6 | DS-23: marketable-limit A/B entry | `_resolve_crosstrade_order_format` :19943; `place_limit_bracket` trading.py:326 | Inert today: no production `.env` override, so the format is atomic and the seat list is empty. Seats with funded followers are always downgraded to atomic (:19971-19977), so only a follower-less sim seat can be affected. If such a seat is listed, its entries can go unfilled where the backtest assumed a fill. No faithful check |
 | F7 | SG-13: chased-price reject (#837), `k=0.5` | `generate_signal` :6106-6168 | Classified (c) because the signal is late. In faithful mode it still drops entries the backtest takes at next-bar open whenever price has run more than min(0.5·SL, TP/2). Needs a calibration source under #1901 item 5 |
 
 ### Owner-sanctioned stops active in faithful mode (documented, no action)
@@ -278,21 +278,35 @@ Before this guard, nothing tied a version to the code that implements it.
 
 | File | Role |
 |---|---|
-| `scripts/execution_fingerprint_sources.json` | Maps each component to its implementing symbols (`path` plus qualified `symbol`; a module-level constant such as `MINI_INSTRUMENT_MAP` is allowed). Records a normalized-AST `sha256` and the `recorded_version`, with an `acknowledgments` log |
+| `scripts/execution_fingerprint_sources.json` | Maps each component to its implementing symbols, each a `path` plus qualified `symbol`. A symbol can be a function or method, a module constant (`_BIMONTHLY_MONTHS`, `MINI_INSTRUMENT_MAP`), a class default (`SessionConfig.no_new_entries_minutes`) or a settings default (`Settings.ralph_crosstrade_order_format`). Records a normalized-AST `sha256`, the `recorded_version`, an `acknowledgments` log, and `waived_dependencies` (each with a reason) |
 | `scripts/execution_fingerprint_guard.py` | Standard library only; never imports the code it hashes. Commands: `check`, `record [--acknowledge-nonsemantic "<reason>"]`, `diff-since <rev> [--to <rev>]` |
-| `engine/tests/test_1901_fingerprint_drift_guard.py` | Fails if a mapped function's semantic source changed while its component version did not, if a mapped symbol no longer exists, or if the component sets disagree. Also proves certificate reuse (below) |
+| `engine/tests/test_1901_fingerprint_drift_guard.py` | Fails on a semantic change without a version bump, a missing mapped symbol, an unmapped dependency, or a component-set mismatch. Replays the Sol review probes against a copy of the repo (October gold month, `no_new_entries_minutes` 5→30, walrus in a `_send_order_now` log argument, order-format default). Also proves certificate reuse (below) |
 
 ### Normalization
 
 Cosmetic edits do not trip the guard. Before hashing, the guard:
 
 - removes comments and whitespace (the source is parsed with `ast`);
-- removes docstrings;
-- removes bare `log.*` / `logger.*` / `logging.*` statements;
-- removes type annotations;
-- strips SQL `--` comments and collapses whitespace inside multi-line string literals (embedded SQL).
+- removes docstrings and type annotations;
+- removes a `log.*` / `logger.*` / `logging.*` statement **only when every argument is side-effect free**: constants, names, attribute or subscript loads, operators and f-strings. A logging call containing a call, walrus, lambda or comprehension is kept in the hash, because it can change state;
+- hashes only the `default` of a pydantic `Field(...)`, so description edits are cosmetic.
+
+String literals, including embedded SQL, are hashed **verbatim**. Any normalization inside a literal can make distinct values collide (`'a b'` and `'a  b'`). As a result, SQL comment and whitespace edits do trip the guard and need `--acknowledge-nonsemantic`.
 
 The hash is serialized version-stably, so it does not differ between Python 3.11 and 3.13.
+
+### Dependency discovery
+
+`check` parses every mapped function and lists the following that it reads:
+
+- module constants in the same file;
+- constants imported from in-repo `src.*` or relative modules;
+- `self.<attr>` class defaults of the owning class;
+- any `ralph_*` setting, whether read as an attribute or as a `getattr` string, that is a field of `engine/src/config.py::Settings`.
+
+Each must be mapped in the **same component** or listed in `waived_dependencies` with a reason; otherwise the check fails with `unmapped_dependency`. The only current waivers are the three module `log` objects.
+
+Called helper *functions* are not followed transitively (see Coverage gaps).
 
 ### Workflow when the test fails
 
@@ -321,7 +335,7 @@ Changes to the following do **not** reset execution certification. Each is liste
 
 ### Un-bumped semantic drift found (finding F8, routed, not bumped here)
 
-`diff-since 91496a69` compares the commit that set every component to v1 (2026-07-16, #1105) against HEAD. It shows that **every component's implementing code changed without a version bump**: 17 changed and 19 added symbols across all 7 components.
+`diff-since 91496a69` compares the commit that set every component to v1 (2026-07-16, #1105) against HEAD. It shows that **every component's implementing code changed without a version bump**: 20 mapped symbols changed and 30 were added (they did not exist then) across all 7 components. The changed symbols include the roll tables `_BIMONTHLY_MONTHS`, `_QUARTERLY` and `_MONTHLY_EARLY_ROLL_DAYS`.
 
 Material examples:
 
@@ -334,7 +348,7 @@ Material examples:
 
 On the two commits specifically checked:
 
-- **#2022 (`0e53676c`)** changed `_send_order_now`. It removed the Apex intraday dispatch veto and added a DLL dispatch recheck. It also changed `load_strategies`, but only in SQL comments and log text, which the normalizer correctly ignores.
+- **#2022 (`0e53676c`)** changed `_send_order_now`. It removed the Apex intraday dispatch veto and added a DLL dispatch recheck. It also changed `load_strategies`, but only in SQL comments inside the seat query. Because string literals are hashed verbatim, the guard would have required `--acknowledge-nonsemantic` for that change.
 - **#2151 (`1f5a5a02`)** changed `_send_order_now` by adding the stale-mark gate.
 
 Both are **entry-admission** changes. Neither changes order type, quantity, brackets, timing or contract. On their own, they should not have required a bump to `executor_order_translation`.
@@ -394,6 +408,8 @@ The Test owner column names a file for every other row. Some executor tests skip
 - `load_strategies`, which contains mini-contract scaling inline.
 
 Edits to gates in those functions trip the guard and need an `--acknowledge-nonsemantic` record. Extracting the translation code into small functions would make the mapping exact.
+
+**Helper functions are not followed transitively.** Dependency discovery covers constants, class defaults and settings that a mapped function reads directly. It does not follow helpers a mapped function *calls*: for example `_send_order_now` calls `_in_cme_maintenance_halt` and `_dll_mark_max_age_s`. Their own semantics, and the settings they read, are covered only if they are mapped. The admission gates reached this way are inventoried in the matrix; the order-translation path itself is mapped.
 
 **Per-component certificate invalidation.** This is not implemented: a bump to any component invalidates all certificates.
 
