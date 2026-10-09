@@ -113,6 +113,7 @@ def synthetic_bars(
     vol_ticks: float = 4.0,
     regimes: Optional[list[tuple[str, float, float]]] = None,
     overrides: Optional[dict[str, tuple[float, float, float, float]]] = None,
+    quiet_et: Optional[tuple[int, int]] = None,
 ) -> pd.DataFrame:
     """Seeded random-walk 1m OHLCV over CME trading minutes in [start, end).
 
@@ -135,8 +136,17 @@ def synthetic_bars(
             drift, vmult = change[ci][1], change[ci][2]
             ci += 1
         key = str(t)
+        quiet = False
+        if quiet_et is not None:
+            et_h = t.tz_localize(UTC).tz_convert(ET).hour
+            quiet = quiet_et[0] <= et_h < quiet_et[1]
         if overrides and key in overrides:
             o, h, l, c = overrides[key]
+        elif quiet:
+            # Flat tape (e.g. the pre-session hour): no strategy can signal, so the
+            # session-open catch-up divergence (#1901 D6) cannot leak into archetype
+            # fixtures. D6 has its own repro in test_divergences_open.py.
+            o = h = l = c = close
         else:
             o = close
             steps = rng.normal(drift, vol_ticks * vmult, size=4)
@@ -320,6 +330,13 @@ class FakeFeed:
 # ---------------------------------------------------------------------------
 
 
+def is_backtest_session_close_bar(label: pd.Timestamp) -> bool:
+    from src.backtest.vectorized import session_close_mask
+
+    frame = pd.DataFrame({"Close": [0.0]}, index=pd.DatetimeIndex([label]))
+    return bool(session_close_mask(frame)[0])
+
+
 def parse_webhook(signal: str) -> dict:
     parts = [p for p in signal.split(";") if p]
     out = {}
@@ -428,7 +445,11 @@ class FakeNinjaTrader:
                 continue
             if order.command != "place":
                 if self.position is not None:
-                    fills.append(self._close(label, o, "FLATTEN", at_open=True))
+                    # Declared model: the backtester's forced session exit fills at
+                    # the CLOSE of its first session-close bar (16:59 ET, holiday
+                    # early closes applied); any other flatten fills at the open.
+                    px = c if is_backtest_session_close_bar(label) else o
+                    fills.append(self._close(label, px, "FLATTEN", at_open=px == o))
                 continue
             if self.position is not None:
                 self.events.append({"kind": "order_while_positioned", "at": label, "seq": order.seq})
@@ -983,13 +1004,20 @@ def diff_trades(bt: list[ParityTrade], live: list[ParityTrade], *, tp_ticks: int
             ("entry_price", b.entry_price, l.entry_price),
             ("sl_price", sl_px, l.sl_price),
             ("tp_price", tp_px, l.tp_price),
-            ("exit_reason", b.exit_reason, l.exit_reason),
+            # The backtester's forced 16:59 ET exit and the live session flatten are
+            # the same decision; anything else must match by name.
+            ("exit_reason", b.exit_reason,
+             "SESSION_CLOSE" if (l.exit_reason == "FLATTEN" and b.exit_reason == "SESSION_CLOSE") else l.exit_reason),
             ("exit_bar", b.exit_bar, l.exit_bar),
             ("exit_price", b.exit_price, l.exit_price),
             ("quantity", expected_qty, l.quantity),
             ("order_type", "market", l.order_type),
             ("timing", expected_timing, l.timing),
         ]
+        if b.exit_reason == "DATA_END" and l.exit_reason == "OPEN":
+            # The fixture ended with the position open on both sides; the
+            # backtester's synthetic DATA_END mark is not a trading decision.
+            checks = [c for c in checks if c[0] not in ("exit_reason", "exit_bar", "exit_price")]
         for name, want, got in checks:
             if isinstance(want, float) and isinstance(got, float):
                 same = math.isclose(want, got, abs_tol=1e-9)

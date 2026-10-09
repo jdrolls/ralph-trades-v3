@@ -56,3 +56,35 @@ async def replay(case: Case, monkeypatch, *, on_step: Optional[Callable] = None,
         expected_timing=case.entry_timing_mode,
     )
     return bt, result, diffs
+
+
+# ---------------------------------------------------------------------------
+# Deterministic fixtures shared by the parity tests
+# ---------------------------------------------------------------------------
+from datetime import time as _time  # noqa: E402
+
+NY_EXT = (_time(7, 0), _time(17, 0))   # prod seat window (e.g. stoch_pop NQ); flatten 16:59 ET
+
+
+def week_bars(seed: int = 11, *, price: float = 20000.0, tick: float = 0.25, vol: float = 6.0,
+              start: str = "2026-10-05 12:00", end: str = "2026-10-09 20:00") -> pd.DataFrame:
+    """Mon-Fri NQ-like tape: trend up, trend down, chop, with a flat 06:00-07:00 ET tape."""
+    return H.synthetic_bars(
+        start, end, seed=seed, start_price=price, tick_size=tick, vol_ticks=vol, quiet_et=(6, 7),
+        regimes=[(start, 0, 1.0), ("2026-10-06 14:00", 1.2, 1.0), ("2026-10-06 18:00", -1.2, 1.2),
+                 ("2026-10-07 15:00", 0, 0.8), ("2026-10-08 14:00", 1.0, 1.0), ("2026-10-09 14:00", -1.0, 1.0)],
+    )
+
+
+MR_1M = {"window": 20, "dev": 2.0, "rsi_period": 14, "rsi_upper": 70, "rsi_lower": 30,
+         "tp_ticks": 80, "sl_ticks": 60, "base_timeframe": "1m"}
+ORB_15M = {"range_period": 5, "atr_ratio_threshold": 0.8, "tp_ticks": 80, "sl_ticks": 60, "base_timeframe": "15m"}
+DONCHIAN_5M = {"period": 10, "atr_ratio_threshold": 0.8, "tp_ticks": 80, "sl_ticks": 60, "base_timeframe": "5m"}
+TREND_MTF = {"fast_period": 5, "slow_period": 15, "htf_ema_period": 10, "tp_ticks": 80, "sl_ticks": 60,
+             "base_timeframe": "1m"}
+
+
+def assert_parity(bt, result, diffs, *, min_trades: int) -> None:
+    assert len(bt) >= min_trades, f"fixture produced only {len(bt)} backtest trades"
+    assert len(result.trades) >= min_trades
+    assert diffs == [], f"{len(diffs)} live-vs-backtest differences; first 12:\n" + "\n".join(diffs[:12])
