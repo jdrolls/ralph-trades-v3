@@ -13,7 +13,7 @@ import logging
 import os
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -81,6 +81,9 @@ class Intent:
     decision_fingerprint: str | None = None
     native_order_id: str | None = None
     enabled_alert_seat: bool = False
+    # #2134: dated NT contract written pre-send in execution_dispatch_reservations.
+    # Preferred over read-time resolution of ``contract`` when present.
+    reserved_contract: str | None = None
 
 
 @dataclass(frozen=True)
@@ -201,6 +204,20 @@ def intent_resolved_contract(canonical: str | None, created_at: datetime | None)
             text, created_at, type(exc).__name__,
         )
         return None
+
+
+def intent_match_contract(intent: "Intent") -> str | None:
+    """#2134: prefer the write-time reserved contract; fall back to read-time.
+
+    ``execution_intents.canonical_contract`` keeps the continuous id; the
+    reservation records the dated contract the executor resolved immediately
+    before the send. An absent or unparseable reserved value falls back to the
+    #2127 read-time resolver, never to a match.
+    """
+    reserved = resolved_contract(intent.reserved_contract) if intent.reserved_contract else None
+    if reserved is not None:
+        return reserved
+    return intent_resolved_contract(intent.contract, intent.created_at)
 
 
 def action_from_side(side: str | None) -> str | None:
@@ -328,7 +345,7 @@ def _tuple_matches(intent: Intent, evidence: Evidence) -> bool:
     """Match non-identity fields only; never use this result as terminal proof."""
     if _text(intent.account) != _text(evidence.account):
         return False
-    intent_contract = intent_resolved_contract(intent.contract, intent.created_at)
+    intent_contract = intent_match_contract(intent)
     if intent_contract is None or intent_contract != resolved_contract(evidence.contract):
         return False
     if evidence.kind == "rejection":
@@ -630,6 +647,40 @@ def _as_intent(row: dict[str, Any]) -> Intent:
     )
 
 
+_RESERVED_CONTRACTS_SQL = """
+SELECT execution_intent_id::text AS intent_id,
+       COUNT(*) AS reservations,
+       COUNT(resolved_contract) AS resolved_count,
+       COUNT(DISTINCT resolved_contract) AS distinct_contracts,
+       MIN(resolved_contract) AS resolved_contract
+  FROM execution_dispatch_reservations
+ WHERE execution_intent_id = ANY(%s::uuid[])
+ GROUP BY execution_intent_id
+"""
+
+
+def _attach_reserved_contracts(cur, intents: list[Intent]) -> list[Intent]:
+    """#2134: attach the reservation's dated contract when it is unambiguous.
+
+    Only an intent whose every reservation (one per dispatch attempt) recorded
+    the SAME non-null resolved contract gets one; anything else keeps the
+    read-time fallback. A missing table (pre-migration) is a no-op.
+    """
+    if not intents:
+        return intents
+    cur.execute("SELECT to_regclass('execution_dispatch_reservations') IS NOT NULL AS present", ())
+    row = cur.fetchone()
+    if not row or not row["present"]:
+        return intents
+    cur.execute(_RESERVED_CONTRACTS_SQL, ([intent.id for intent in intents],))
+    reserved: dict[str, str] = {}
+    for item in cur.fetchall():
+        if (item["reservations"] == item["resolved_count"]
+                and item["distinct_contracts"] == 1 and item["resolved_contract"]):
+            reserved[item["intent_id"]] = item["resolved_contract"]
+    return [replace(intent, reserved_contract=reserved.get(intent.id)) for intent in intents]
+
+
 def _as_evidence(row: dict[str, Any], kind: str) -> Evidence:
     return Evidence(
         id=f"{kind}:{row['id']}", kind=kind, account=row["account"], contract=row["contract"],
@@ -808,7 +859,7 @@ def reconcile_entry_finality(now: datetime | None = None) -> dict[str, int]:
     with psycopg2.connect(DB_DSN) as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(_INTENTS_SQL, _intents_sql_params())
-            intents = [_as_intent(row) for row in cur.fetchall()]
+            intents = _attach_reserved_contracts(cur, [_as_intent(row) for row in cur.fetchall()])
             evidence_by_id: dict[str, Evidence] = {}
             overflowed: set[str] = set()
             for intent in intents:

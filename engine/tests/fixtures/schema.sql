@@ -9973,6 +9973,66 @@ CREATE INDEX idx_execution_transport_attempts_settlement
     ON public.execution_transport_attempts USING btree (attempted_at)
     WHERE (transport_state = ANY (ARRAY['pending'::text, 'uncertain'::text]));
 
+-- #2134 durable pre-dispatch reservations + dispatcher lease (same DDL as
+-- scripts/migrate_2026-10-09_2134_dispatch_reservations.sql).
+CREATE TABLE public.execution_dispatchers (
+    id uuid NOT NULL,
+    host text NOT NULL,
+    pid integer NOT NULL,
+    started_at timestamp with time zone NOT NULL,
+    registered_at timestamp with time zone DEFAULT now() NOT NULL,
+    heartbeat_at timestamp with time zone DEFAULT now() NOT NULL,
+    enforces_reservations boolean DEFAULT true NOT NULL,
+    CONSTRAINT execution_dispatchers_pkey PRIMARY KEY (id),
+    CONSTRAINT execution_dispatchers_host_present CHECK ((btrim(host) <> ''::text)),
+    CONSTRAINT execution_dispatchers_start_order CHECK ((started_at <= registered_at))
+);
+
+CREATE INDEX execution_dispatchers_heartbeat_idx
+    ON public.execution_dispatchers USING btree (heartbeat_at);
+
+CREATE TABLE public.execution_dispatcher_heartbeats (
+    dispatcher_id uuid NOT NULL,
+    beat_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT execution_dispatcher_heartbeats_pkey PRIMARY KEY (dispatcher_id, beat_at)
+);
+
+CREATE INDEX execution_dispatcher_heartbeats_time_idx
+    ON public.execution_dispatcher_heartbeats USING btree (beat_at);
+
+CREATE TABLE public.execution_dispatch_reservations (
+    id uuid NOT NULL,
+    execution_intent_id uuid,
+    live_strategy_id integer NOT NULL,
+    source_account text NOT NULL,
+    canonical_contract text NOT NULL,
+    resolved_contract text,
+    requested_action text NOT NULL,
+    requested_quantity integer NOT NULL,
+    dispatch_attempt integer NOT NULL,
+    dispatcher_started_at timestamp with time zone NOT NULL,
+    dispatcher_pid integer,
+    dispatcher_id uuid NOT NULL,
+    reserved_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT execution_dispatch_reservations_pkey PRIMARY KEY (id),
+    CONSTRAINT execution_dispatch_reservations_account_present CHECK ((btrim(source_account) <> ''::text)),
+    CONSTRAINT execution_dispatch_reservations_contract_present CHECK ((btrim(canonical_contract) <> ''::text)),
+    CONSTRAINT execution_dispatch_reservations_action_known CHECK ((requested_action = ANY (ARRAY['Buy'::text, 'Sell'::text]))),
+    CONSTRAINT execution_dispatch_reservations_quantity_positive CHECK ((requested_quantity > 0)),
+    CONSTRAINT execution_dispatch_reservations_attempt_positive CHECK ((dispatch_attempt > 0)),
+    CONSTRAINT execution_dispatch_reservations_epoch_order CHECK ((dispatcher_started_at <= reserved_at))
+);
+
+CREATE INDEX execution_dispatch_reservations_account_time_idx
+    ON public.execution_dispatch_reservations USING btree (lower(btrim(source_account)), reserved_at);
+
+CREATE INDEX execution_dispatch_reservations_intent_idx
+    ON public.execution_dispatch_reservations USING btree (execution_intent_id)
+    WHERE (execution_intent_id IS NOT NULL);
+
+CREATE INDEX execution_dispatch_reservations_strategy_time_idx
+    ON public.execution_dispatch_reservations USING btree (live_strategy_id, reserved_at);
+
 -- #1936 additive receipt schema (same DDL as migration v5.2.12).
 
 -- #1936: immutable, append-only evidence for every edge score attempt.  No

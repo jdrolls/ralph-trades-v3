@@ -430,6 +430,14 @@ def test_linker_observer_swallows_and_logs_failures(monkeypatch, caplog):
 # ---------------------------------------------------------------------------
 
 
+def _reservation_migration_body():
+    path = ROOT / "scripts" / "migrate_2026-10-09_2134_dispatch_reservations.sql"
+    return "\n".join(
+        line for line in path.read_text().splitlines()
+        if not line.startswith("\\set") and line.strip() not in {"BEGIN;", "COMMIT;"}
+    )
+
+
 @pytest.fixture
 def pg():
     if os.environ.get("RALPH_TEST_PG") != "docker":
@@ -451,7 +459,9 @@ def pg():
                 CREATE TABLE sim_accounts (id integer PRIMARY KEY, name text NOT NULL, broker_account_name text);
                 CREATE TABLE live_strategies (
                     id integer PRIMARY KEY, sim_account_id integer NOT NULL,
-                    is_enabled boolean NOT NULL DEFAULT TRUE
+                    is_enabled boolean NOT NULL DEFAULT TRUE,
+                    orphan_quarantined_at timestamp without time zone,
+                    orphan_recovery_suppressed boolean NOT NULL DEFAULT FALSE
                 );
                 CREATE TABLE live_orders (
                     id integer PRIMARY KEY, created_at timestamp without time zone NOT NULL,
@@ -493,6 +503,8 @@ def pg():
                 -- Exclusive seats by default: one enabled strategy per account.
                 INSERT INTO live_strategies VALUES (60, 1, TRUE), (61, 2, TRUE);
             """)
+            # #2134: the real migration creates the reservation table.
+            cur.execute(_reservation_migration_body())
         conn.autocommit = False
         yield conn
     finally:
@@ -506,15 +518,15 @@ def pg():
 def _seed_intent(pg, *, order_id=25410, created=CREATED, action="Sell", quantity=1,
                  native_order_id=None, finality_state="uncertain", status="Uncertain",
                  strategy_id=60, contract="ZF.v.0", account=ACCOUNT, accepted=None,
-                 accepted_attempt=True):
+                 accepted_attempt=True, lo_contract="ZF.v.0"):
     intent_id = str(uuid.uuid4())
     accepted = accepted or created + (ACCEPTED - CREATED)
     transport_state = "accepted" if accepted_attempt else "unknown"
     accepted = accepted if accepted_attempt else None
     with pg.cursor() as cur:
         cur.execute(
-            "INSERT INTO live_orders VALUES (%s,%s,%s,'ZF.v.0',%s,%s,%s,%s,%s)",
-            (order_id, created.replace(tzinfo=None), strategy_id, action, quantity, account, status,
+            "INSERT INTO live_orders VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (order_id, created.replace(tzinfo=None), strategy_id, lo_contract, action, quantity, account, status,
              "entry_short" if action == "Sell" else "entry_long"),
         )
         cur.execute(
@@ -824,6 +836,707 @@ def test_pg_linked_rejection_drives_finality_to_rejected(pg):
     }, "rejection")
     outcome = finality.finality_for_intent(source, [rejection], now=CREATED + timedelta(hours=1))
     assert outcome.state == "rejected"
+
+
+# ---------------------------------------------------------------------------
+# A2. #2134 shared seats: durable pre-dispatch reservations
+# ---------------------------------------------------------------------------
+
+RESERVED_AT = CREATED + timedelta(milliseconds=120)  # pre-send, after intent.created_at
+EPOCH = CREATED - timedelta(hours=2)  # dispatcher started well before the lookback
+
+
+MAIN_DISPATCHER = "00000000-0000-0000-0000-00000000d15a"
+
+
+def _seed_dispatcher(pg, dispatcher_id=MAIN_DISPATCHER, *, started=CREATED - timedelta(hours=6),
+                     beats_until=CREATED + timedelta(minutes=30), every_seconds=30, skip=None):
+    """Register a dispatcher and its ~30s heartbeats; ``skip`` = (start, end) gap."""
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO execution_dispatchers (id, host, pid, started_at, registered_at, heartbeat_at) "
+            "VALUES (%s::uuid, 'ralph-live', 4242, %s, %s, %s) ON CONFLICT (id) DO NOTHING",
+            (dispatcher_id, started, started, beats_until),
+        )
+        cur.execute(
+            "INSERT INTO execution_dispatcher_heartbeats (dispatcher_id, beat_at) "
+            "SELECT %s::uuid, beat FROM generate_series(%s::timestamptz, %s::timestamptz, "
+            "make_interval(secs => %s)) AS beat "
+            "WHERE %s::timestamptz IS NULL OR NOT (beat > %s::timestamptz AND beat < %s::timestamptz) "
+            "ON CONFLICT DO NOTHING",
+            (dispatcher_id, started, beats_until, every_seconds,
+             None if skip is None else skip[0], None if skip is None else skip[0],
+             None if skip is None else skip[1]),
+        )
+    pg.commit()
+
+
+def _seed_reservation(pg, intent_id, *, strategy_id=60, account=ACCOUNT, contract="ZF.v.0",
+                      resolved="ZF 12-26", action="Sell", quantity=1, reserved_at=RESERVED_AT,
+                      started=EPOCH, attempt=1, dispatcher_id=MAIN_DISPATCHER):
+    if dispatcher_id == MAIN_DISPATCHER:
+        _seed_dispatcher(pg)
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO execution_dispatch_reservations (id, execution_intent_id, live_strategy_id, "
+            "source_account, canonical_contract, resolved_contract, requested_action, requested_quantity, "
+            "dispatch_attempt, dispatcher_started_at, dispatcher_pid, dispatcher_id, reserved_at) "
+            "VALUES (%s::uuid, %s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, 4242, %s::uuid, %s)",
+            (str(uuid.uuid4()), intent_id, strategy_id, account, contract, resolved, action, quantity,
+             attempt, started, dispatcher_id, reserved_at),
+        )
+    pg.commit()
+
+
+def _share_seat(pg, *, enabled=True):
+    with pg.cursor() as cur:
+        cur.execute("UPDATE live_strategies SET sim_account_id = 1, is_enabled = %s WHERE id = 61", (enabled,))
+    pg.commit()
+
+
+def _link_logged(pg, caplog):
+    import logging
+
+    with caplog.at_level(logging.INFO, logger="nt-reconciler"):
+        return _link(pg)
+
+
+def test_pg_shared_seat_with_reservations_and_quiet_cotenant_links(pg, caplog):
+    _share_seat(pg)
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    _seed_native(pg, ZF_LIFECYCLE)
+    stats = _link_logged(pg, caplog)
+    assert stats["linked"] == 1, caplog.text
+    assert _native_id_for(pg, intent_id) == NATIVE_ID
+
+
+def test_pg_real_simralph148_shape_ym_links_despite_mym_cotenant(pg, caplog):
+    """Prod 2026-10-08 shared seat SimRalph-148: strategy 620 YM.v.0 Buy (live_order
+    25405, 13:30:28.037Z) and co-tenant 784 MYM.v.0 Buy (live_order 25417,
+    13:35:47.549Z), both stuck Uncertain. MYM is a different root (never an alias
+    of YM), so its in-lookback dispatch cannot have created the YM native order."""
+    account = "SimRalph-148"
+    created = datetime(2026, 10, 8, 13, 30, 28, 37000, tzinfo=UTC)
+    with pg.cursor() as cur:
+        cur.execute("INSERT INTO sim_accounts VALUES (148, 'SimRalph-148', 'SimRalph-148')")
+        cur.execute("INSERT INTO live_strategies VALUES (620, 148, TRUE), (784, 148, TRUE), (539, 148, FALSE)")
+    pg.commit()
+    ym = _seed_intent(pg, order_id=25405, created=created, action="Buy", strategy_id=620,
+                      contract="YM.v.0", account=account, lo_contract="YM.v.0")
+    mym_created = datetime(2026, 10, 8, 13, 35, 47, 549000, tzinfo=UTC)
+    mym = _seed_intent(pg, order_id=25417, created=mym_created, action="Buy", strategy_id=784,
+                       contract="MYM.v.0", account=account, lo_contract="MYM.v.0")
+    _seed_reservation(pg, ym, strategy_id=620, account=account, contract="YM.v.0",
+                      resolved="YM 12-26", action="Buy", reserved_at=created + timedelta(milliseconds=90))
+    _seed_reservation(pg, mym, strategy_id=784, account=account, contract="MYM.v.0",
+                      resolved="MYM 12-26", action="Buy",
+                      reserved_at=mym_created + timedelta(milliseconds=90))
+    # 784 is itself stuck (quarantined) on MYM: a quarantined co-tenant only
+    # blocks the roots it has traded.
+    with pg.cursor() as cur:
+        cur.execute("UPDATE live_strategies SET orphan_quarantined_at = %s WHERE id = 784",
+                    (mym_created.replace(tzinfo=None),))
+    pg.commit()
+    ym_native = "a1b2c3d4ym"
+    _seed_native(pg, [
+        {**_event("Initialized", 0, order_id=ym_native), "account": account, "instrument": "YM DEC26",
+         "order_action": "Buy", "nt_time": created + timedelta(seconds=9.2)},
+        {**_event("Rejected", 0, order_id=ym_native), "account": account, "instrument": "YM DEC26",
+         "order_action": "Buy", "nt_time": created + timedelta(seconds=28)},
+    ])
+    stats = _link_logged(pg, caplog)
+    assert _native_id_for(pg, ym) == ym_native, caplog.text
+    assert _native_id_for(pg, mym) is None
+    assert stats["linked"] == 1
+
+
+def test_pg_shared_seat_without_reservation_is_refused(pg, caplog):
+    _share_seat(pg)
+    intent_id = _seed_intent(pg)
+    _seed_native(pg, ZF_LIFECYCLE)
+    stats = _link_logged(pg, caplog)
+    assert stats["linked"] == 0 and stats["refused"] == 1
+    assert "reason=reservation_missing" in caplog.text
+    assert _native_id_for(pg, intent_id) is None
+
+
+def test_pg_shared_seat_reservation_tuple_mismatch_is_refused(pg, caplog):
+    _share_seat(pg)
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id, quantity=2)
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "reason=reservation_mismatch" in caplog.text
+
+
+def test_pg_shared_seat_pre_cutover_dispatcher_is_refused(pg, caplog):
+    # The dispatcher started inside the co-tenant lookback: an earlier process
+    # (possibly pre-#2134 code) may have dispatched for a co-tenant unreserved.
+    _share_seat(pg)
+    intent_id = _seed_intent(pg)
+    late = "00000000-0000-0000-0000-0000000000a7"
+    _seed_dispatcher(pg, late, started=CREATED - timedelta(minutes=5))
+    _seed_reservation(pg, intent_id, started=CREATED - timedelta(minutes=5), dispatcher_id=late)
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "reason=shared_seat_pre_cutover" in caplog.text
+    assert _native_id_for(pg, intent_id) is None
+
+
+def test_pg_shared_seat_cotenant_reservation_in_lookback_is_refused(pg, caplog):
+    # A co-tenant dispatch reserved 6 minutes earlier whose intent was dropped
+    # (no execution_intents row) is invisible to reverse uniqueness but not here.
+    _share_seat(pg)
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    _seed_reservation(pg, None, strategy_id=61, reserved_at=CREATED - timedelta(minutes=6))
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "reason=shared_seat_cotenant_activity" in caplog.text
+    assert _native_id_for(pg, intent_id) is None
+
+
+def test_pg_shared_seat_unresolved_cotenant_reservation_counts_as_same_root(pg, caplog):
+    _share_seat(pg)
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    _seed_reservation(pg, None, strategy_id=61, contract="ES.v.0", resolved=None,
+                      reserved_at=CREATED - timedelta(minutes=1))
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "reason=shared_seat_cotenant_activity" in caplog.text
+
+
+def test_pg_shared_seat_cotenant_live_order_exit_is_refused(pg, caplog):
+    # Exits/flattens are not reserved; their live_orders row (any kind, any
+    # account attribution) inside the lookback refuses the shared-seat link.
+    _share_seat(pg)
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO live_orders VALUES (25499,%s,61,'ZF.v.0','Buy',1,NULL,'Filled','exit_tp')",
+            ((CREATED - timedelta(minutes=10)).replace(tzinfo=None),),
+        )
+    pg.commit()
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "reason=shared_seat_cotenant_activity" in caplog.text
+    assert _native_id_for(pg, intent_id) is None
+
+
+def test_pg_shared_seat_cotenant_position_activity_is_refused(pg, caplog):
+    # A co-tenant position on the root closed 3h earlier: an unobservable
+    # closeposition could still have emitted a native order.
+    _share_seat(pg)
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO live_positions VALUES (7, 61, NULL, 'ZF.v.0', %s, %s, 1, NULL, NULL)",
+            ((CREATED - timedelta(hours=5)).replace(tzinfo=None),
+             (CREATED - timedelta(hours=3)).replace(tzinfo=None)),
+        )
+    pg.commit()
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "reason=shared_seat_cotenant_activity" in caplog.text
+
+
+def test_pg_shared_seat_disabled_cotenant_position_is_refused(pg, caplog):
+    # Disabled-but-recent co-tenants still count.
+    _share_seat(pg)
+    with pg.cursor() as cur:
+        cur.execute("INSERT INTO live_strategies VALUES (62, 1, FALSE)")
+        cur.execute(
+            "INSERT INTO live_positions VALUES (8, 62, NULL, 'ZF.v.0', %s, NULL, 1, NULL, NULL)",
+            ((CREATED - timedelta(days=2)).replace(tzinfo=None),),
+        )
+    pg.commit()
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+
+
+def _seed_execution(pg, *, execution_id, at, matched_order_id=None, matched_position_id=None,
+                    instrument="ZF DEC26", side="Long"):
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO nt_executions (execution_id, order_id, account, instrument, side, price, "
+            "quantity, nt_time, matched_order_id, matched_position_id) "
+            "VALUES (%s, %s, %s, %s, %s, 108.5, 1, %s, %s, %s)",
+            (execution_id, execution_id + "-order", ACCOUNT, instrument, side, at,
+             matched_order_id, matched_position_id),
+        )
+    pg.commit()
+
+
+def test_pg_shared_seat_unattributed_execution_in_window_is_refused(pg, caplog):
+    _share_seat(pg)
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    _seed_execution(pg, execution_id="orphan1", at=CREATED - timedelta(minutes=5))
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "reason=shared_seat_cotenant_activity" in caplog.text
+    assert "unattributed_executions" in caplog.text
+
+
+def test_pg_shared_seat_old_unmatched_own_exit_does_not_block(pg, caplog):
+    """Prod shape (efficacy dry run 2026-10-09): 25405 on SimRalph-148 was blocked
+    only by nt_executions 50401/50582, strategy 620's own exits (live_positions
+    22497/22559 closed seconds later) that the fill reconciler never matched.
+    With no co-tenant activity on the root in 24h they cannot be co-tenant
+    exposure, so they no longer refuse the link."""
+    _share_seat(pg)
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO live_positions VALUES (22559, 60, %s, 'ZF.v.0', %s, %s, 1, NULL, NULL)",
+            (ACCOUNT, (CREATED - timedelta(hours=18)).replace(tzinfo=None),
+             (CREATED - timedelta(hours=17, minutes=29)).replace(tzinfo=None)),
+        )
+    pg.commit()
+    _seed_execution(pg, execution_id="50582", side="Short",
+                    at=CREATED - timedelta(hours=17, minutes=29, seconds=6))
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 1, caplog.text
+    assert _native_id_for(pg, intent_id) == NATIVE_ID
+
+
+def test_pg_shared_seat_cotenant_matched_execution_in_horizon_is_refused(pg, caplog):
+    _share_seat(pg)
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO live_orders VALUES (24001,%s,61,'ES.v.0','Buy',1,NULL,'Filled','entry_long')",
+            ((CREATED - timedelta(hours=30)).replace(tzinfo=None),),
+        )
+    pg.commit()
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    # Matched to a co-tenant order (whose contract text is a different root —
+    # broker truth on THIS root wins) 6h earlier.
+    _seed_execution(pg, execution_id="co1", at=CREATED - timedelta(hours=6), matched_order_id=24001)
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "cotenant_executions" in caplog.text
+
+
+def test_pg_shared_seat_cotenant_order_on_root_within_24h_is_refused(pg, caplog):
+    _share_seat(pg)
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO live_orders VALUES (24002,%s,61,'ZF.v.0','Buy',1,%s,'Rejected','entry_long')",
+            ((CREATED - timedelta(hours=6)).replace(tzinfo=None), ACCOUNT),
+        )
+    pg.commit()
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "cotenant_orders_horizon" in caplog.text
+
+
+def test_pg_shared_seat_cotenant_reservation_on_root_within_24h_is_refused(pg, caplog):
+    _share_seat(pg)
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    _seed_reservation(pg, None, strategy_id=61, reserved_at=CREATED - timedelta(hours=3),
+                      started=CREATED - timedelta(hours=4))
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "cotenant_reservations_horizon" in caplog.text
+
+
+def test_pg_shared_seat_own_older_reservation_does_not_block(pg, caplog):
+    # The 24h horizon is co-tenant only; this strategy's own earlier dispatch
+    # (3h ago) is covered by the exclusive-path guards.
+    _share_seat(pg)
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    _seed_reservation(pg, None, strategy_id=60, reserved_at=CREATED - timedelta(hours=3),
+                      started=CREATED - timedelta(hours=4))
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 1, caplog.text
+
+
+def test_pg_shared_seat_quarantined_cotenant_on_root_is_refused(pg, caplog):
+    _share_seat(pg)
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO live_orders VALUES (20001,%s,61,'ZF.v.0','Buy',1,%s,'Uncertain','entry_long')",
+            ((CREATED - timedelta(days=5)).replace(tzinfo=None), ACCOUNT),
+        )
+        cur.execute("UPDATE live_strategies SET orphan_quarantined_at = %s WHERE id = 61",
+                    ((CREATED - timedelta(days=5)).replace(tzinfo=None),))
+    pg.commit()
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "cotenant_quarantined" in caplog.text
+
+
+def test_pg_shared_seat_recovery_suppressed_cotenant_on_root_is_refused(pg, caplog):
+    _share_seat(pg)
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO live_orders VALUES (20002,%s,61,'ZF.v.0','Buy',1,%s,'Filled','entry_long')",
+            ((CREATED - timedelta(days=5)).replace(tzinfo=None), ACCOUNT),
+        )
+        cur.execute("UPDATE live_strategies SET orphan_recovery_suppressed = TRUE WHERE id = 61")
+    pg.commit()
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "cotenant_quarantined" in caplog.text
+
+
+def test_pg_shared_seat_own_matched_execution_does_not_block(pg, caplog):
+    _share_seat(pg)
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO live_orders VALUES (25001,%s,60,'ZF.v.0','Buy',1,%s,'Filled','entry_long')",
+            ((CREATED - timedelta(hours=6)).replace(tzinfo=None), ACCOUNT),
+        )
+        cur.execute(
+            "INSERT INTO nt_executions (execution_id, order_id, account, instrument, side, price, "
+            "quantity, nt_time, matched_order_id) VALUES ('own1', 'yy', %s, 'ZF DEC26', 'Long', 108.5, 1, %s, 25001)",
+            (ACCOUNT, CREATED - timedelta(hours=6)),
+        )
+    pg.commit()
+    # That earlier own entry was reserved (post-cutover entries must be).
+    _seed_reservation(pg, None, action="Buy", reserved_at=CREATED - timedelta(hours=6, seconds=8),
+                      started=CREATED - timedelta(hours=7))
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 1, caplog.text
+
+
+def test_pg_shared_seat_other_root_cotenant_activity_does_not_block(pg, caplog):
+    _share_seat(pg)
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    _seed_reservation(pg, None, strategy_id=61, contract="ES.v.0", resolved="ES 12-26",
+                      action="Buy", reserved_at=CREATED - timedelta(minutes=2))
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO live_positions VALUES (9, 61, NULL, 'ES.v.0', %s, NULL, 1, NULL, NULL)",
+            ((CREATED - timedelta(minutes=2)).replace(tzinfo=None),),
+        )
+    pg.commit()
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 1, caplog.text
+
+
+def test_pg_shared_seat_canary_lease_is_refused(pg, caplog):
+    _share_seat(pg)
+    with pg.cursor() as cur:
+        cur.execute(
+            "CREATE TABLE copy_path_canary_leases (run_id text PRIMARY KEY, account text NOT NULL, "
+            "symbol_root text NOT NULL, acquired_at timestamptz NOT NULL, expires_at timestamptz NOT NULL, "
+            "released_at timestamptz)"
+        )
+        cur.execute(
+            "INSERT INTO copy_path_canary_leases VALUES ('r1', %s, 'NQ', %s, %s, NULL)",
+            (ACCOUNT, CREATED - timedelta(minutes=3), CREATED + timedelta(minutes=5)),
+        )
+    pg.commit()
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "reason=shared_seat_cotenant_activity" in caplog.text
+
+
+def _assert_finality_not_rejected(pg, intent_id):
+    """Sol's repro asserted linker linked=1 AND finality=rejected; prove neither."""
+    assert _native_id_for(pg, intent_id) is None
+    source = _intent(id=intent_id, native_order_id=_native_id_for(pg, intent_id))
+    rejection = finality._as_evidence({
+        "id": 1, "account": ACCOUNT, "contract": "ZF DEC26", "side": "Sell", "quantity": 1,
+        "occurred_at": CREATED + timedelta(seconds=29.5), "reason": None,
+        "decision_fingerprint": None, "native_order_id": NATIVE_ID,
+    }, "rejection")
+    outcome = finality.finality_for_intent(source, [rejection], now=CREATED + timedelta(hours=1))
+    assert outcome.state != "rejected"
+
+
+def test_pg_sol_f1_concurrent_registered_dispatcher_refuses(pg, caplog):
+    """Sol round 1 F1: a second (rollback/legacy) dispatcher alive in the span
+    whose async ledger write was lost can own the sole matching rejection."""
+    _share_seat(pg)
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    _seed_dispatcher(pg, "00000000-0000-0000-0000-0000000000b2",
+                     started=CREATED - timedelta(hours=1))
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "reason=shared_seat_multiple_dispatchers" in caplog.text
+    _assert_finality_not_rejected(pg, intent_id)
+
+
+def test_pg_sol_f1_dead_previous_dispatcher_does_not_block(pg, caplog):
+    # A dispatcher whose last heartbeat precedes the span (normal restart) is gone.
+    _share_seat(pg)
+    old = "00000000-0000-0000-0000-0000000000b3"
+    _seed_dispatcher(pg, old, started=CREATED - timedelta(hours=10),
+                     beats_until=CREATED - timedelta(hours=7))
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 1, caplog.text
+
+
+def test_pg_sol_f1_heartbeat_gap_in_span_refuses(pg, caplog):
+    _share_seat(pg)
+    gappy = "00000000-0000-0000-0000-0000000000b4"
+    _seed_dispatcher(pg, gappy, started=CREATED - timedelta(hours=2),
+                     skip=(CREATED - timedelta(minutes=10), CREATED - timedelta(minutes=6)))
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id, dispatcher_id=gappy)
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "reason=shared_seat_dispatcher_unproven" in caplog.text and "heartbeat_gap" in caplog.text
+    _assert_finality_not_rejected(pg, intent_id)
+
+
+def test_pg_sol_f1_heartbeat_not_current_refuses(pg, caplog):
+    _share_seat(pg)
+    stale = "00000000-0000-0000-0000-0000000000b5"
+    _seed_dispatcher(pg, stale, started=CREATED - timedelta(hours=2), beats_until=CREATED)
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id, dispatcher_id=stale)
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "heartbeat_not_current" in caplog.text
+
+
+def test_pg_sol_f1_unregistered_dispatcher_refuses(pg, caplog):
+    _share_seat(pg)
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id, dispatcher_id="00000000-0000-0000-0000-0000000000b6")
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "dispatcher_unregistered" in caplog.text
+
+
+def test_pg_sol_f1_unreserved_entry_after_cutover_refuses(pg, caplog):
+    """Sol round 1 F1(b): an unreserved sender (legacy dispatcher whose intent
+    write was lost) leaves a live_orders entry with no reservation. Here it is
+    this strategy's own row 3h earlier, so no co-tenant rule sees it."""
+    _share_seat(pg)
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO live_orders VALUES (25002,%s,60,'ZF.v.0','Sell',1,%s,'Uncertain','entry_short')",
+            ((CREATED - timedelta(hours=3)).replace(tzinfo=None), ACCOUNT),
+        )
+    pg.commit()
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "unreserved_entries" in caplog.text
+    _assert_finality_not_rejected(pg, intent_id)
+
+
+def test_pg_sol_f1_unreserved_entry_before_cutover_is_not_evidence(pg, caplog):
+    # Pre-registration entries were legitimately unreserved (legacy code).
+    _share_seat(pg)
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO live_orders VALUES (25003,%s,60,'ZF.v.0','Sell',1,%s,'Filled','entry_short')",
+            ((CREATED - timedelta(hours=7)).replace(tzinfo=None), ACCOUNT),
+        )
+    pg.commit()
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 1, caplog.text
+
+
+def test_pg_sol_f1_simralph_test_account_never_links_shared(pg, caplog):
+    with pg.cursor() as cur:
+        cur.execute("INSERT INTO sim_accounts VALUES (9, 'SimRalph-Test', 'SimRalph-Test')")
+        cur.execute("UPDATE live_strategies SET sim_account_id = 9")
+    pg.commit()
+    intent_id = _seed_intent(pg, account="SimRalph-Test")
+    _seed_reservation(pg, intent_id, account="SimRalph-Test")
+    _seed_native(pg, [{**event, "account": "SimRalph-Test"} for event in ZF_LIFECYCLE])
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "non_executor_test_account" in caplog.text
+
+
+def test_pg_sol_f2_quarantined_cotenant_known_only_by_old_reservation_refuses(pg, caplog):
+    """Sol round 1 F2: co-tenant crashed after quarantine + reservation + send
+    but before live_orders. Its only trace is a >24h-old reservation on the
+    same root; every horizon guard ignores it, the quarantine guard must not."""
+    _share_seat(pg)
+    with pg.cursor() as cur:
+        cur.execute("UPDATE live_strategies SET orphan_quarantined_at = %s WHERE id = 61",
+                    ((CREATED - timedelta(days=2)).replace(tzinfo=None),))
+    pg.commit()
+    _seed_reservation(pg, None, strategy_id=61, action="Buy",
+                      reserved_at=CREATED - timedelta(days=2), started=CREATED - timedelta(days=3),
+                      dispatcher_id="00000000-0000-0000-0000-0000000000c1")
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "cotenant_quarantined" in caplog.text
+    _assert_finality_not_rejected(pg, intent_id)
+
+
+def test_pg_sol_f2_quarantined_cotenant_without_any_root_refuses(pg, caplog):
+    # Pre-#2134 crash: no reservation, no live_orders. Unknown root = same root.
+    _share_seat(pg)
+    with pg.cursor() as cur:
+        cur.execute("UPDATE live_strategies SET orphan_recovery_suppressed = TRUE WHERE id = 61")
+    pg.commit()
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "cotenant_quarantined" in caplog.text
+
+
+def test_pg_sol_f2_quarantined_cotenant_root_from_positions_other_root_links(pg, caplog):
+    _share_seat(pg)
+    with pg.cursor() as cur:
+        cur.execute("UPDATE live_strategies SET orphan_quarantined_at = %s WHERE id = 61",
+                    ((CREATED - timedelta(days=2)).replace(tzinfo=None),))
+        cur.execute(
+            "INSERT INTO live_positions VALUES (31, 61, NULL, 'ES.v.0', %s, %s, 1, NULL, NULL)",
+            ((CREATED - timedelta(days=3)).replace(tzinfo=None),
+             (CREATED - timedelta(days=2)).replace(tzinfo=None)),
+        )
+    pg.commit()
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id)
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 1, caplog.text
+
+
+def test_pg_shared_seat_existing_link_is_never_overwritten(pg):
+    _share_seat(pg)
+    intent_id = _seed_intent(pg, native_order_id="previously-linked")
+    _seed_reservation(pg, intent_id)
+    _seed_native(pg, ZF_LIFECYCLE)
+    stats = _link(pg)
+    assert stats["linked"] == 0 and stats["conflict"] == 1
+    assert _native_id_for(pg, intent_id) == "previously-linked"
+
+
+def test_pg_shared_seat_reservation_table_missing_is_refused(pg, caplog):
+    _share_seat(pg)
+    with pg.cursor() as cur:
+        cur.execute("DROP TABLE execution_dispatch_reservations")
+    pg.commit()
+    intent_id = _seed_intent(pg)
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "reason=reservation_missing" in caplog.text
+
+
+def test_pg_exclusive_seat_still_links_without_reservation_table(pg):
+    with pg.cursor() as cur:
+        cur.execute("DROP TABLE execution_dispatch_reservations")
+    pg.commit()
+    intent_id = _seed_intent(pg)
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link(pg)["linked"] == 1
+    assert _native_id_for(pg, intent_id) == NATIVE_ID
+
+
+def _wrong_resolver(monkeypatch, *, at_accepted=None):
+    """Read-time resolver that disagrees with the write-time reservation."""
+    def resolver():
+        def resolve(text, ref_date=None):
+            if at_accepted is not None and ref_date is not None and ref_date >= (ACCEPTED.replace(tzinfo=None)):
+                return at_accepted
+            return "ZF 03-27"
+        return resolve
+
+    monkeypatch.setattr(finality, "_production_instrument_for_nt", resolver)
+    monkeypatch.setitem(sys.modules, "finality", finality)
+
+
+def test_pg_reservation_resolved_contract_is_preferred_over_read_time(pg, monkeypatch):
+    _wrong_resolver(monkeypatch)
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id, resolved="ZF 12-26")
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link(pg)["linked"] == 1
+    assert _native_id_for(pg, intent_id) == NATIVE_ID
+
+
+def test_pg_read_time_resolver_is_the_fallback_without_reservation_contract(pg, monkeypatch):
+    _wrong_resolver(monkeypatch)
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id, resolved=None)
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link(pg)["linked"] == 0  # falls back to ZF 03-27: shape mismatch
+    assert _native_id_for(pg, intent_id) is None
+
+
+def test_pg_roll_boundary_ambiguity_kept_with_reservation(pg, monkeypatch, caplog):
+    _wrong_resolver(monkeypatch, at_accepted="ZF 06-27")
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id, resolved="ZF 12-26")
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "reason=roll_boundary_ambiguity" in caplog.text
+
+
+def test_pg_disagreeing_reservations_for_one_intent_are_roll_ambiguous(pg, caplog):
+    intent_id = _seed_intent(pg)
+    _seed_reservation(pg, intent_id, resolved="ZF 12-26", attempt=1)
+    _seed_reservation(pg, intent_id, resolved="ZF 03-27", attempt=2,
+                      reserved_at=RESERVED_AT + timedelta(seconds=1))
+    _seed_native(pg, ZF_LIFECYCLE)
+    assert _link_logged(pg, caplog)["linked"] == 0
+    assert "reason=roll_boundary_ambiguity" in caplog.text
+
+
+def test_finality_prefers_reserved_contract_with_fallback(monkeypatch):
+    _wrong_resolver(monkeypatch)
+    rejection = _rejection(side="SellShort", native_order_id=None)
+    assert finality._tuple_matches(_intent(reserved_contract="ZF 12-26"), rejection)
+    assert not finality._tuple_matches(_intent(), rejection)  # read-time fallback → ZF 03-27
+    # An unparseable reserved value falls back rather than matching anything.
+    assert not finality._tuple_matches(_intent(reserved_contract="garbage"), rejection)
+
+
+def test_pg_finality_attaches_single_reserved_contract(pg):
+    one = _seed_intent(pg)
+    two = _seed_intent(pg, order_id=25411, created=CREATED + timedelta(minutes=1))
+    three = _seed_intent(pg, order_id=25412, created=CREATED + timedelta(minutes=2))
+    _seed_reservation(pg, one, resolved="ZF 12-26")
+    _seed_reservation(pg, two, resolved="ZF 12-26", attempt=1)
+    _seed_reservation(pg, two, resolved="ZF 03-27", attempt=2)
+    import psycopg2.extras
+
+    intents = [_intent(id=one), _intent(id=two), _intent(id=three)]
+    with pg.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        attached = finality._attach_reserved_contracts(cur, intents)
+    by_id = {intent.id: intent.reserved_contract for intent in attached}
+    assert by_id == {one: "ZF 12-26", two: None, three: None}
+
+
+def test_finality_attach_is_noop_without_reservation_table(pg):
+    import psycopg2.extras
+
+    with pg.cursor() as cur:
+        cur.execute("DROP TABLE execution_dispatch_reservations")
+    pg.commit()
+    intents = [_intent()]
+    with pg.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        assert finality._attach_reserved_contracts(cur, intents) == intents
 
 
 # ---------------------------------------------------------------------------

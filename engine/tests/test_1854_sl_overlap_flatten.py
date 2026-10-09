@@ -102,6 +102,9 @@ def _make_executor(bar_row: dict) -> StrategyExecutor:
     ex._in_cme_maintenance_halt = MagicMock(return_value=False)
     ex._check_firm_news_lockout = MagicMock(return_value=None)
     ex._quarantine_unconfirmed_entry = MagicMock(return_value=True)
+    # #2134: the durable pre-dispatch reservation is a DB write; stub it like the quarantine gate.
+    ex._reserve_entry_dispatch = MagicMock(return_value=True)
+    ex._dispatcher_lease_fresh = MagicMock(return_value=True)
     ex._resolve_crosstrade_order_format = MagicMock(return_value="atomic")
     ex._shadow_execution_ledger = MagicMock(return_value=None)
     ex._execute_crosstrade = AsyncMock(

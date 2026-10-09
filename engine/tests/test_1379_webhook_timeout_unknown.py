@@ -97,6 +97,9 @@ def _unknown_executor():
     # needs the pre-send gate to succeed so it can exercise the real dispatch
     # and pending-order path without a live database.
     executor._quarantine_unconfirmed_entry = MagicMock(return_value=True)
+    # #2134: the durable pre-dispatch reservation is a DB write; stub it like the quarantine gate.
+    executor._reserve_entry_dispatch = MagicMock(return_value=True)
+    executor._dispatcher_lease_fresh = MagicMock(return_value=True)
     executor._record_order = MagicMock(return_value=1379)
     executor._record_rejection_event = MagicMock()
     executor._save_strategy_state = MagicMock()

@@ -1513,6 +1513,72 @@ _NATIVE_CREATION_STATES = {"initialized", "submitted"}
 # #1646: native acceptance may trail the recorded HTTP acceptance by up to 2s.
 DISPATCH_ACCEPTANCE_GRACE_SECONDS = 2
 
+# #2134 shared seats. A seat shared by several strategies is linkable only when
+# durable pre-dispatch reservations (execution_dispatch_reservations, written
+# synchronously before every CrossTrade entry webhook; a failed write blocks the
+# send) prove no co-tenant could own the candidate native order:
+#
+# (a) the intent has reservation(s) whose tuple matches it, all written before
+#     the native order's first event;
+# (b) dispatcher lease (Sol round 1, F1). Span = [first_seen - lookback -
+#     CUTOVER_MARGIN, end]. All of the intent's reservations name ONE registered
+#     dispatcher (execution_dispatchers, enforces_reservations) that started
+#     before the span and whose append-only heartbeats cover the whole span with
+#     no gap above DISPATCHER_MAX_GAP and a beat at/after the span end (current).
+#     No OTHER registered dispatcher started, or heartbeated, within the span.
+#     The executor refuses to reserve while unregistered or with a heartbeat
+#     older than 90s, so every reserved dispatch lies inside a covered span.
+#     Unreserved senders are detected by evidence: any live_orders ENTRY row on
+#     the account + root created after the dispatcher started (within the 24h
+#     horizon) that has no matching reservation refuses (a legacy/rollback
+#     dispatcher whose async intent write was lost still writes live_orders);
+# (c) no co-tenant activity on the account + root.
+#     In-flight window [first_seen - lookback, end]: no other reservation (any
+#     strategy; a dropped intent is still reserved), no other live_orders row of
+#     ANY kind (entries, exits, flattens; to end + lookback), no nt_executions on
+#     the root that is not matched to this strategy, no copy-path canary lease.
+#     Exposure horizon [first_seen - POSITION_LOOKBACK, end]: no CO-TENANT
+#     reservation, live_orders row, or live_positions row (enabled or disabled
+#     strategy; open positions regardless of age) on the root, no execution
+#     matched to a co-tenant's order/position on the root. A co-tenant that is
+#     currently quarantined or recovery-suppressed refuses if ANY of its roots,
+#     attributed over ALL history from live_orders, reservations (canonical and
+#     resolved), execution_intents and live_positions, matches — or if it has
+#     no attributable root at all (Sol round 1, F2: a crash after quarantine +
+#     reservation + send but before live_orders leaves only the reservation).
+#     Why this is enough for unreserved exit sends (closeposition, counter-market
+#     recovery): an exit can only become the candidate if a co-tenant held a
+#     broker position on this root during the window. The executor only flattens
+#     from ledger state (positions) or an unresolved-entry quarantine, and every
+#     co-tenant entry leaves a reservation and a live_orders row; with none of
+#     those on the root for 24h and no quarantined co-tenant on the root, no
+#     co-tenant has a reason to emit an order there. Older unmatched executions
+#     are therefore NOT a blocker: on prod (2026-10-07/08) every one was the
+#     intent's own strategy's exit, unmatched by the fill reconciler. Flatness is
+#     never inferred from execution sums (truncated history lies);
+# (d) every exclusive-path guard (shape, interval, reverse uniqueness, seat
+#     executions/orders/positions) still holds unchanged.
+# Root scoping is sound because the candidate's contract comes from NT itself and
+# neither CrossTrade nor the production resolver changes a dispatch's root (YM
+# and MYM are distinct). An unparseable co-tenant root counts as the same root.
+#
+# Documented residual (same exposure the exclusive-seat path already accepts): a
+# legacy dispatcher that never registers AND loses both its execution_intents
+# and live_orders rows, and manual NinjaTrader orders. Known non-executor
+# senders: the copy-path canary and the #1100 capacity probe both hold a
+# copy_path_canary_leases row (checked); contract preflight and the six-leg
+# bracket canary trade only SimRalph-Test (refused outright below); the
+# incident responder acts through the executor.
+SHARED_SEAT_COTENANT_LOOKBACK_SECONDS = 900
+SHARED_SEAT_CUTOVER_MARGIN_SECONDS = 60
+SHARED_SEAT_POSITION_LOOKBACK_HOURS = 24
+# Heartbeats are written every ~30s; a larger gap means the lease lapsed.
+SHARED_SEAT_DISPATCHER_MAX_GAP_SECONDS = 120
+# live_orders.created_at is written after the HTTP call returns; the matching
+# reservation precedes it by the send duration (throttle + webhook timeout).
+SHARED_SEAT_UNRESERVED_MATCH_SECONDS = 300
+_NON_EXECUTOR_TEST_ACCOUNTS = {"simralph-test"}
+
 NATIVE_REJECTION_LINK_INTENTS_SQL = """
 WITH candidates AS (
 SELECT ei.id::text AS intent_id, ei.live_order_id, ei.source_account,
@@ -1665,6 +1731,165 @@ SELECT
           = LOWER(BTRIM(%(account)s))) AS own_seat_mapping
 """
 
+NATIVE_REJECTION_OWN_RESERVATIONS_SQL = """
+SELECT r.live_strategy_id, r.source_account, r.canonical_contract, r.resolved_contract,
+       r.requested_action, r.requested_quantity, r.dispatcher_started_at, r.reserved_at,
+       r.dispatcher_id::text AS dispatcher_id
+  FROM execution_dispatch_reservations r
+ WHERE r.execution_intent_id = %(intent_id)s::uuid
+ ORDER BY r.reserved_at, r.id
+"""
+
+# Sol round 1, F1(a): dispatcher lease evidence.
+NATIVE_REJECTION_DISPATCHER_SQL = """
+SELECT d.started_at, d.enforces_reservations
+  FROM execution_dispatchers d
+ WHERE d.id = %(dispatcher_id)s::uuid
+"""
+NATIVE_REJECTION_DISPATCHER_BEATS_SQL = """
+SELECT h.beat_at FROM execution_dispatcher_heartbeats h
+ WHERE h.dispatcher_id = %(dispatcher_id)s::uuid
+   AND h.beat_at BETWEEN %(span_start)s AND %(span_end)s
+ ORDER BY h.beat_at
+"""
+NATIVE_REJECTION_OTHER_DISPATCHERS_SQL = """
+SELECT COUNT(*) AS other_dispatchers FROM execution_dispatchers d
+ WHERE d.id <> %(dispatcher_id)s::uuid
+   AND d.started_at <= %(span_end)s
+   AND (d.started_at >= %(span_start)s
+        OR d.registered_at >= %(span_start)s
+        OR d.heartbeat_at >= %(span_start)s
+        OR EXISTS (SELECT 1 FROM execution_dispatcher_heartbeats h
+                    WHERE h.dispatcher_id = d.id
+                      AND h.beat_at BETWEEN %(span_start)s AND %(span_end)s))
+"""
+
+# #2134 (c): co-tenant activity on the account + root. Seat strategies include
+# disabled rows; live_orders/positions are matched by strategy mapping OR by
+# effective_account so neither attribution gap hides a row.
+NATIVE_REJECTION_SHARED_SEAT_ACTIVITY_SQL = """
+WITH seat AS (
+    SELECT ls.id FROM live_strategies ls
+      JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+     WHERE LOWER(BTRIM(COALESCE(NULLIF(BTRIM(sa.broker_account_name), ''), sa.name)))
+           = LOWER(BTRIM(%(account)s))
+)
+SELECT
+  (SELECT COUNT(*) FROM execution_dispatch_reservations r
+    WHERE LOWER(BTRIM(r.source_account)) = LOWER(BTRIM(%(account)s))
+      AND r.execution_intent_id IS DISTINCT FROM %(intent_id)s::uuid
+      AND r.reserved_at BETWEEN %(lookback_start)s AND %(end)s
+      AND (NULLIF(BTRIM(r.resolved_contract), '') IS NULL
+           OR UPPER(split_part(BTRIM(r.resolved_contract), ' ', 1)) = %(root)s
+           OR UPPER(split_part(split_part(BTRIM(r.canonical_contract), '.', 1), ' ', 1))
+              IN (%(root)s, ''))) AS cotenant_reservations,
+  (SELECT COUNT(*) FROM execution_dispatch_reservations r
+    WHERE LOWER(BTRIM(r.source_account)) = LOWER(BTRIM(%(account)s))
+      AND r.live_strategy_id <> %(strategy_id)s
+      AND r.reserved_at BETWEEN %(position_start)s AND %(end)s
+      AND (NULLIF(BTRIM(r.resolved_contract), '') IS NULL
+           OR UPPER(split_part(BTRIM(r.resolved_contract), ' ', 1)) = %(root)s
+           OR UPPER(split_part(split_part(BTRIM(r.canonical_contract), '.', 1), ' ', 1))
+              IN (%(root)s, ''))) AS cotenant_reservations_horizon,
+  (SELECT COUNT(*) FROM live_orders lo
+    WHERE lo.id <> %(live_order_id)s
+      AND (lo.live_strategy_id IN (SELECT id FROM seat)
+           OR LOWER(BTRIM(COALESCE(lo.effective_account, ''))) = LOWER(BTRIM(%(account)s)))
+      AND UPPER(split_part(split_part(BTRIM(lo.contract_symbol), '.', 1), ' ', 1)) IN (%(root)s, '')
+      AND (lo.created_at AT TIME ZONE 'UTC') BETWEEN %(lookback_start)s AND %(lookahead_end)s
+  ) AS cotenant_orders,
+  (SELECT COUNT(*) FROM live_orders lo
+    WHERE lo.live_strategy_id <> %(strategy_id)s
+      AND (lo.live_strategy_id IN (SELECT id FROM seat)
+           OR LOWER(BTRIM(COALESCE(lo.effective_account, ''))) = LOWER(BTRIM(%(account)s)))
+      AND UPPER(split_part(split_part(BTRIM(lo.contract_symbol), '.', 1), ' ', 1)) IN (%(root)s, '')
+      AND (lo.created_at AT TIME ZONE 'UTC') BETWEEN %(position_start)s AND %(lookahead_end)s
+  ) AS cotenant_orders_horizon,
+  (SELECT COUNT(*) FROM live_strategies cq
+    CROSS JOIN LATERAL (
+        SELECT COUNT(*) AS attributed, COALESCE(BOOL_OR(qr.root IN (%(root)s, '')), FALSE) AS hit
+          FROM (
+              SELECT UPPER(split_part(split_part(BTRIM(qo.contract_symbol), '.', 1), ' ', 1)) AS root
+                FROM live_orders qo WHERE qo.live_strategy_id = cq.id
+              UNION ALL
+              SELECT UPPER(split_part(split_part(BTRIM(qr.canonical_contract), '.', 1), ' ', 1))
+                FROM execution_dispatch_reservations qr WHERE qr.live_strategy_id = cq.id
+              UNION ALL
+              SELECT UPPER(split_part(BTRIM(qr.resolved_contract), ' ', 1))
+                FROM execution_dispatch_reservations qr
+               WHERE qr.live_strategy_id = cq.id AND qr.resolved_contract IS NOT NULL
+              UNION ALL
+              SELECT UPPER(split_part(split_part(BTRIM(qi.canonical_contract), '.', 1), ' ', 1))
+                FROM execution_intents qi JOIN live_orders ql ON ql.id = qi.live_order_id
+               WHERE ql.live_strategy_id = cq.id
+              UNION ALL
+              SELECT UPPER(split_part(split_part(BTRIM(qp.contract_symbol), '.', 1), ' ', 1))
+                FROM live_positions qp WHERE qp.live_strategy_id = cq.id
+          ) qr
+    ) roots
+    WHERE cq.id IN (SELECT id FROM seat)
+      AND cq.id <> %(strategy_id)s
+      AND (cq.orphan_quarantined_at IS NOT NULL OR cq.orphan_recovery_suppressed)
+      -- No attributable root is unknown exposure: same root (fail closed).
+      AND (roots.attributed = 0 OR roots.hit)
+  ) AS cotenant_quarantined,
+  -- Sol round 1, F1(b): an entry live_orders row after the dispatcher started
+  -- with no matching reservation is evidence of an unreserved sender.
+  (SELECT COUNT(*) FROM live_orders lo
+    WHERE (lo.live_strategy_id IN (SELECT id FROM seat)
+           OR LOWER(BTRIM(COALESCE(lo.effective_account, ''))) = LOWER(BTRIM(%(account)s)))
+      AND lo.signal_reason LIKE 'entry%%'
+      AND UPPER(split_part(split_part(BTRIM(lo.contract_symbol), '.', 1), ' ', 1)) IN (%(root)s, '')
+      AND (lo.created_at AT TIME ZONE 'UTC')
+          BETWEEN GREATEST(%(position_start)s, %(cutover)s) AND %(lookahead_end)s
+      AND NOT EXISTS (
+          SELECT 1 FROM execution_dispatch_reservations ur
+           WHERE ur.live_strategy_id = lo.live_strategy_id
+             AND (ur.execution_intent_id IN (SELECT ui.id FROM execution_intents ui
+                                              WHERE ui.live_order_id = lo.id)
+                  OR (ur.requested_action = lo.action
+                      AND ur.reserved_at BETWEEN
+                          (lo.created_at AT TIME ZONE 'UTC') - make_interval(secs => %(unreserved_match_seconds)s)
+                          AND (lo.created_at AT TIME ZONE 'UTC') + interval '5 seconds'))
+      )
+  ) AS unreserved_entries,
+  (SELECT COUNT(*) FROM live_positions p
+    WHERE p.live_strategy_id <> %(strategy_id)s
+      AND (p.live_strategy_id IN (SELECT id FROM seat)
+           OR LOWER(BTRIM(COALESCE(p.effective_account, ''))) = LOWER(BTRIM(%(account)s)))
+      AND UPPER(split_part(split_part(BTRIM(p.contract_symbol), '.', 1), ' ', 1)) IN (%(root)s, '')
+      AND (p.opened_at AT TIME ZONE 'UTC') <= %(end)s
+      AND (p.closed_at IS NULL OR (p.closed_at AT TIME ZONE 'UTC') >= %(position_start)s)
+  ) AS cotenant_positions,
+  (SELECT COUNT(*) FROM nt_executions ne
+    WHERE LOWER(BTRIM(ne.account)) = LOWER(BTRIM(%(account)s))
+      AND UPPER(split_part(BTRIM(ne.instrument), ' ', 1)) = %(root)s
+      AND ne.nt_time BETWEEN %(lookback_start)s AND %(end)s
+      AND NOT EXISTS (SELECT 1 FROM live_orders mo
+                       WHERE mo.id = ne.matched_order_id AND mo.live_strategy_id = %(strategy_id)s)
+      AND NOT EXISTS (SELECT 1 FROM live_positions mp
+                       WHERE mp.id = ne.matched_position_id AND mp.live_strategy_id = %(strategy_id)s)
+  ) AS unattributed_executions,
+  (SELECT COUNT(*) FROM nt_executions ne
+    WHERE LOWER(BTRIM(ne.account)) = LOWER(BTRIM(%(account)s))
+      AND UPPER(split_part(BTRIM(ne.instrument), ' ', 1)) = %(root)s
+      AND ne.nt_time BETWEEN %(position_start)s AND %(end)s
+      AND (EXISTS (SELECT 1 FROM live_orders co
+                    WHERE co.id = ne.matched_order_id AND co.live_strategy_id <> %(strategy_id)s)
+           OR EXISTS (SELECT 1 FROM live_positions cp
+                       WHERE cp.id = ne.matched_position_id AND cp.live_strategy_id <> %(strategy_id)s))
+  ) AS cotenant_executions
+"""
+
+# The copy-path canary (#1268) dispatches outside the executor; its lease is the
+# only durable trace. Any lease on the account overlapping the window refuses.
+NATIVE_REJECTION_CANARY_LEASES_SQL = """
+SELECT COUNT(*) AS canary_leases FROM copy_path_canary_leases l
+ WHERE LOWER(BTRIM(l.account)) = LOWER(BTRIM(%(account)s))
+   AND l.acquired_at <= %(end)s
+   AND COALESCE(l.released_at, l.expires_at) >= %(lookback_start)s
+"""
+
 NATIVE_REJECTION_LINK_UPDATE_SQL = """
 UPDATE execution_intents
    SET native_order_id = %(native_order_id)s
@@ -1712,12 +1937,18 @@ def _intent_contract(intent_row, at=None):
     return _load_finality_module().intent_resolved_contract(intent_row.get("canonical_contract"), when)
 
 
-def _intent_contract_for_link(intent_row):
+def _intent_contract_for_link(intent_row, reservations=()):
     """Return (contract, refusal_reason) with roll-boundary safety.
 
     The continuous ID must resolve to the SAME dated contract at created_at and
     at the recorded transport acceptance; a disagreement means the dispatch
     straddled a roll and the traded contract is ambiguous.
+
+    #2134: when the intent's reservations recorded a write-time dated contract,
+    that contract is preferred over read-time resolution (which stays the
+    fallback). The read-time roll-boundary check is kept unchanged, and
+    reservations (one per dispatch attempt) that disagree, or record an
+    unparseable contract, are themselves a roll-boundary ambiguity.
     """
     at_created = _intent_contract(intent_row)
     if at_created is None:
@@ -1727,7 +1958,149 @@ def _intent_contract_for_link(intent_row):
         return None, "interval_unrecorded"
     if _intent_contract(intent_row, accepted_at) != at_created:
         return None, "roll_boundary_ambiguity"
+    recorded = [row.get("resolved_contract") for row in reservations
+                if str(row.get("resolved_contract") or "").strip()]
+    if recorded:
+        reserved = {_resolved_contract(value) for value in recorded}
+        if len(reserved) != 1 or None in reserved:
+            return None, "roll_boundary_ambiguity"
+        reserved_contract = next(iter(reserved))
+        if reserved_contract != at_created:
+            log.info(
+                "native_rejection_link_reserved_contract_preferred: intent_id=%s reserved=%s read_time=%s",
+                intent_row.get("intent_id"), reserved_contract, at_created,
+            )
+        return reserved_contract, None
     return at_created, None
+
+
+def _table_present(cur, name):
+    cur.execute("SELECT to_regclass(%(name)s) IS NOT NULL AS present", {"name": name})
+    row = cur.fetchone()
+    return bool(row and row["present"])
+
+
+def _reservation_matches_intent(reservation, intent_row):
+    try:
+        quantity = int(reservation.get("requested_quantity"))
+        requested = int(intent_row["requested_quantity"])
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return bool(
+        reservation.get("live_strategy_id") == intent_row.get("live_strategy_id")
+        and str(reservation.get("source_account") or "").strip().casefold()
+        == str(intent_row.get("source_account") or "").strip().casefold()
+        and reservation.get("requested_action") == intent_row.get("requested_action")
+        and quantity == requested
+    )
+
+
+def _dispatcher_lease_refusal(cur, reservations, span_start, span_end):
+    """Sol round 1, F1(a): prove ONE registered dispatcher covered the span.
+
+    Returns (refusal_reason, detail, dispatcher_started_at). The reservation's
+    dispatcher must enforce reservations, have started before ``span_start``,
+    and have heartbeats with no gap above the max from at/before ``span_start``
+    through at/after ``span_end`` (a missing later beat is "not yet current";
+    a later pass re-evaluates). Any other dispatcher alive in the span refuses.
+    """
+    if not (_table_present(cur, "execution_dispatchers")
+            and _table_present(cur, "execution_dispatcher_heartbeats")):
+        return "shared_seat_dispatcher_unproven", {"detail": "lease_tables_missing"}, None
+    dispatcher_ids = {str(row.get("dispatcher_id") or "") for row in reservations}
+    if len(dispatcher_ids) != 1 or "" in dispatcher_ids:
+        return "shared_seat_dispatcher_unproven", {"detail": "dispatcher_ids", "count": len(dispatcher_ids)}, None
+    dispatcher_id = next(iter(dispatcher_ids))
+    cur.execute(NATIVE_REJECTION_DISPATCHER_SQL, {"dispatcher_id": dispatcher_id})
+    row = cur.fetchone()
+    if row is None or not row["enforces_reservations"]:
+        return "shared_seat_dispatcher_unproven", {"detail": "dispatcher_unregistered"}, None
+    started_at = _utc_aware(row["started_at"])
+    if started_at is None or started_at > span_start:
+        return "shared_seat_pre_cutover", {"dispatcher_started_at": str(started_at)}, None
+    gap = timedelta(seconds=SHARED_SEAT_DISPATCHER_MAX_GAP_SECONDS)
+    bounds = {"dispatcher_id": dispatcher_id, "span_start": span_start - gap, "span_end": span_end + gap}
+    cur.execute(NATIVE_REJECTION_DISPATCHER_BEATS_SQL, bounds)
+    beats = [_utc_aware(item["beat_at"]) for item in cur.fetchall()]
+    if not beats or beats[0] > span_start:
+        return "shared_seat_dispatcher_unproven", {"detail": "no_heartbeat_at_span_start"}, None
+    if beats[-1] < span_end:
+        return "shared_seat_dispatcher_unproven", {"detail": "heartbeat_not_current"}, None
+    widest = max((later - earlier for earlier, later in zip(beats, beats[1:])), default=timedelta(0))
+    if widest > gap:
+        return "shared_seat_dispatcher_unproven", {"detail": "heartbeat_gap",
+                                                   "gap_seconds": int(widest.total_seconds())}, None
+    cur.execute(NATIVE_REJECTION_OTHER_DISPATCHERS_SQL, bounds)
+    others = cur.fetchone()
+    if others is None or int(others["other_dispatchers"] or 0):
+        return "shared_seat_multiple_dispatchers", {
+            "other_dispatchers": None if others is None else int(others["other_dispatchers"]),
+        }, None
+    return None, {}, started_at
+
+
+def _shared_seat_refusal(cur, intent_row, summary, reservations, interval, *,
+                         reservations_available, canary_available):
+    """#2134: return (refusal_reason, detail) for a shared-seat link, or (None, {}).
+
+    See the SHARED_SEAT_* block above for the proof obligations (a)-(c).
+    """
+    if not reservations_available or not reservations:
+        return "reservation_missing", {"table_present": reservations_available}
+    if not all(_reservation_matches_intent(row, intent_row) for row in reservations):
+        return "reservation_mismatch", {"reservations": len(reservations)}
+    first_seen = summary["first_seen"]
+    reserved_times = [_utc_aware(row.get("reserved_at")) for row in reservations]
+    epochs = [_utc_aware(row.get("dispatcher_started_at")) for row in reservations]
+    if any(value is None for value in reserved_times + epochs):
+        return "reservation_mismatch", {"detail": "timestamps_missing"}
+    if min(reserved_times) > first_seen:
+        # Native order created before this dispatch was even reserved: not ours.
+        return "reservation_mismatch", {"detail": "reserved_after_native_first_seen"}
+    account = str(intent_row["source_account"] or "")
+    if account.strip().casefold() in _NON_EXECUTOR_TEST_ACCOUNTS:
+        return "shared_seat_cotenant_activity", {"blockers": {"non_executor_test_account": 1}}
+    lookback = timedelta(seconds=SHARED_SEAT_COTENANT_LOOKBACK_SECONDS)
+    span_start = first_seen - lookback - timedelta(seconds=SHARED_SEAT_CUTOVER_MARGIN_SECONDS)
+    end = interval[1] + timedelta(seconds=MATCH_WINDOW_SECONDS)
+    lease_refusal, lease_detail, dispatcher_started = _dispatcher_lease_refusal(
+        cur, reservations, span_start, end,
+    )
+    if lease_refusal is not None:
+        return lease_refusal, lease_detail
+    params = {
+        "account": str(intent_row["source_account"] or ""),
+        "intent_id": intent_row["intent_id"],
+        "live_order_id": intent_row["live_order_id"],
+        "strategy_id": intent_row["live_strategy_id"],
+        "root": summary["contract"].split(" ", 1)[0],
+        "lookback_start": first_seen - lookback,
+        "end": end,
+        "lookahead_end": end + lookback,
+        "position_start": first_seen - timedelta(hours=SHARED_SEAT_POSITION_LOOKBACK_HOURS),
+        "cutover": dispatcher_started,
+        "unreserved_match_seconds": SHARED_SEAT_UNRESERVED_MATCH_SECONDS,
+    }
+    cur.execute(NATIVE_REJECTION_SHARED_SEAT_ACTIVITY_SQL, params)
+    activity = cur.fetchone()
+    if activity is None:
+        return "shared_seat_cotenant_activity", {"blockers": {"guard_unavailable": 1}}
+    blockers = {
+        key: int(activity[key] or 0) for key in (
+            "cotenant_reservations", "cotenant_reservations_horizon", "cotenant_orders",
+            "cotenant_orders_horizon", "cotenant_quarantined", "unreserved_entries",
+            "cotenant_positions", "unattributed_executions", "cotenant_executions",
+        ) if int(activity[key] or 0)
+    }
+    if canary_available:
+        cur.execute(NATIVE_REJECTION_CANARY_LEASES_SQL, params)
+        lease = cur.fetchone()
+        leases = 1 if lease is None else int(lease["canary_leases"] or 0)
+        if leases:
+            blockers["canary_leases"] = leases
+    if blockers:
+        return "shared_seat_cotenant_activity", {"blockers": blockers}
+    return None, {}
 
 
 def _log_link_refused(intent_row, reason, **detail):
@@ -1807,16 +2180,19 @@ def _dispatch_interval(intent_row):
     return created_at, accepted_at + timedelta(seconds=DISPATCH_ACCEPTANCE_GRACE_SECONDS)
 
 
-def _native_order_shape_matches(intent_row, summary):
+def _native_order_shape_matches(intent_row, summary, contract=None):
     """Entry shape only: account, exact contract, entry action, quantity.
 
     Time admission is the dispatch interval in
     ``_native_order_is_linkable_rejection``, never a symmetric window.
+    ``contract`` is the linker's already-decided intent contract (#2134
+    reservation-preferred); None resolves at read time as before.
     """
     if summary is None:
         return False
     allowed = _NATIVE_ENTRY_ACTIONS.get(intent_row["requested_action"])
-    contract = _intent_contract(intent_row)
+    if contract is None:
+        contract = _intent_contract(intent_row)
     try:
         quantity = int(intent_row["requested_quantity"])
     except (TypeError, ValueError, OverflowError):
@@ -1830,12 +2206,12 @@ def _native_order_shape_matches(intent_row, summary):
     )
 
 
-def _native_order_is_linkable_rejection(intent_row, summary):
+def _native_order_is_linkable_rejection(intent_row, summary, contract=None):
     """Admission for writing native_order_id from a native rejection lifecycle."""
     interval = _dispatch_interval(intent_row)
     return bool(
         interval is not None
-        and _native_order_shape_matches(intent_row, summary)
+        and _native_order_shape_matches(intent_row, summary, contract)
         # The order's FIRST lifecycle event is its creation, inside dispatch;
         # nothing of this order may predate intent.created_at.
         and interval[0] <= summary["first_seen"] <= interval[1]
@@ -1887,7 +2263,12 @@ def link_native_entry_rejections(cur, now=None):
         "limit": NATIVE_REJECTION_LINK_BATCH_SIZE,
         "historical_limit": NATIVE_REJECTION_LINK_HISTORICAL_BATCH_SIZE,
     })
-    for intent_row in cur.fetchall():
+    intent_rows = cur.fetchall()
+    # #2134: absent tables (pre-migration) never fail the pass; the shared-seat
+    # path then refuses and the exclusive path is unchanged.
+    reservations_available = bool(intent_rows) and _table_present(cur, "execution_dispatch_reservations")
+    canary_available = bool(intent_rows) and _table_present(cur, "copy_path_canary_leases")
+    for intent_row in intent_rows:
         stats["examined"] += 1
         intent_id = intent_row["intent_id"]
         live_order_id = intent_row["live_order_id"]
@@ -1897,7 +2278,11 @@ def link_native_entry_rejections(cur, now=None):
             stats["refused"] += 1
             _log_link_refused(intent_row, "interval_unrecorded")
             continue
-        intent_contract, contract_refusal = _intent_contract_for_link(intent_row)
+        reservations = []
+        if reservations_available:
+            cur.execute(NATIVE_REJECTION_OWN_RESERVATIONS_SQL, {"intent_id": intent_id})
+            reservations = cur.fetchall()
+        intent_contract, contract_refusal = _intent_contract_for_link(intent_row, reservations)
         if intent_contract is None:
             stats["refused"] += 1
             _log_link_refused(
@@ -1940,7 +2325,7 @@ def link_native_entry_rejections(cur, now=None):
                     intent_id, live_order_id, existing, native_order_id,
                 )
             continue
-        if summary is None or not _native_order_is_linkable_rejection(intent_row, summary):
+        if summary is None or not _native_order_is_linkable_rejection(intent_row, summary, intent_contract):
             # Filled, non-Market, OCO, not-yet-rejected, or inconsistent: never
             # a rejection link. A filled order belongs to the fill reconciler.
             stats["refused"] += 1
@@ -1986,6 +2371,21 @@ def link_native_entry_rejections(cur, now=None):
             }
             if int(guard["own_seat_mapping"] or 0) != 1:
                 blockers["seat_not_owned_by_intent_strategy"] = 1
+        if set(blockers) == {"other_seat_strategies"}:
+            # #2134: the ONLY blocker is a co-tenant on the seat. Every other
+            # exclusive-path guard passed; the shared-seat proof must too.
+            reason, detail = _shared_seat_refusal(
+                cur, intent_row, summary, reservations, interval,
+                reservations_available=reservations_available, canary_available=canary_available,
+            )
+            if reason is not None:
+                stats["refused"] += 1
+                _log_link_refused(
+                    intent_row, reason, native_order_id=native_order_id,
+                    seat_strategies=blockers["other_seat_strategies"], **detail,
+                )
+                continue
+            blockers = {}
         if blockers:
             stats["refused"] += 1
             _log_link_refused(
