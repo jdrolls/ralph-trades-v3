@@ -8,7 +8,8 @@
 # nightly firm-score sweep stops producing (issue #822: the run-firm-score.sh
 # wrapper `cd`-failed under set -e for ~3 weeks and nobody was paged), every
 # recommendation silently rots to weeks-stale scores. This watchdog makes that
-# failure LOUD.
+# failure LOUD. After a fresh global check, it also checks each producible firm
+# independently, so a frequently refreshed firm cannot hide a stale firm (issue #2126).
 #
 # Mirrors scripts/backfill_silent_watchdog.sh (issue #223), which carries the
 # hard-won defenses from PR #229 review:
@@ -29,6 +30,7 @@ ENGINE_DIR="${RALPH_ENGINE_DIR:-$SCRIPT_DIR/../engine}"
 ENV_FILE="${RALPH_ENV_FILE:-$ENGINE_DIR/.env}"
 STATE_DIR="${RALPH_STATE_DIR:-${HOME}/.ralph-state}"
 STATE_FILE="$STATE_DIR/firm-score-staleness-alerted-at"
+PER_FIRM_STATE_FILE="$STATE_DIR/firm-score-per-firm-staleness-alerted"
 STALE_HOURS="${RALPH_FIRM_SCORE_STALE_HOURS:-48}"
 # psql binary is overridable so the stub-harness can inject a fake on PATH.
 PSQL_BIN="${RALPH_PSQL_BIN:-psql}"
@@ -190,6 +192,8 @@ if (( SECONDS_STALE > STALE_SECONDS_THRESHOLD )); then
     else
         echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog: stale ${HOURS_STALE}h but already alerted for scored_at $MAX_SCORED_AT (state file matches). Suppressing."
     fi
+    # The global alert already covers this outage; do not run or page the per-firm tier.
+    exit 0
 else
     # Fresh. Clear any prior alert state so the next outage fires anew.
     if [[ -f "$STATE_FILE" ]]; then
@@ -198,6 +202,84 @@ else
     else
         echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog: fresh (stale ${HOURS_STALE}h < ${STALE_HOURS}h). OK."
     fi
+fi
+
+# --------------------------------------------------------------------------
+# 3. Per-firm freshness. This runs only after the global chain is fresh: when
+#    that chain is stale its alert already covers the outage, so do not page
+#    twice. Firms with no successful row are intentionally absent from this
+#    query; they are unsupported/error-only, not producible work.
+#    Output per row: "<firm>|<iso_scored_at>|<seconds_stale>", sorted by firm.
+# --------------------------------------------------------------------------
+PER_FIRM_QUERY="SELECT firm::text || '|' || to_char(max(scored_at), 'YYYY-MM-DD\"T\"HH24:MI:SS') || '|' || EXTRACT(EPOCH FROM (now() - max(scored_at)))::bigint::text FROM winner_firm_scores_current WHERE error_message IS NULL GROUP BY firm ORDER BY firm;"
+PER_FIRM_PSQL_ERR="$(mktemp "${TMPDIR:-/tmp}/firm-score-per-firm-wd-err.XXXXXX")"
+PER_FIRM_RAW=""
+if ! PER_FIRM_RAW=$(PGPASSWORD="$PGPASS_VAL" "$PSQL_BIN" -h "$PGHOST_VAL" -p "$PGPORT_VAL" -U "$PGUSER_VAL" -d "$PGDB_VAL" -qAt -c "$PER_FIRM_QUERY" 2>"$PER_FIRM_PSQL_ERR"); then
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog ERROR: per-firm psql query failed: $(cat "$PER_FIRM_PSQL_ERR" 2>/dev/null)" >&2
+    rm -f "$PER_FIRM_PSQL_ERR"
+    exit 1
+fi
+rm -f "$PER_FIRM_PSQL_ERR"
+
+STALE_FIRM_ROWS=()
+if [[ -n "$PER_FIRM_RAW" ]]; then
+    while IFS= read -r PER_FIRM_ROW || [[ -n "$PER_FIRM_ROW" ]]; do
+        IFS='|' read -r FIRM FIRM_MAX_SCORED_AT FIRM_SECONDS_STALE FIRM_EXTRA <<< "$PER_FIRM_ROW"
+        if [[ -z "$FIRM" || -z "$FIRM_MAX_SCORED_AT" || -n "$FIRM_EXTRA" || \
+              "$PER_FIRM_ROW" != "${FIRM}|${FIRM_MAX_SCORED_AT}|${FIRM_SECONDS_STALE}" || \
+              ! "$FIRM_MAX_SCORED_AT" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}$ || \
+              ! "$FIRM_SECONDS_STALE" =~ ^-?[0-9]+$ ]]; then
+            echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog ERROR: unexpected per-firm psql output: '${PER_FIRM_ROW}'" >&2
+            exit 1
+        fi
+
+        if (( FIRM_SECONDS_STALE > STALE_SECONDS_THRESHOLD )); then
+            FIRM_HOURS_STALE=$((FIRM_SECONDS_STALE / 3600))
+            STALE_FIRM_ROWS+=("${FIRM}|${FIRM_MAX_SCORED_AT}|${FIRM_HOURS_STALE}")
+        fi
+    done <<< "$PER_FIRM_RAW"
+fi
+
+if (( ${#STALE_FIRM_ROWS[@]} == 0 )); then
+    if [[ -f "$PER_FIRM_STATE_FILE" ]]; then
+        rm -f "$PER_FIRM_STATE_FILE" || true
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog: all producible firms fresh; cleared per-firm state file."
+    else
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog: all producible firms fresh. OK."
+    fi
+    exit 0
+fi
+
+# PER_FIRM_QUERY orders by firm, so this content key is deterministically sorted.
+PER_FIRM_ALERT_KEY=""
+for STALE_FIRM_ROW in "${STALE_FIRM_ROWS[@]}"; do
+    IFS='|' read -r FIRM FIRM_MAX_SCORED_AT FIRM_HOURS_STALE <<< "$STALE_FIRM_ROW"
+    PER_FIRM_ALERT_KEY+="${FIRM}@${FIRM_MAX_SCORED_AT}"$'\n'
+done
+PER_FIRM_ALERT_KEY="${PER_FIRM_ALERT_KEY%$'\n'}"
+ALERTED_PER_FIRM_FOR=$(cat "$PER_FIRM_STATE_FILE" 2>/dev/null || echo "")
+
+if [[ "$ALERTED_PER_FIRM_FOR" == "$PER_FIRM_ALERT_KEY" ]]; then
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog: per-firm staleness already alerted for ${PER_FIRM_ALERT_KEY}. Suppressing."
+    exit 0
+fi
+
+MSG="🚨 <b>Firm-scoring per-firm staleness</b>%0A%0A"
+for STALE_FIRM_ROW in "${STALE_FIRM_ROWS[@]}"; do
+    IFS='|' read -r FIRM FIRM_MAX_SCORED_AT FIRM_HOURS_STALE <<< "$STALE_FIRM_ROW"
+    MSG="${MSG}${FIRM}: newest successful scored_at ${FIRM_MAX_SCORED_AT} UTC (${FIRM_HOURS_STALE}h stale)%0A"
+done
+MSG="${MSG}%0ALikely cause (issue #2126): this firm is missing from the nightly%0A"
+MSG="${MSG}sweep's firm set, or its dedicated pass is failing.%0A%0A"
+MSG="${MSG}Recovery:%0A"
+MSG="${MSG}<code>ssh ralph-discovery journalctl --user -u ralph-firm-score -n 40</code>%0A"
+MSG="${MSG}<code>ssh ralph-discovery systemctl --user start ralph-firm-score</code>%0A%0A"
+MSG="${MSG}This alert will not repeat until a stale firm's scored_at advances."
+if send_telegram "$MSG"; then
+    printf '%s\n' "$PER_FIRM_ALERT_KEY" > "$PER_FIRM_STATE_FILE"
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog FIRED: per-firm staleness (${PER_FIRM_ALERT_KEY}) written to state file"
+else
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog FIRE-FAILED: per-firm alert delivery failed; state file unchanged so next run will retry." >&2
 fi
 
 exit 0

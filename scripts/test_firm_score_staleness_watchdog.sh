@@ -12,6 +12,7 @@
 #   T6  empty winner_firm_scores table   -> exit 0, no fire
 #   T7  stale but Telegram HTTP != 200   -> exit 0, state NOT written (retry next run)
 #   T11 empty view + prepared epoch      -> fires (cutover chain is down)
+#   P1-P6 per-firm freshness/dedup/failure handling (issue #2126)
 #
 # Run on any host (macOS dev included): no real psql/curl/DB needed.
 
@@ -21,7 +22,8 @@ set -uo pipefail
 export RALPH_TELEGRAM_MODE=all
 
 WD_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/firm_score_staleness_watchdog.sh"
-WORK="$(mktemp -d)"
+# Keep executable stubs under the checkout: some CI /tmp mounts are noexec.
+WORK="$(mktemp -d "$PWD/.firm-score-watchdog-test.XXXXXX")"
 BIN="$WORK/bin"; mkdir -p "$BIN"
 TRANSCRIPT="$WORK/telegram.txt"; : > "$TRANSCRIPT"
 
@@ -46,9 +48,18 @@ exit 0
 STUB
 chmod +x "$BIN/curl"
 
-# --- fake psql: emits $STUB_PSQL_OUT (or fails with $STUB_PSQL_RC) ---
+# --- fake psql: answers global and per-firm queries independently ---
 cat > "$BIN/psql" <<'STUB'
 #!/bin/bash
+query="${*: -1}"
+if [[ "$query" == *"GROUP BY firm"* ]]; then
+    if [ "${STUB_PER_FIRM_PSQL_RC:-0}" -ne 0 ]; then
+        echo "psql: per-firm query failed (stub)" >&2
+        exit "${STUB_PER_FIRM_PSQL_RC}"
+    fi
+    echo "${STUB_PER_FIRM_PSQL_OUT:-}"
+    exit 0
+fi
 if [ "${STUB_PSQL_RC:-0}" -ne 0 ]; then
     echo "psql: could not connect to server (stub)" >&2
     exit "${STUB_PSQL_RC}"
@@ -181,6 +192,61 @@ RC=$(STUB_PSQL_OUT="|-1|prepared" run_wd)
 grep -q "current view is empty" "$TRANSCRIPT" && pass "T11 Telegram fired" || fail "T11 Telegram NOT fired"
 [ -f "$STATE_FILE11" ] && [ "$(cat "$STATE_FILE11")" = "empty-current-view:prepared" ] \
     && pass "T11 state file records epoch outage" || fail "T11 state file wrong/missing"
+
+# ===== P1: globally fresh, one stale firm -> one per-firm alert + state =====
+STATE_DIR="$WORK/state-p1"
+PER_FIRM_STATE_FILE="$STATE_DIR/firm-score-per-firm-staleness-alerted"
+: > "$TRANSCRIPT"
+RC=$(STUB_PSQL_OUT="2026-07-03T12:00:00|3600" \
+     STUB_PER_FIRM_PSQL_OUT="apex|2026-06-23T12:00:00|864000" run_wd)
+[ "$RC" = "0" ] && pass "P1 exit 0" || fail "P1 exit $RC (out: $(cat "$WORK/out.log"))"
+[ "$(grep -c "<b>Firm-scoring per-firm staleness</b>" "$TRANSCRIPT")" = "1" ] \
+    && grep -q "apex: newest successful scored_at" "$TRANSCRIPT" \
+    && pass "P1 one per-firm Telegram names apex" || fail "P1 per-firm Telegram missing/duplicated"
+[ -f "$PER_FIRM_STATE_FILE" ] && [ "$(cat "$PER_FIRM_STATE_FILE")" = "apex@2026-06-23T12:00:00" ] \
+    && pass "P1 per-firm state written" || fail "P1 per-firm state wrong/missing"
+
+# ================= P2: same stale content -> dedup suppress =================
+BEFORE=$(wc -l < "$TRANSCRIPT")
+RC=$(STUB_PSQL_OUT="2026-07-03T12:00:00|3600" \
+     STUB_PER_FIRM_PSQL_OUT="apex|2026-06-23T12:00:00|864000" run_wd)
+AFTER=$(wc -l < "$TRANSCRIPT")
+[ "$RC" = "0" ] && pass "P2 exit 0" || fail "P2 exit $RC"
+[ "$BEFORE" = "$AFTER" ] && pass "P2 per-firm dedup suppresses" || fail "P2 per-firm dedup fired again"
+grep -q "per-firm staleness already alerted" "$WORK/out.log" \
+    && pass "P2 logged per-firm suppression" || fail "P2 no per-firm suppression log"
+
+# ================== P3: all firms fresh -> clear per-firm state ==================
+RC=$(STUB_PSQL_OUT="2026-07-03T12:00:00|3600" \
+     STUB_PER_FIRM_PSQL_OUT="apex|2026-07-03T11:00:00|3600" run_wd)
+[ "$RC" = "0" ] && pass "P3 exit 0" || fail "P3 exit $RC"
+[ ! -f "$PER_FIRM_STATE_FILE" ] && pass "P3 fresh firms clear per-firm state" || fail "P3 per-firm state NOT cleared"
+
+# ============ P4: global stale suppresses per-firm query/second page ============
+STATE_DIR="$WORK/state-p4"
+: > "$TRANSCRIPT"
+RC=$(STUB_PSQL_OUT="2026-06-09T01:35:00|864000" \
+     STUB_PER_FIRM_PSQL_OUT="apex|2026-06-09T01:35:00|864000" run_wd)
+[ "$RC" = "0" ] && pass "P4 exit 0" || fail "P4 exit $RC"
+[ "$(grep -c "<b>Firm-scoring chain silent" "$TRANSCRIPT")" = "1" ] \
+    && ! grep -q "<b>Firm-scoring per-firm staleness</b>" "$TRANSCRIPT" \
+    && pass "P4 global alert fires without per-firm double page" || fail "P4 double page or wrong alert"
+
+# ================ P5: per-firm psql failure -> loud, no fire ================
+STATE_DIR="$WORK/state-p5"
+: > "$TRANSCRIPT"
+RC=$(STUB_PSQL_OUT="2026-07-03T12:00:00|3600" STUB_PER_FIRM_PSQL_RC=2 run_wd)
+[ "$RC" != "0" ] && pass "P5 per-firm psql failure -> non-zero" || fail "P5 expected non-zero exit"
+[ "$(wc -l < "$TRANSCRIPT")" = "0" ] && pass "P5 no false Telegram" || fail "P5 fired a false alert"
+
+# ============= P6: per-firm HTTP failure does not consume dedup slot =============
+STATE_DIR="$WORK/state-p6"
+PER_FIRM_STATE_FILE="$STATE_DIR/firm-score-per-firm-staleness-alerted"
+: > "$TRANSCRIPT"
+RC=$(STUB_CURL_HTTP=500 STUB_PSQL_OUT="2026-07-03T12:00:00|3600" \
+     STUB_PER_FIRM_PSQL_OUT="apex|2026-06-23T12:00:00|864000" run_wd)
+[ "$RC" = "0" ] && pass "P6 exit 0 (delivery failure is not fatal)" || fail "P6 exit $RC"
+[ ! -f "$PER_FIRM_STATE_FILE" ] && pass "P6 failed per-firm delivery did NOT write state" || fail "P6 wrote per-firm state despite failed delivery"
 
 echo ""
 echo "════════════════════════════════════════"

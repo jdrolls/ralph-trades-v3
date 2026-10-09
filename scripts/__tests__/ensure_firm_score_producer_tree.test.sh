@@ -5,7 +5,7 @@
 #
 # Part 1 exercises scripts/ensure-firm-score-producer-tree.sh end to end.
 # Part 2 asserts scripts/systemd/ralph-firm-score.service stays self-consistent:
-# one revision, one epoch, one producer dir, and a failure pager.
+# one revision, one epoch, one producer dir, two required passes, and a failure pager.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -174,40 +174,79 @@ field() { grep -E "^[[:space:]]*$1=" "${UNIT}" || true; }
 PRE_LINES="$(field ExecStartPre)"
 ENSURE_LINE="$(grep 'ensure-firm-score-producer-tree.sh' <<<"${PRE_LINES}" || true)"
 FENCE_LINE="$(grep 'verify-firm-score-epoch-source.sh' <<<"${PRE_LINES}" || true)"
-START_LINE="$(field ExecStart)"
+mapfile -t START_LINES < <(field ExecStart)
 [[ -n "${ENSURE_LINE}" ]] || die "unit lacks the ensure-firm-score-producer-tree ExecStartPre"
 [[ -n "${FENCE_LINE}" ]] || die "unit lacks the verify-firm-score-epoch-source ExecStartPre"
-[[ "$(wc -l <<<"${START_LINE}" | tr -d ' ')" == "1" && -n "${START_LINE}" ]] || die "unit must have exactly one ExecStart="
+[[ "${#START_LINES[@]}" == "2" ]] || die "unit must have exactly two ExecStart= lines"
 # Ordering matters: the fence must check the tree ensure just materialized.
 [[ "$(head -1 <<<"${PRE_LINES}")" == "${ENSURE_LINE}" ]] || die "ensure must run before the fence"
 
 read -r _ ENSURE_REV ENSURE_PRIMARY ENSURE_PRODUCER ENSURE_EXTRA <<<"${ENSURE_LINE#*=}"
 read -r _ FENCE_REV FENCE_PRODUCER FENCE_EXTRA <<<"${FENCE_LINE#*=}"
 [[ -z "${ENSURE_EXTRA}" && -z "${FENCE_EXTRA}" ]] || die "unexpected extra ExecStartPre arguments"
-START_REV="$(grep -oE 'RALPH_CODE_REVISION=[^[:space:]]+' <<<"${START_LINE}" | cut -d= -f2)"
-START_EPOCH="$(grep -oE -- '--target-epoch [^[:space:]]+' <<<"${START_LINE}" | awk '{print $2}')"
-START_WRAPPER="$(awk '{for (i = 1; i <= NF; i++) if ($i ~ /run-firm-score\.sh$/) print $i}' <<<"${START_LINE#*=}")"
 PYTHONPATH_VALUE="$(grep -oE '^Environment=PYTHONPATH=[^[:space:]]+' "${UNIT}" | cut -d= -f3)"
 
 [[ "${ENSURE_REV}" =~ ^[0-9a-f]{40}$ ]] || die "ensure revision is not a full 40-hex sha: ${ENSURE_REV}"
 [[ "${FENCE_REV}" == "${ENSURE_REV}" ]] || die "fence revision ${FENCE_REV} != ensure revision ${ENSURE_REV}"
-[[ "${START_REV}" == "${ENSURE_REV}" ]] || die "RALPH_CODE_REVISION ${START_REV} != ensure revision ${ENSURE_REV}"
-ok "one 40-hex revision across ensure, fence, and RALPH_CODE_REVISION"
 
-[[ -n "${START_EPOCH}" ]] || die "ExecStart lacks --target-epoch"
-grep -q -- "-${ENSURE_REV:0:8}-" <<<"${START_EPOCH}" \
-    || die "epoch key ${START_EPOCH} does not carry the revision's short sha ${ENSURE_REV:0:8}"
-ok "epoch key ${START_EPOCH} names revision ${ENSURE_REV:0:8}"
+ALL_FIRMS_COUNT=0
+APEX_COUNT=0
+START_EPOCH=""
+START_RUN_MODE=""
+MAX_HOURS_SECONDS=0
+for START_LINE in "${START_LINES[@]}"; do
+    if [[ "${START_LINE}" =~ --firm[[:space:]]+apex([[:space:]]|$) ]]; then
+        APEX_COUNT=$((APEX_COUNT + 1))
+    elif [[ "${START_LINE}" != *"--firm"* ]]; then
+        ALL_FIRMS_COUNT=$((ALL_FIRMS_COUNT + 1))
+    else
+        die "ExecStart has an unexpected firm selector: ${START_LINE}"
+    fi
+
+    START_REV="$(grep -oE 'RALPH_CODE_REVISION=[^[:space:]]+' <<<"${START_LINE}" | cut -d= -f2)"
+    LINE_EPOCH="$(grep -oE -- '--target-epoch [^[:space:]]+' <<<"${START_LINE}" | awk '{print $2}')"
+    LINE_RUN_MODE="$(grep -oE -- '--run-mode [^[:space:]]+' <<<"${START_LINE}" | awk '{print $2}')"
+    START_WRAPPER="$(awk '{for (i = 1; i <= NF; i++) if ($i ~ /run-firm-score\.sh$/) print $i}' <<<"${START_LINE#*=}")"
+    LINE_MAX_HOURS="$(grep -oE -- '--max-hours [0-9]+' <<<"${START_LINE}" | awk '{print $2}')"
+
+    [[ "${START_REV}" == "${ENSURE_REV}" ]] || die "RALPH_CODE_REVISION ${START_REV} != ensure revision ${ENSURE_REV}"
+    [[ -n "${LINE_EPOCH}" ]] || die "ExecStart lacks --target-epoch"
+    grep -q -- "-${ENSURE_REV:0:8}-" <<<"${LINE_EPOCH}" \
+        || die "epoch key ${LINE_EPOCH} does not carry the revision's short sha ${ENSURE_REV:0:8}"
+    [[ "${LINE_RUN_MODE}" == "nightly" ]] || die "ExecStart run mode is ${LINE_RUN_MODE}, expected nightly"
+    [[ "${START_WRAPPER}" == "${ENSURE_PRODUCER}/scripts/run-firm-score.sh" ]] \
+        || die "ExecStart runs ${START_WRAPPER}, not the pinned producer's wrapper"
+    [[ "${LINE_MAX_HOURS}" =~ ^[0-9]+$ ]] || die "ExecStart lacks a numeric --max-hours: ${START_LINE}"
+
+    if [[ -z "${START_EPOCH}" ]]; then
+        START_EPOCH="${LINE_EPOCH}"
+        START_RUN_MODE="${LINE_RUN_MODE}"
+    else
+        [[ "${LINE_EPOCH}" == "${START_EPOCH}" ]] || die "ExecStart epoch ${LINE_EPOCH} != ${START_EPOCH}"
+        [[ "${LINE_RUN_MODE}" == "${START_RUN_MODE}" ]] || die "ExecStart run mode ${LINE_RUN_MODE} != ${START_RUN_MODE}"
+    fi
+    MAX_HOURS_SECONDS=$((MAX_HOURS_SECONDS + LINE_MAX_HOURS * 3600))
+done
+
+[[ "${ALL_FIRMS_COUNT}" == "1" ]] || die "unit must have exactly one all-firms ExecStart without --firm"
+[[ "${APEX_COUNT}" == "1" ]] || die "unit must have exactly one ExecStart with --firm apex"
+ok "two ExecStart passes cover all configured firms and Apex"
+ok "one 40-hex revision across ensure, fence, and both RALPH_CODE_REVISION values"
+ok "both epoch keys ${START_EPOCH} name revision ${ENSURE_REV:0:8} and run nightly"
+
+TIMEOUT_START_SEC="$(field TimeoutStartSec | cut -d= -f2-)"
+[[ "${TIMEOUT_START_SEC}" =~ ^[0-9]+$ ]] || die "TimeoutStartSec must be a numeric second count: ${TIMEOUT_START_SEC}"
+(( MAX_HOURS_SECONDS < TIMEOUT_START_SEC )) \
+    || die "ExecStart max-hours total ${MAX_HOURS_SECONDS}s must be less than TimeoutStartSec ${TIMEOUT_START_SEC}s"
+ok "combined ExecStart max-hours ${MAX_HOURS_SECONDS}s stays below TimeoutStartSec ${TIMEOUT_START_SEC}s"
 
 [[ "${ENSURE_PRIMARY}" == "%h/live/ralph-trades-v3" ]] || die "ensure primary checkout is ${ENSURE_PRIMARY}"
 [[ "${ENSURE_PRODUCER}" != "${ENSURE_PRIMARY}" && "${ENSURE_PRODUCER}" != "${ENSURE_PRIMARY}"/* ]] \
     || die "producer dir must not be the git-pull deploy checkout (#2107)"
 [[ "${FENCE_PRODUCER}" == "${ENSURE_PRODUCER}" ]] || die "fence checks ${FENCE_PRODUCER}, ensure builds ${ENSURE_PRODUCER}"
-[[ "${START_WRAPPER}" == "${ENSURE_PRODUCER}/scripts/run-firm-score.sh" ]] \
-    || die "ExecStart runs ${START_WRAPPER}, not the pinned producer's wrapper"
 [[ "${PYTHONPATH_VALUE}" == "${ENSURE_PRODUCER}/engine" ]] \
     || die "PYTHONPATH=${PYTHONPATH_VALUE} does not point at the producer engine"
-ok "producer dir ${ENSURE_PRODUCER} is identical in ensure, fence, ExecStart, and PYTHONPATH"
+ok "producer dir ${ENSURE_PRODUCER} is identical in ensure, fence, both ExecStart lines, and PYTHONPATH"
 
 WORKDIR="$(field WorkingDirectory | cut -d= -f2-)"
 [[ "${WORKDIR}" == "%h/live/ralph-trades-v3/engine" ]] \

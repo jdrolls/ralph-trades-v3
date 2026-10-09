@@ -275,10 +275,11 @@ a refusal from either guard.
 
 1. Stop `ralph-firm-score.timer` so no sweep is running while the tree moves.
 2. In `scripts/systemd/ralph-firm-score.service`, replace the 40-hex revision in
-   all three places: both `ExecStartPre=` lines and `RALPH_CODE_REVISION=`.
-   Change `--target-epoch` to the new epoch key at the same time.
-   `scripts/__tests__/ensure_firm_score_producer_tree.test.sh` fails if these
-   disagree.
+   every `ExecStart=` line and both `ExecStartPre=` lines. Change
+   `--target-epoch` on every `ExecStart=` line to the new epoch key at the same
+   time. The unit runs two sequential passes: all configured firms, then
+   `--firm apex` (issue #2126). `scripts/__tests__/ensure_firm_score_producer_tree.test.sh`
+   fails if these disagree.
 3. Merge and deploy the change, then start the timer again. The next run repins
    the clean worktree to the new revision.
 4. If the ensure script reports dependency drift, the new epoch needs its own

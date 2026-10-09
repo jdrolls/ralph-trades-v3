@@ -42,18 +42,23 @@ router.get('/api/firm-score/coverage', async (c) => {
     ORDER BY wfs.firm, wfs.account_size
   `;
 
+  // The nightly unit runs a second single-firm `--firm apex` pass after the
+  // all-firms sweep (#2126). Its row would otherwise become the "latest run" and
+  // mask the all-firms backlog/time-cap, so last_run skips single-firm scopes
+  // (notes = 'scope=firms:<one firm>;...'). Rows without a scope predate #1232.
   const lastRun = await sql`
     SELECT id, started_at, finished_at, scored, errors, skipped,
-           time_budget_hit, unscored_remaining, run_mode,
+           time_budget_hit, unscored_remaining, run_mode, notes AS scope,
            EXTRACT(EPOCH FROM (finished_at - started_at))/60 as duration_min
     FROM firm_score_runs
     WHERE finished_at IS NOT NULL
+      AND COALESCE(notes, '') !~ '^scope=firms:[^,;]*;'
     ORDER BY started_at DESC
     LIMIT 1
   `;
 
   const recentRuns = await sql`
-    SELECT started_at, scored, errors, unscored_remaining, run_mode
+    SELECT started_at, scored, errors, unscored_remaining, run_mode, notes AS scope
     FROM firm_score_runs
     WHERE finished_at IS NOT NULL
     ORDER BY started_at DESC
