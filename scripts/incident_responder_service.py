@@ -257,6 +257,33 @@ def reconstruct_proposal(candidate: Candidate) -> RemediationProposal:
     return result.proposal
 
 
+class _TransientRecordingLease:
+    """Lease capability that remembers a transient DB error from ``acquire`` (#1877).
+
+    ``MonitoringOnlyResponderCoordinator`` deliberately converts any acquire
+    exception into a ``lease_capability_failure`` denial. Without this, a
+    Tailscale drop during lease acquisition would bypass the tempfail streak
+    and page on the first tick. Non-transient errors are not recorded, so
+    they still fail loud as invalid evidence.
+    """
+
+    def __init__(self, inner: IncidentLeaseCoordinator):
+        self._inner = inner
+        self._transient: BaseException | None = None
+
+    def acquire(self, incident_id: Any, owner_id: str, ttl_seconds: int) -> Any:
+        self._transient = None
+        try:
+            return self._inner.acquire(incident_id, owner_id, ttl_seconds)
+        except _transient_database_errors() as exc:
+            self._transient = exc
+            raise
+
+    def raise_recorded_transient(self) -> None:
+        if self._transient is not None:
+            raise self._transient
+
+
 def run(
     connection_factory: Callable[[], Any],
     limit: int = DEFAULT_LIMIT,
@@ -267,7 +294,8 @@ def run(
     validate_ttl_seconds(ttl_seconds)
     candidates = collect_candidates(connection_factory, limit)
     proposals = [(candidate.incident_id, reconstruct_proposal(candidate)) for candidate in candidates]
-    coordinator = MonitoringOnlyResponderCoordinator(IncidentLeaseCoordinator(connection_factory))
+    lease_capability = _TransientRecordingLease(IncidentLeaseCoordinator(connection_factory))
+    coordinator = MonitoringOnlyResponderCoordinator(lease_capability)
     evidence: list[ResponderCycleEvidence] = []
     for incident_id, proposal in proposals:
         cycle = coordinator.coordinate(ResponderCycleRequest(
@@ -275,6 +303,10 @@ def run(
             owner_id=OWNER_ID,
             ttl_seconds=ttl_seconds,
         ))
+        if cycle.denial_reason == "lease_capability_failure":
+            # #1877: the coordinator folds every acquire error into one
+            # denial; surface a transient DB error so main() can classify it.
+            lease_capability.raise_recorded_transient()
         if (
             cycle.activation_mode != ACTIVATION_MODE
             or cycle.incident_id != incident_id

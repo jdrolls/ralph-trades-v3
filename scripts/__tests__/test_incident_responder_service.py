@@ -426,6 +426,61 @@ def test_operational_error_from_the_connection_factory_is_transient(monkeypatch,
     assert streak_file.read_text().strip() == "1"
 
 
+class FailingLeaseCoordinator:
+    error = None
+
+    def __init__(self, _connection_factory):
+        pass
+
+    def acquire(self, incident_id, owner_id, ttl_seconds):
+        raise self.error
+
+
+def patch_failing_leases(monkeypatch, error):
+    FailingLeaseCoordinator.error = error
+    monkeypatch.setattr(service, "IncidentLeaseCoordinator", FailingLeaseCoordinator)
+
+
+@requires_psycopg2
+def test_transient_lease_acquire_error_survives_the_coordinator_boundary(monkeypatch):
+    row, _ = candidate_for()
+    error = psycopg2.OperationalError("server closed the connection unexpectedly")
+    patch_failing_leases(monkeypatch, error)
+
+    with pytest.raises(psycopg2.OperationalError) as raised:
+        service.run(Factory([row]), limit=1, ttl_seconds=30)
+
+    assert raised.value is error
+
+
+def test_non_transient_lease_acquire_error_still_fails_loud(monkeypatch):
+    row, _ = candidate_for()
+    patch_failing_leases(monkeypatch, RuntimeError("lease table corrupt"))
+
+    with pytest.raises(RuntimeError, match="invalid evidence"):
+        service.run(Factory([row]), limit=1, ttl_seconds=30)
+
+
+@requires_psycopg2
+def test_transient_lease_acquire_error_is_tempfail_end_to_end(monkeypatch, capsys, streak_file):
+    row, _ = candidate_for()
+    patch_failing_leases(monkeypatch, psycopg2.OperationalError("timeout expired"))
+
+    class RunningControlPlane:
+        def __init__(self, factory, _config):
+            self._factory = factory
+
+        def run(self, *, run_responder, limit, ttl_seconds, **_kwargs):
+            return run_responder(self._factory, limit=limit, ttl_seconds=ttl_seconds)
+
+    monkeypatch.setattr(service, "load_control_plane_config", lambda: object())
+    monkeypatch.setattr(service, "MonitoringControlPlane", RunningControlPlane)
+
+    assert service.main(["--limit", "1"], connection_factory=Factory([row])) == 75
+    assert json.loads(capsys.readouterr().out) == UNAVAILABLE
+    assert streak_file.read_text().strip() == "1"
+
+
 @requires_psycopg2
 def test_sixth_consecutive_transient_escalates_to_unit_failure(monkeypatch, capsys, streak_file):
     raising_control_plane(monkeypatch, lambda: psycopg2.OperationalError("down"))
