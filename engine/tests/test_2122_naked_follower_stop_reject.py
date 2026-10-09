@@ -68,12 +68,11 @@ def _strategy(**overrides) -> SimpleNamespace:
 
 
 def _ng_state(*, fill=True, reject=True, master=True, follower_price=3.119,
-              net_qty=2, protected=False, protected_qty=None):
+              entry_qty=2, protected=False, protected_qty=None):
     if protected_qty is None:
-        protected_qty = net_qty if protected else 0
+        protected_qty = entry_qty if protected else 0
     return {
-        "follower_net_qty": net_qty,
-        "follower_closed": net_qty is not None and net_qty <= 0,
+        "follower_entry_qty": entry_qty,
         "protected_qty": protected_qty,
         "protective_stop_working": protected,
         "follower_fill": (
@@ -403,8 +402,19 @@ async def test_divergence_alert_is_retried_too():
 
 
 @pytest.mark.asyncio
-async def test_full_follower_exit_suppresses_naked_page(caplog):
-    ex = _executor([_ng_state(net_qty=0, master=False)])   # 2 in / 2 out
+async def test_follower_that_looks_flat_still_pages():
+    # Sol round 5: execution history cannot PROVE flat (truncated ledger, late
+    # rows). With no stop cover the page fires even if the follower "exited".
+    ex = _executor([_ng_state(entry_qty=2, master=False)])
+    await _run(ex)
+    calls = _naked_calls(ex)
+    assert len(calls) == 1
+    assert "LONG x2 (copied entry)" in calls[0].args[4]
+
+
+@pytest.mark.asyncio
+async def test_working_protective_stop_suppresses_naked_page(caplog):
+    ex = _executor([_ng_state(protected=True, master=False)])
     with caplog.at_level(logging.INFO, logger="src.live.executor"):
         await _run(ex)
     assert _naked_calls(ex) == []
@@ -412,73 +422,35 @@ async def test_full_follower_exit_suppresses_naked_page(caplog):
 
 
 @pytest.mark.asyncio
-async def test_partial_follower_exit_still_pages_with_remaining_qty():
-    ex = _executor([_ng_state(net_qty=1, master=False)])   # 2 in / 1 out
-    await _run(ex)
-    calls = _naked_calls(ex)
-    assert len(calls) == 1
-    assert "LONG x1 (net open)" in calls[0].args[4]
-
-
-@pytest.mark.asyncio
-async def test_working_protective_stop_suppresses_naked_page():
-    ex = _executor([_ng_state(protected=True, master=False)])
-    await _run(ex)
-    assert _naked_calls(ex) == []
-
-
-@pytest.mark.asyncio
 async def test_partially_covering_stop_still_pages_and_says_so():
-    # 2 open, one copied stop rejected, a working 1-lot stop: 1 contract naked.
-    ex = _executor([_ng_state(net_qty=2, protected=False, protected_qty=1, master=False)])
+    # 2 copied, one copied stop rejected, a working 1-lot stop: 1 contract naked.
+    ex = _executor([_ng_state(entry_qty=2, protected=False, protected_qty=1, master=False)])
     await _run(ex)
     calls = _naked_calls(ex)
     assert len(calls) == 1
-    assert "LONG x2 (net open, only 1 covered by a working stop)" in calls[0].args[4]
+    assert "LONG x2 (copied entry, only 1 covered by a working stop)" in calls[0].args[4]
 
 
 @pytest.mark.parametrize(
-    "net,protected_qty,expected",
+    "entry,protected_qty,expected",
     [(2, 1, False), (2, 2, True), (2, 3, True), (1, 1, True), (2, 0, False),
-     (0, 2, False),   # flat is handled by follower_closed, not "protected"
-     (None, 5, False)],   # unknown exposure never counts as protected
+     (0, 2, False),       # no measurable entry qty -> never "covered"
+     (None, 5, False)],   # unknown entry qty never counts as covered
 )
-def test_lookup_protection_requires_full_cover(monkeypatch, net, protected_qty, expected):
+def test_lookup_protection_requires_full_cover(monkeypatch, entry, protected_qty, expected):
     fill = SimpleNamespace(price=3.119, quantity=2, nt_time=SINCE, order_id="f-1",
                            instrument="NG NOV26")
     reject = SimpleNamespace(order_id="s-1", order_action="Sell", order_type="StopMarket",
                              order_name="External", stop_price=3.155, nt_time=SINCE,
                              native_reason=None, instrument="NG NOV26")
-    exposure = SimpleNamespace(follower_window_qty=net, follower_baseline_qty=0, protected_qty=protected_qty)
+    exposure = SimpleNamespace(follower_entry_qty=entry, protected_qty=protected_qty)
     db = _FakeDB([fill, reject, exposure, None])
     monkeypatch.setattr(executor_mod, "get_db", lambda: _fake_get_db(db))
     ex = StrategyExecutor.__new__(StrategyExecutor)
     state = StrategyExecutor._lookup_copy_follower_state(ex, FOLLOWER, "NG", "Buy", SINCE, 1326)
     assert state["protective_stop_working"] is expected
     assert state["protected_qty"] == protected_qty
-
-
-@pytest.mark.parametrize(
-    "window,baseline,net,closed",
-    [(0, 1, 1, False),    # held 1 before; copied 1 in and 1 out -> still long 1
-     (0, 0, 0, True),     # genuinely flat
-     (2, -2, 0, True),    # was short 2, the copy flattened it
-     (1, None, 1, False)],
-)
-def test_lookup_adds_pre_entry_baseline(monkeypatch, window, baseline, net, closed):
-    fill = SimpleNamespace(price=3.119, quantity=1, nt_time=SINCE, order_id="f-1",
-                           instrument="NG NOV26")
-    reject = SimpleNamespace(order_id="s-1", order_action="Sell", order_type="StopMarket",
-                             order_name="External", stop_price=3.155, nt_time=SINCE,
-                             native_reason=None, instrument="NG NOV26")
-    exposure = SimpleNamespace(follower_window_qty=window, follower_baseline_qty=baseline,
-                               protected_qty=0)
-    db = _FakeDB([fill, reject, exposure, None])
-    monkeypatch.setattr(executor_mod, "get_db", lambda: _fake_get_db(db))
-    ex = StrategyExecutor.__new__(StrategyExecutor)
-    state = StrategyExecutor._lookup_copy_follower_state(ex, FOLLOWER, "NG", "Buy", SINCE, 1326)
-    assert state["follower_net_qty"] == net
-    assert state["follower_closed"] is closed
+    assert "follower_closed" not in state   # no flat-from-history suppression exists
 
 
 @pytest.mark.asyncio
@@ -674,7 +646,7 @@ def test_lookup_sql_matches_root_account_and_any_order_name(monkeypatch):
                              order_name="External", stop_price=3.155, nt_time=SINCE,
                              native_reason=None, instrument="NG NOV26")
     master = SimpleNamespace(id=22595, avg_entry_price=3.261, opened_at=MASTER_OPENED)
-    exposure = SimpleNamespace(follower_window_qty=2, follower_baseline_qty=0, protected_qty=0)
+    exposure = SimpleNamespace(follower_entry_qty=2, protected_qty=0)
     db = _FakeDB([fill, reject, exposure, master])
     monkeypatch.setattr(executor_mod, "get_db", lambda: _fake_get_db(db))
     ex = StrategyExecutor.__new__(StrategyExecutor)
@@ -683,7 +655,7 @@ def test_lookup_sql_matches_root_account_and_any_order_name(monkeypatch):
         ex, FOLLOWER, "NG", "Buy", SINCE, 1326,
     )
 
-    assert state["follower_closed"] is False and state["protective_stop_working"] is False
+    assert state["protective_stop_working"] is False
     assert state["follower_fill"]["price"] == pytest.approx(3.119)
     assert state["rejected_stop"]["order_name"] == "External"
     assert state["rejected_stop"]["native_reason"] is None
@@ -702,16 +674,17 @@ def test_lookup_sql_matches_root_account_and_any_order_name(monkeypatch):
     assert "split_part(instrument, ' ', 1) = :root" in reject_sql
     assert reject_params["action"] == "Buy"
     exposure_sql, exposure_params = sqls[2]
-    assert "AS follower_window_qty" in exposure_sql and "AS protected_qty" in exposure_sql
-    assert "AS follower_baseline_qty" in exposure_sql and ":baseline_from" in exposure_sql
-    assert exposure_params["baseline_from"] == SINCE - timedelta(hours=24)
+    assert "AS follower_entry_qty" in exposure_sql and "AS protected_qty" in exposure_sql
+    # No flat-from-history: no closing-side sum and no baseline lookback.
+    assert "close_side" not in exposure_sql and "baseline" not in exposure_sql
+    assert exposure_params["end_t"] == exposure_params["since_ts"] + timedelta(seconds=120)
     # Terminal evidence is scoped to THIS lifecycle (order ids recycle).
     assert "t.nt_time >= :since_ts" in exposure_sql
     assert "PartFilled" in exposure_params["live_states"]
     assert "PartFilled" not in exposure_params["not_protecting"]
     assert "DISTINCT ON" in exposure_sql   # replay de-duplication
-    assert exposure_params["close_side"] == "Short" and exposure_params["entry_side"] == "Long"
-    assert state["follower_net_qty"] == 2
+    assert exposure_params["entry_side"] == "Long"
+    assert state["follower_entry_qty"] == 2
     assert "Cancelled" in exposure_params["not_protecting"]
     master_sql, master_params = sqls[3]
     assert "FROM live_positions" in master_sql
@@ -838,7 +811,7 @@ def test_real_sql_ng_incident_shape(monkeypatch):
     assert short["follower_fill"] is None
 
     # NG incident shape as of the watch window: still naked.
-    assert state["follower_closed"] is False
+    assert state["follower_entry_qty"] == 2
     assert state["protective_stop_working"] is False
 
     def _again():
@@ -880,43 +853,43 @@ def test_real_sql_ng_incident_shape(monkeypatch):
     assert _again()["protected_qty"] == 0
 
     # MEDIUM: PartFilled is not terminal — its unfilled remainder protects.
-    # Separate account: 2 in; a 2-lot stop partially fills 1 (net 1, remaining 1).
+    # Separate account: 2 copied in; a 3-lot stop partially fills 1 ->
+    # remaining 2 covers the whole 2-lot entry. A replayed entry execution
+    # (same execution_id) must not inflate the entry qty.
     with engine.begin() as conn:
         conn.execute(text("""
             INSERT INTO nt_executions(account, instrument, side, price, quantity, nt_time, order_id, execution_id) VALUES
+              ('PF-ACCT', 'NG NOV26', 'Long', 3.119, 2, '2026-10-08 16:19:17+00', 'pf-entry', 'pf-x1'),
               ('PF-ACCT', 'NG NOV26', 'Long', 3.119, 2, '2026-10-08 16:19:17+00', 'pf-entry', 'pf-x1'),
               ('PF-ACCT', 'NG NOV26', 'Short', 3.05, 1, '2026-10-08 16:19:50+00', 'pf-stop', 'pf-x2');
             INSERT INTO nt_order_events(account, instrument, order_id, order_action, order_type,
               order_state, order_name, stop_price, nt_time, quantity) VALUES
               ('PF-ACCT', 'NG NOV26', 'pf-rej', 'Sell', 'StopMarket', 'Rejected', 'External', 3.155, '2026-10-08 16:19:18+00', 2),
-              ('PF-ACCT', 'NG NOV26', 'pf-stop', 'Sell', 'StopMarket', 'Working', 'Stop1', 3.05, '2026-10-08 16:19:30+00', 2),
-              ('PF-ACCT', 'NG NOV26', 'pf-stop', 'Sell', 'StopMarket', 'PartFilled', 'Stop1', 3.05, '2026-10-08 16:19:50+00', 2);
+              ('PF-ACCT', 'NG NOV26', 'pf-stop', 'Sell', 'StopMarket', 'Working', 'Stop1', 3.05, '2026-10-08 16:19:30+00', 3),
+              ('PF-ACCT', 'NG NOV26', 'pf-stop', 'Sell', 'StopMarket', 'PartFilled', 'Stop1', 3.05, '2026-10-08 16:19:50+00', 3);
         """))
     pf = StrategyExecutor._lookup_copy_follower_state(ex, "PF-ACCT", "NG", "Buy", SINCE, 1326)
-    assert pf["follower_net_qty"] == 1
-    assert pf["protected_qty"] == 1          # 2-lot stop minus its 1 fill
+    assert pf["follower_entry_qty"] == 2     # replay de-duplicated
+    assert pf["protected_qty"] == 2          # 3-lot stop minus its 1 fill
     assert pf["protective_stop_working"] is True
 
-    # Pre-existing exposure: the follower already held 1 before the copied
-    # 1-lot (whose stop was rejected), then sold 1. The window alone nets 0,
-    # but the follower still holds 1 unprotected contract -> NOT flat.
+    # Sol round 5, truncated ledger: a long entered 25h ago and closed 1h ago,
+    # then a new copied 1-lot whose stop was rejected. A 24h execution sum
+    # would read baseline -1 + 1 = 0 and call it flat. No execution sum may
+    # prove flat: with no stop cover it must page.
     with engine.begin() as conn:
         conn.execute(text("""
             INSERT INTO nt_executions(account, instrument, side, price, quantity, nt_time, order_id, execution_id) VALUES
-              ('PRE-ACCT', 'NG NOV26', 'Long', 3.000, 1, '2026-10-08 10:00:00+00', 'pre-1', 'pre-x0'),
-              -- more than 24h back: outside the baseline lookback, never counted
-              ('PRE-ACCT', 'NG NOV26', 'Long', 2.500, 5, '2026-10-06 10:00:00+00', 'ancient', 'pre-xa'),
-              ('PRE-ACCT', 'NG NOV26', 'Long', 3.119, 1, '2026-10-08 16:19:17+00', 'pre-entry', 'pre-x1'),
-              ('PRE-ACCT', 'NG NOV26', 'Short', 3.10, 1, '2026-10-08 16:20:00+00', 'pre-exit', 'pre-x2');
+              ('TRUNC-ACCT', 'NG NOV26', 'Long', 3.000, 1, '2026-10-07 15:00:00+00', 'old-entry', 'tr-x0'),
+              ('TRUNC-ACCT', 'NG NOV26', 'Short', 3.050, 1, '2026-10-08 15:19:00+00', 'old-exit', 'tr-x1'),
+              ('TRUNC-ACCT', 'NG NOV26', 'Long', 3.119, 1, '2026-10-08 16:19:17+00', 'new-entry', 'tr-x2');
             INSERT INTO nt_order_events(account, instrument, order_id, order_action, order_type,
               order_state, order_name, stop_price, nt_time, quantity) VALUES
-              ('PRE-ACCT', 'NG NOV26', 'pre-rej', 'Sell', 'StopMarket', 'Rejected', 'External', 3.155, '2026-10-08 16:19:18+00', 1);
+              ('TRUNC-ACCT', 'NG NOV26', 'tr-rej', 'Sell', 'StopMarket', 'Rejected', 'External', 3.155, '2026-10-08 16:19:18+00', 1);
         """))
-    pre = StrategyExecutor._lookup_copy_follower_state(ex, "PRE-ACCT", "NG", "Buy", SINCE, 1326)
-    assert pre["follower_baseline_qty"] == 1
-    assert pre["follower_net_qty"] == 1
-    assert pre["follower_closed"] is False
-    assert pre["protective_stop_working"] is False
+    trunc = StrategyExecutor._lookup_copy_follower_state(ex, "TRUNC-ACCT", "NG", "Buy", SINCE, 1326)
+    assert trunc["follower_entry_qty"] == 1
+    assert trunc["protective_stop_working"] is False      # -> pages
 
     # Closed master: a fast bracket exit must not hide the divergence evidence.
     with engine.begin() as conn:
@@ -927,25 +900,23 @@ def test_real_sql_ng_incident_shape(monkeypatch):
     assert closed_master is not None and closed_master["id"] == 22595
     assert closed_master["avg_entry_price"] == pytest.approx(3.261)
 
-    # (a) NET exposure: only a full exit counts as flat.
-    assert state["follower_net_qty"] == 2
+    # Exits recorded in execution history never suppress: partial (2 in /
+    # 1 out) and full (2 in / 2 out) both still page without stop cover.
     with engine.begin() as conn:
         conn.execute(text("""
             INSERT INTO nt_executions(account, instrument, side, price, quantity, nt_time, order_id, execution_id) VALUES
-              ('BX103090-11', 'NGX NOV26', 'Short', 9.9, 1, '2026-10-08 16:19:40+00', 'other-root-close', 'x-o'),
-              ('BX103090-11', 'NG NOV26', 'Short', 3.10, 1, '2026-10-08 16:20:00+00', 'close-1', 'x-c1'),
-              -- Rithmic reconnect replays the same execution: must not double-count.
               ('BX103090-11', 'NG NOV26', 'Short', 3.10, 1, '2026-10-08 16:20:00+00', 'close-1', 'x-c1');
         """))
-    partial = _again()                                      # 2 in / 1 out
-    assert partial["follower_net_qty"] == 1
-    assert partial["follower_closed"] is False
+    partial = _again()
+    assert partial["follower_entry_qty"] == 2
+    assert partial["protective_stop_working"] is False
     with engine.begin() as conn:
         conn.execute(text("""
             INSERT INTO nt_executions(account, instrument, side, price, quantity, nt_time, order_id, execution_id) VALUES
               ('BX103090-11', 'NG NOV26', 'Short', 3.09, 1, '2026-10-08 16:20:05+00', 'close-2', 'x-c2');
         """))
-    full = _again()                                         # 2 in / 2 out
-    assert full["follower_net_qty"] == 0
-    assert full["follower_closed"] is True
+    full = _again()
+    assert full["follower_entry_qty"] == 2
+    assert full["protective_stop_working"] is False
+    assert "follower_closed" not in full
     engine.dispose()

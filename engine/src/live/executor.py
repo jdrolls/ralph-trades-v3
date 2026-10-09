@@ -1178,9 +1178,6 @@ _COPY_FOLLOWER_WATCH_POLL_INTERVAL_S = 2.0
 _COPY_FOLLOWER_LOOKUP_HORIZON_S = 120.0
 # Master/follower fills further apart than this are not paired for divergence.
 _COPY_FOLLOWER_FILL_PAIR_WINDOW_S = 10.0
-# Lookback for the follower's PRE-ENTRY net position on the root. It covers a
-# full CME trading day, so exposure carried into this entry is counted.
-_COPY_FOLLOWER_BASELINE_LOOKBACK_S = 24 * 60 * 60
 # A CRITICAL "stop through market" divergence also needs at least this many
 # adverse ticks, so a tight-SL seat's ordinary slippage cannot page CRITICAL.
 _COPY_FILL_DIVERGENCE_CRITICAL_MIN_TICKS = 4.0
@@ -1273,7 +1270,7 @@ def _format_naked_follower_alert(
     side = "LONG" if action == "Buy" else "SHORT"
     if open_qty is not None:
         try:
-            side = f"{side} x{int(open_qty)} (net open"
+            side = f"{side} x{int(open_qty)} (copied entry"
             if protected_qty:
                 side += f", only {int(protected_qty)} covered by a working stop"
             side += ")"
@@ -8949,22 +8946,19 @@ class StrategyExecutor:
                     master_fill = master.get("avg_entry_price") if master else None
                     rejected = state.get("rejected_stop")
                     if not naked["done"] and rejected is not None:
-                        # A historical reject is not current exposure: net flat,
-                        # or live protective stops covering EVERY open contract,
-                        # means NOT naked. Partial cover still pages.
-                        if state.get("follower_closed") or state.get("protective_stop_working"):
+                        # Only live protective stops covering the WHOLE copied
+                        # entry suppress. "Follower looks flat" never does:
+                        # execution history cannot prove flat (fail toward
+                        # paging). Partial cover still pages.
+                        if state.get("protective_stop_working"):
                             if not naked_suppressed_logged:
                                 log.info(
                                     "copy_follower_naked_suppressed: strategy_id=%d follower=%s "
-                                    "instrument=%s net_qty=%s baseline_qty=%s protected_qty=%s "
-                                    "follower_closed=%s fully_protected=%s "
+                                    "instrument=%s entry_qty=%s protected_qty=%s "
                                     "rejected_order_id=%s (#2122)",
                                     strategy.id, follower_account, instrument,
-                                    state.get("follower_net_qty"),
-                                    state.get("follower_baseline_qty"),
+                                    state.get("follower_entry_qty"),
                                     state.get("protected_qty"),
-                                    state.get("follower_closed"),
-                                    state.get("protective_stop_working"),
                                     rejected.get("order_id"),
                                 )
                                 naked_suppressed_logged = True
@@ -8973,11 +8967,12 @@ class StrategyExecutor:
                                 log.critical(
                                     "copy_follower_naked: strategy_id=%d master=%s follower=%s "
                                     "instrument=%s follower_fill=%s master_fill=%s stop_price=%s "
-                                    "order_name=%s native_reason=%s net_qty=%s (#2122)",
+                                    "order_name=%s native_reason=%s entry_qty=%s "
+                                    "protected_qty=%s (#2122)",
                                     strategy.id, master_account, follower_account, instrument,
                                     fill.get("price"), master_fill, rejected.get("stop_price"),
                                     rejected.get("order_name"), rejected.get("native_reason"),
-                                    state.get("follower_net_qty"),
+                                    state.get("follower_entry_qty"), state.get("protected_qty"),
                                 )
                             await self._attempt_copy_follower_alert(
                                 strategy, naked, subject, waited_s, SEVERITY_CRITICAL,
@@ -8990,7 +8985,7 @@ class StrategyExecutor:
                                     stop_price=rejected.get("stop_price"),
                                     reason=rejected.get("native_reason"),
                                     order_name=rejected.get("order_name"), tick_size=tick_size,
-                                    open_qty=state.get("follower_net_qty"),
+                                    open_qty=state.get("follower_entry_qty"),
                                     protected_qty=state.get("protected_qty"),
                                 ),
                             )
@@ -9179,8 +9174,9 @@ class StrategyExecutor:
         """#2122: one bounded read of the follower's post-entry evidence.
 
         Returns ``{"follower_fill", "rejected_stop", "master_position"}`` (each a
-        dict or None) plus ``follower_net_qty`` / ``follower_closed`` (net <= 0) / ``protective_stop_working``
-        booleans, read only when a rejected stop exists. Instrument identity is the #898 collision-safe ROOT
+        dict or None) plus ``follower_entry_qty`` / ``protected_qty`` /
+        ``protective_stop_working`` (stops cover the whole entry), read only
+        when a rejected stop exists. Instrument identity is the #898 collision-safe ROOT
         (``split_part`` first-token equality — NG never matches NGX), account
         match is case-insensitive, and every nt_* read is forward-only from the
         pre-send clock, so a Rithmic reconnect replaying an OLD execution cannot
@@ -9238,11 +9234,18 @@ class StrategyExecutor:
             }).fetchone()
             exposure_row = None
             if reject_row is not None:
-                # CURRENT exposure/protection (no upper time bound). Net follower
-                # exposure from the entry fill onward = entry-side qty minus
-                # closing-side qty; only net <= 0 counts as flat (a partial
-                # exit leaves the rest naked). Executions are de-duplicated by
-                # execution_id so a Rithmic reconnect replay cannot double-count.
+                # NO "follower is flat" suppression: execution sums are
+                # incomplete history (truncated lookback, missing/late rows) and
+                # can never PROVE flat, and there is no cheap authoritative
+                # follower position read (CrossTrade REST positions are
+                # rate-budgeted and can lag to a false flat, #1854). A rare false
+                # page after a fast manual flatten is acceptable; a missed naked
+                # page is not. Only working-stop cover suppresses.
+                #
+                # entry_qty = the copied entry's follower fill quantity: entry-
+                # side executions on this root in the forward window,
+                # de-duplicated by execution_id (Rithmic replay). Over-counting
+                # only demands more cover, i.e. fails toward paging.
                 #
                 # protected_qty = remaining quantity of LIVE protective stops,
                 # scoped to THIS lifecycle (events at/after the pre-send clock —
@@ -9254,19 +9257,20 @@ class StrategyExecutor:
                 # live event minus its own fills in nt_executions (same order_id
                 # namespace, de-duplicated). nt_order_events carries no filled
                 # qty, so a NULL quantity counts as 0: unknown never protects.
-                #
-                # Pre-existing exposure: the follower may already have held this
-                # root before the copied entry, so the window sum alone cannot
-                # prove flat. ``baseline_qty`` is the signed net of the follower's
-                # executions on this root in the bounded lookback before its
-                # entry fill (``_COPY_FOLLOWER_BASELINE_LOOKBACK_S``); the total
-                # (baseline + window) is what decides flat/covered. Any residue
-                # in the baseline (including a missing historical exit row)
-                # therefore pages rather than suppresses.
                 exposure_row = db.execute(text("""
                     SELECT
-                      n.window_qty AS follower_window_qty,
-                      n.baseline_qty AS follower_baseline_qty,
+                      (SELECT COALESCE(SUM(x.quantity), 0)
+                         FROM (
+                           SELECT DISTINCT ON (COALESCE(execution_id, 'id:' || id::text))
+                                  quantity
+                             FROM nt_executions
+                            WHERE LOWER(account) = LOWER(:account)
+                              AND split_part(instrument, ' ', 1) = :root
+                              AND side = :entry_side
+                              AND nt_time >= :since_ts AND nt_time <= :end_t
+                            ORDER BY COALESCE(execution_id, 'id:' || id::text)
+                         ) x
+                      ) AS follower_entry_qty,
                       (SELECT COALESCE(SUM(GREATEST(
                                 COALESCE(l.qty, 0) - COALESCE(f.filled, 0), 0)), 0)
                          FROM (
@@ -9301,32 +9305,9 @@ class StrategyExecutor:
                              ) fx
                          ) f ON TRUE
                       ) AS protected_qty
-                    FROM (
-                      SELECT
-                        COALESCE(SUM(x.signed_qty) FILTER (WHERE x.in_window), 0) AS window_qty,
-                        COALESCE(SUM(x.signed_qty) FILTER (WHERE NOT x.in_window), 0) AS baseline_qty
-                        FROM (
-                          SELECT DISTINCT ON (COALESCE(execution_id, 'id:' || id::text))
-                                 CASE WHEN side = :entry_side THEN quantity ELSE -quantity END
-                                   AS signed_qty,
-                                 (nt_time >= :fill_time
-                                  AND NOT (side = :close_side AND nt_time = :fill_time)) AS in_window
-                            FROM nt_executions
-                           WHERE LOWER(account) = LOWER(:account)
-                             AND split_part(instrument, ' ', 1) = :root
-                             AND side IN (:entry_side, :close_side)
-                             AND nt_time >= :baseline_from
-                           ORDER BY COALESCE(execution_id, 'id:' || id::text)
-                        ) x
-                    ) n
                 """), {
                     "account": follower_account, "root": root, "action": action,
-                    "entry_side": side,
-                    "close_side": "Short" if action == "Buy" else "Long",
-                    "fill_time": fill_row.nt_time, "since_ts": since_aware,
-                    "baseline_from": fill_row.nt_time - timedelta(
-                        seconds=_COPY_FOLLOWER_BASELINE_LOOKBACK_S,
-                    ),
+                    "entry_side": side, "since_ts": since_aware, "end_t": end_t,
                     "live_states": list(_COPY_FOLLOWER_STOP_LIVE_STATES),
                     "not_protecting": list(_COPY_FOLLOWER_STOP_NOT_PROTECTING_STATES),
                 }).fetchone()
@@ -9341,10 +9322,10 @@ class StrategyExecutor:
                  ORDER BY id DESC
                  LIMIT 1
             """), {"sid": strategy_id, "since_naive": since_naive}).fetchone()
-        window_qty = getattr(exposure_row, "follower_window_qty", None) if exposure_row else None
-        baseline_qty = getattr(exposure_row, "follower_baseline_qty", None) if exposure_row else None
-        net_qty = (
-            int(window_qty) + int(baseline_qty or 0) if window_qty is not None else None
+        entry_qty = (
+            int(exposure_row.follower_entry_qty)
+            if exposure_row is not None and exposure_row.follower_entry_qty is not None
+            else None
         )
         protected_qty = (
             int(exposure_row.protected_qty)
@@ -9352,15 +9333,12 @@ class StrategyExecutor:
             else 0
         )
         return {
-            # Total = pre-entry baseline + this entry's window; flat only if <= 0.
-            "follower_net_qty": net_qty,
-            "follower_baseline_qty": int(baseline_qty) if baseline_qty is not None else None,
-            "follower_closed": net_qty is not None and net_qty <= 0,
+            "follower_entry_qty": entry_qty,
             "protected_qty": protected_qty,
-            # Fully protected only when live stops cover EVERY open contract;
-            # an unknown net never counts as protected (fail toward paging).
+            # Covered only when live stops cover the WHOLE copied entry; an
+            # unknown entry qty never counts as covered (fail toward paging).
             "protective_stop_working": (
-                net_qty is not None and net_qty > 0 and protected_qty >= net_qty
+                entry_qty is not None and entry_qty > 0 and protected_qty >= entry_qty
             ),
             "follower_fill": {
                 "price": float(fill_row.price) if fill_row.price is not None else None,
