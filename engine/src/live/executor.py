@@ -366,6 +366,33 @@ def _dll_seat_has_limit(strategy) -> bool:
     )
 
 
+def _dll_persisted_effective_mark(pos, point_value) -> Optional[float]:
+    """#2151: the persisted ``unrealized_pnl`` when it is a stale EFFECTIVE mark.
+
+    A normal mark write stores ``unrealized_pnl`` exactly as recomputed from the
+    stored ``current_price`` (price-loop formula: #461 ``entry_v0_mark`` frame
+    when > 0, else ``avg_entry_price``; × qty × point_value; 2dp). The stale
+    effective write keeps ``current_price`` at the IBKR close but stores a LOWER
+    ``unrealized_pnl``. So a row whose P&L is more than 0.01 below its own
+    recompute is an effective mark; a consistent row (or one that cannot be
+    recomputed) returns None. No schema change needed.
+    """
+    try:
+        persisted = float(pos.unrealized_pnl)
+        price = float(pos.current_price)
+        entry_v0 = getattr(pos, "entry_v0_mark", None)
+        if entry_v0 is not None and float(entry_v0) > 0:
+            entry = float(entry_v0)
+        else:
+            entry = float(pos.avg_entry_price)
+        recomputed = round((price - entry) * pos.quantity * float(point_value), 2)
+    except (TypeError, ValueError, AttributeError):
+        return None
+    if not (math.isfinite(persisted) and math.isfinite(recomputed)):
+        return None
+    return persisted if persisted < recomputed - 0.01 else None
+
+
 def _dll_parse_utc(value) -> Optional[datetime]:
     """Aware-UTC datetime from a datetime/ISO string; None when unparseable."""
     if isinstance(value, datetime):
@@ -15918,9 +15945,10 @@ class StrategyExecutor:
         to the persisted IBKR-only mark cannot lift it. Only a FRESH IBKR bar
         (cleared in the price loop) or the position closing (pruned) resets it.
         With no in-memory entry (first stale tick, or after a restart) the
-        ratchet is seeded from the persisted ``pos.unrealized_pnl``, which holds
-        the last fresh-bar mark or a previously persisted effective mark — so a
-        restart cannot improve the mark either. Never raises.
+        ratchet is seeded from the persisted ``pos.unrealized_pnl`` ONLY when it
+        is a persisted effective stale mark (``_dll_persisted_effective_mark``):
+        an old normal fresh-bar mark is history, not evidence, and must not
+        override the current IBKR/NT value. Never raises.
         """
         ratchet = self._dll_attr("_dll_mark_effective", dict)
         for strategy, pos, value in entries:
@@ -15928,12 +15956,7 @@ class StrategyExecutor:
                 current = nt_applied.get(pos.id, value)
                 prior = ratchet.get(pos.id)
                 if prior is None:
-                    try:
-                        persisted = float(pos.unrealized_pnl)
-                    except (TypeError, ValueError):
-                        persisted = None
-                    if persisted is not None and math.isfinite(persisted):
-                        prior = persisted
+                    prior = _dll_persisted_effective_mark(pos, strategy.point_value)
                 if prior is not None and prior < current:
                     strategy.unrealized_pnl += prior - current
                     current = prior
@@ -21901,24 +21924,52 @@ class StrategyExecutor:
     def _persist_dll_effective_marks(self, writes: list) -> None:
         """#2151: thread-bound persist of LOWER stale effective marks.
 
-        Writes ``unrealized_pnl`` only (``current_price`` stays the last IBKR
-        close) so a restart re-hydrates the ratchet from the worse value. Same
-        ``closed_at IS NULL`` guard as ``_batch_update_position_marks``.
+        Writes ``unrealized_pnl`` (``current_price`` stays the IBKR close; set
+        only if it was NULL) so a restart re-hydrates the ratchet from the worse
+        value — the row becomes self-inconsistent, which is how hydration tells
+        an effective mark from a normal one.
+
+        Race-safe against a newer fresh mark (an earlier pass's worker can still
+        be running after its task was cancelled):
+          * generation — each tuple carries the position's mark generation at
+            submit; a fresh mark bumps it, and the write is skipped if it moved;
+          * compare-and-set — the UPDATE only applies when the row still holds
+            exactly the values this pass read and the new value is lower.
+        Skips are logged at debug; failures propagate to the caller's guard.
         """
         from sqlalchemy import text
 
         if not writes:
             return
+        gens = self.__dict__.get("_dll_mark_generation") or {}
         with get_db_bounded() as db:
-            for pos_id, unrealized_pnl in writes:
-                db.execute(
+            for pos_id, new_upnl, read_cp, read_upnl, set_cp, gen in writes:
+                if gens.get(pos_id, 0) != gen:
+                    log.debug(
+                        "dll_mark_effective_persist_skipped: position_id=%s reason=generation",
+                        pos_id,
+                    )
+                    continue
+                result = db.execute(
                     text("""
                         UPDATE live_positions
-                        SET unrealized_pnl = :upnl
+                        SET unrealized_pnl = :upnl,
+                            current_price = COALESCE(current_price, :set_cp)
                         WHERE id = :id AND closed_at IS NULL
+                          AND current_price IS NOT DISTINCT FROM :read_cp
+                          AND unrealized_pnl IS NOT DISTINCT FROM :read_upnl
+                          AND (unrealized_pnl IS NULL OR unrealized_pnl > :upnl)
                     """),
-                    {"id": pos_id, "upnl": unrealized_pnl},
+                    {
+                        "id": pos_id, "upnl": new_upnl, "set_cp": set_cp,
+                        "read_cp": read_cp, "read_upnl": read_upnl,
+                    },
                 )
+                if getattr(result, "rowcount", 1) != 1:
+                    log.debug(
+                        "dll_mark_effective_persist_skipped: position_id=%s reason=cas",
+                        pos_id,
+                    )
 
     def _batch_update_position_marks(self, marks: list) -> list:
         """Thread-bound batched mark UPDATE in ONE get_db_bounded session (#1694).
@@ -21968,7 +22019,7 @@ class StrategyExecutor:
         _open_now = {p.id for p in open_positions or []}
         for _name in (
             "_dll_mark_stale_positions", "_dll_mark_stale_last_log", "_dll_nt_worse_last_log",
-            "_dll_mark_effective",
+            "_dll_mark_effective", "_dll_mark_generation",
         ):
             _m = self.__dict__.get(_name)
             if _m:
@@ -21985,6 +22036,8 @@ class StrategyExecutor:
         _stale_nt_candidates: list[tuple] = []
         _ratchet_entries: list[tuple] = []
         _ratchet = self._dll_attr("_dll_mark_effective", dict)
+        _mark_gen = self._dll_attr("_dll_mark_generation", dict)
+        _stale_close: dict = {}  # pos_id -> stale IBKR close (for a NULL current_price)
 
         pending_marks: list[tuple] = []
         for pos in open_positions:
@@ -22028,6 +22081,8 @@ class StrategyExecutor:
                     elif _mark_age is not None and _mark_age <= _mark_max_age_s:
                         _mark_fresh = True
                         _ratchet.pop(pos.id, None)  # fresh evidence resets the ratchet
+                        # Invalidate any in-flight stale effective write.
+                        _mark_gen[pos.id] = _mark_gen.get(pos.id, 0) + 1
                         self._note_dll_mark_fresh(strategy, pos, _mark_age)
             # Ratchet while stale, and keep holding an existing ratchet until a
             # fresh bar (market closed / check failure are not fresh evidence).
@@ -22086,6 +22141,7 @@ class StrategyExecutor:
                 _stale_nt_candidates.append((strategy, pos, rounded_pnl))
             if _hold_ratchet:
                 _ratchet_entries.append((strategy, pos, rounded_pnl))
+                _stale_close[pos.id] = current_price
 
             # #472: tripwire — a material-basis (.v.0-offset, e.g. gold) position
             # that survived a session boundary breaks the #461 constant-basis
@@ -22166,7 +22222,10 @@ class StrategyExecutor:
                     if _eff is not None and (
                         _db is None or not math.isfinite(_db) or _eff < _db - 0.005
                     ):
-                        _effective_writes.append((_p.id, round(_eff, 2)))
+                        _effective_writes.append((
+                            _p.id, round(_eff, 2), _p.current_price, _p.unrealized_pnl,
+                            _stale_close.get(_p.id), _mark_gen.get(_p.id, 0),
+                        ))
                 except Exception:  # noqa: BLE001 — persistence is best-effort
                     continue
             if _effective_writes:
@@ -22187,6 +22246,7 @@ class StrategyExecutor:
             else:
                 for pos_id, bar_ts in updated:
                     self._last_position_mark_bar_ts[pos_id] = bar_ts
+                    _mark_gen[pos_id] = _mark_gen.get(pos_id, 0) + 1  # #2151
 
         # #472: bound the basis-drift throttle map to currently-open positions so
         # it cannot grow unbounded over the long-lived executor process (a closed

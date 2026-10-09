@@ -52,11 +52,12 @@ def _ng(**kw):
     return _strategy(**base)
 
 
-def _pos(pid=1, sid=1315, qty=1, entry=3.300, v0=3.280, contract="NG 11-26", upnl=None):
+def _pos(pid=1, sid=1315, qty=1, entry=3.300, v0=3.280, contract="NG 11-26", upnl=None,
+         cprice=None):
     return SimpleNamespace(
         id=pid, live_strategy_id=sid, quantity=qty, avg_entry_price=entry,
         contract_symbol=contract, entry_v0_mark=v0, opened_at=None,
-        current_price=None, unrealized_pnl=upnl,
+        current_price=cprice, unrealized_pnl=upnl,
     )
 
 
@@ -603,7 +604,7 @@ def test_ratchet_not_applied_to_non_dll_seat(monkeypatch):
 
 def test_effective_mark_persisted_only_when_lower(monkeypatch):
     s = _ng()
-    pos = _pos(upnl=-300.0)  # DB holds the last fresh IBKR mark
+    pos = _pos(upnl=-300.0, cprice=3.250)  # DB holds the last fresh IBKR mark
     ex = _executor([s], [pos], _bars(STALE_TS, 3.250),
                    nt_rows=[_nt_row(bid=3.240)], monkeypatch=monkeypatch)
     _capture_fires(monkeypatch)
@@ -611,11 +612,12 @@ def test_effective_mark_persisted_only_when_lower(monkeypatch):
     assert ex.effective_writes == []  # effective == persisted: no write
     ex._dll_nt_mark_future.result(timeout=5)
     _tick(ex)  # NT-worse -600 applies
-    assert ex.effective_writes == [(1, -600.0)]
+    # (pos_id, new, read current_price, read unrealized, close-if-NULL, generation)
+    assert ex.effective_writes == [(1, -600.0, 3.250, -300.0, 3.250, 0)]
     pos.unrealized_pnl = -600.0  # the write landed; next SELECT sees it
     _tick(ex)
     _tick(ex)
-    assert ex.effective_writes == [(1, -600.0)]  # no write storm
+    assert len(ex.effective_writes) == 1  # no write storm
     assert ex.persisted == []  # the stale IBKR mark is never persisted
 
 
@@ -631,7 +633,9 @@ def test_restart_empty_bars_expired_nt_keeps_persisted_worse_mark(monkeypatch):
 
 def test_restart_stale_bar_expired_nt_keeps_persisted_worse_mark(monkeypatch):
     s = _ng(daily_pnl=-100.0)
-    ex = _executor([s], [_pos(upnl=-450.0)], _bars(STALE_TS, 3.250),
+    # Persisted EFFECTIVE mark: current_price is the IBKR close (recompute -300)
+    # but unrealized_pnl is lower — the self-inconsistency marks it as effective.
+    ex = _executor([s], [_pos(upnl=-450.0, cprice=3.250)], _bars(STALE_TS, 3.250),
                    monkeypatch=monkeypatch)
     _capture_fires(monkeypatch)
     _tick_with_nt(ex)
@@ -682,3 +686,145 @@ def test_valid_nt_quote_with_snapshot_ok_true_still_used(monkeypatch):
     _capture_fires(monkeypatch)
     _tick_with_nt(ex)
     assert math.isclose(s.unrealized_pnl, -600.0)
+
+
+# ---- hydration only from effective marks + race-safe persistence (round 3) ----
+
+def test_old_normal_mark_not_seeded_no_false_flatten(monkeypatch):
+    """Sol probe: an old CONSISTENT normal mark (-600 at 3.220) must not override
+    the current stale IBKR -100 / fresh exact-contract NT -100."""
+    s = _ng(daily_pnl=0.0)
+    ex = _executor([s], [_pos(upnl=-600.0, cprice=3.220)], _bars(STALE_TS, 3.270),
+                   monkeypatch=monkeypatch)
+    _capture_fires(monkeypatch)
+    ex._dll_nt_marks = lambda *a: {"NG 11-26": (3.290, 3.292)}
+    _tick(ex)
+    assert math.isclose(s.unrealized_pnl, -100.0)
+    asyncio.run(ex._run_protective_dll_flatten())
+    assert ex.flatten_calls == []
+
+
+def test_unrecomputable_mark_not_seeded(monkeypatch):
+    s = _ng()
+    ex = _executor([s], [_pos(upnl=-600.0, cprice=None)], _bars(STALE_TS, 3.270),
+                   monkeypatch=monkeypatch)
+    _capture_fires(monkeypatch)
+    _tick(ex)
+    assert math.isclose(s.unrealized_pnl, -100.0)
+
+
+def test_effective_mark_durable_across_restart(monkeypatch):
+    """Sol round-2 probe through the REAL persistence body: -450 effective is
+    written, a restarted executor re-hydrates it and the breach holds."""
+    from contextlib import contextmanager
+
+    s = _ng(daily_pnl=-100.0)
+    p = _pos(upnl=-100.0, cprice=3.270)  # consistent fresh mark (3.270-3.280)*1e4
+    ex = _executor([s], [p], _bars(STALE_TS, 3.270), monkeypatch=monkeypatch)
+    _capture_fires(monkeypatch)
+    ex._dll_nt_marks = lambda *a: {"NG 11-26": (3.255, 3.257)}
+
+    class _DB:
+        def execute(self, sql, params):
+            assert "IS NOT DISTINCT FROM :read_upnl" in str(sql)
+            if (p.current_price == params["read_cp"]
+                    and p.unrealized_pnl == params["read_upnl"]
+                    and p.unrealized_pnl > params["upnl"]):
+                p.unrealized_pnl = params["upnl"]
+                return SimpleNamespace(rowcount=1)
+            return SimpleNamespace(rowcount=0)
+
+    @contextmanager
+    def _fake_db(**_kw):
+        yield _DB()
+
+    monkeypatch.setattr(ex_mod, "get_db_bounded", _fake_db)
+    ex._persist_dll_effective_marks = (
+        ex_mod.StrategyExecutor._persist_dll_effective_marks.__get__(ex)
+    )
+    _tick(ex)
+    assert p.unrealized_pnl == -450.0  # (3.255-3.300)*1e4
+    assert p.current_price == 3.270
+
+    s2 = _ng(daily_pnl=-100.0)
+    restarted = _executor([s2], [p], _bars(STALE_TS, 3.270), monkeypatch=monkeypatch)
+    restarted._dll_nt_marks = lambda *a: {}
+    _tick(restarted)
+    assert math.isclose(s2.unrealized_pnl, -450.0)
+    assert ex_mod._unrealized_dll_breached(s2.daily_pnl, s2.unrealized_pnl, s2.daily_loss_limit)
+    assert restarted.persisted == []
+
+
+def _real_persist(ex, monkeypatch, row):
+    """Bind the real persistence body to a fake DB that enforces the CAS predicate."""
+    from contextlib import contextmanager
+
+    calls = []
+
+    class _DB:
+        def execute(self, sql, params):
+            calls.append(params)
+            ok = (
+                not row["closed"]
+                and row["cp"] == params["read_cp"]
+                and row["upnl"] == params["read_upnl"]
+                and (row["upnl"] is None or row["upnl"] > params["upnl"])
+            )
+            if ok:
+                row["upnl"] = params["upnl"]
+                if row["cp"] is None:
+                    row["cp"] = params["set_cp"]
+            return SimpleNamespace(rowcount=1 if ok else 0)
+
+    @contextmanager
+    def _fake_db(**_kw):
+        yield _DB()
+
+    monkeypatch.setattr(ex_mod, "get_db_bounded", _fake_db)
+    return ex_mod.StrategyExecutor._persist_dll_effective_marks.__get__(ex), calls
+
+
+def test_cas_rejects_when_row_changed(monkeypatch, caplog):
+    """Sol probe: a stale write submitted before a fresh +100 landed must not
+    clobber it (row no longer holds the values the stale pass read)."""
+    s = _ng()
+    ex = _executor([s], [], _bars(STALE_TS, 3.270), monkeypatch=monkeypatch)
+    row = {"cp": 3.270, "upnl": -100.0, "closed": False}
+    persist, calls = _real_persist(ex, monkeypatch, row)
+    stale_write = (1, -600.0, 3.270, -100.0, 3.270, 0)
+    row.update(cp=3.290, upnl=100.0)  # fresh mark persisted meanwhile
+    with caplog.at_level(logging.DEBUG, logger=ex_mod.log.name):
+        persist([stale_write])
+    assert row["upnl"] == 100.0
+    assert len(calls) == 1
+    assert _msgs(caplog, "dll_mark_effective_persist_skipped: position_id=1 reason=cas")
+
+
+def test_cas_applies_when_row_unchanged(monkeypatch):
+    s = _ng()
+    ex = _executor([s], [], _bars(STALE_TS, 3.270), monkeypatch=monkeypatch)
+    row = {"cp": None, "upnl": -100.0, "closed": False}
+    persist, _ = _real_persist(ex, monkeypatch, row)
+    persist([(1, -600.0, None, -100.0, 3.270, 0)])
+    assert row == {"cp": 3.270, "upnl": -600.0, "closed": False}
+
+
+def test_generation_skip_after_fresh_mark(monkeypatch, caplog):
+    """A fresh bar bumps the generation; a stale write captured before it is
+    skipped before any SQL runs."""
+    s = _ng()
+    p = _pos(upnl=-100.0, cprice=3.270)
+    ex = _executor([s], [p], _bars(STALE_TS, 3.270), monkeypatch=monkeypatch)
+    _capture_fires(monkeypatch)
+    row = {"cp": 3.270, "upnl": -100.0, "closed": False}
+    persist, calls = _real_persist(ex, monkeypatch, row)
+    stale_write = (1, -600.0, 3.270, -100.0, 3.270, ex.__dict__.get(
+        "_dll_mark_generation", {}).get(1, 0))
+    ex.md_feed.df = _bars(FRESH_TS, 3.290)
+    _tick(ex)  # fresh mark -> generation bump
+    assert ex._dll_mark_generation[1] >= 1
+    with caplog.at_level(logging.DEBUG, logger=ex_mod.log.name):
+        persist([stale_write])
+    assert calls == []
+    assert row["upnl"] == -100.0
+    assert _msgs(caplog, "dll_mark_effective_persist_skipped: position_id=1 reason=generation")
