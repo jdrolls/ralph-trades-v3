@@ -239,3 +239,59 @@ async def test_oco_over_fill_observed_reversed_is_paged_and_never_a_strategy_exi
     strategy_diffs, technical_diffs = H.split_diffs(diffs, result)
     assert strategy_diffs == [], strategy_diffs[:6]
     assert any(f"entry_bar={target.entry_bar}" in d for d in technical_diffs)
+
+
+# ---------------------------------------------------------------------------
+# 4. Entry / bracket order mechanics
+# ---------------------------------------------------------------------------
+
+LIMIT_AB = {"RALPH_CROSSTRADE_LIMIT_FORMAT_SEATS": "1901"}   # #750 per-seat A/B override
+
+
+def _mismatch_names(diffs):
+    return {d.split(" ")[3].rstrip(":") for d in diffs if d.startswith("MISMATCH")}
+
+
+@pytest.mark.asyncio
+async def test_replay_compares_the_order_types_the_webhook_builder_emits(monkeypatch):
+    fill_model = H.declared_fill_model("NQ")
+    declared = H.declared_order_mechanics(fill_model)
+    assert declared == {"entry": "market", "stop": "stop", "target": "limit"}
+    bt, result, diffs = await replay(_mr_case(), monkeypatch)
+    assert diffs == [], diffs[:6]
+    by_seq = {o.seq: o for o in result.orders}
+    places = [o for o in result.orders if o.command == "place"]
+    assert places and {o.raw["order_type"] for o in places} == {"market"}       # atomic place_bracket
+    assert all("limit_price" not in o.raw and o.tp_ticks and o.sl_ticks for o in places)
+    for t in result.trades:
+        assert (t.order_type, t.limit_price, t.sl_order_type, t.tp_order_type) == ("market", None, "stop", "limit")
+    # The comparison reads the live fields: a different emitted type is a diff.
+    import dataclasses
+
+    mutated = [dataclasses.replace(result.trades[0], order_type="limit", limit_price=1.0,
+                                   sl_order_type="stop_limit")] + result.trades[1:]
+    cfg = H.instrument_config("NQ")
+    md = H.diff_trades(bt, mutated, tp_ticks=80, sl_ticks=60, bt_tick_size=cfg["tick_size"], expected_qty=1,
+                       expected_contract_prefix="NQ", order_mechanics=declared)
+    assert _mismatch_names(md) == {"order_type", "limit_price", "sl_order_type"}, md
+    assert by_seq  # orders were captured at the broker boundary
+
+
+@pytest.mark.asyncio
+async def test_marketable_limit_ab_entry_is_detected_as_an_order_type_difference(monkeypatch):
+    """The dormant #750 marketable-limit format, enabled by its settings override,
+    must surface as an order-type difference against the declared MARKET entry."""
+    bt, result, diffs = await replay(_mr_case(settings_env=LIMIT_AB), monkeypatch)
+    places = [o for o in result.orders if o.command == "place"]
+    assert places and {o.order_type for o in places} == {"limit"}
+    tick = 0.25
+    for t in result.trades:
+        assert t.order_type == "limit" and t.limit_price is not None
+        # place_limit_bracket: reference (signal close) ± 4 buffer ticks, through the market.
+        assert t.limit_price == t.entry_price + (4 * tick if t.side == "Long" else -4 * tick)
+    # On this tape every limit is marketable at the next open, so ONLY the order
+    # mechanics differ — but they do, on every matched trade.
+    assert diffs, "the comparison must detect the limit entry"
+    assert _mismatch_names(diffs) == {"order_type", "limit_price"}, diffs[:6]
+    assert not [d for d in diffs if not d.startswith("MISMATCH")]
+    assert len([d for d in diffs if " order_type:" in d]) == len(result.trades)

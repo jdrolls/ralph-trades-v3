@@ -117,3 +117,14 @@ async def test_D8_oco_over_fill_reversal_adopted_without_containment(monkeypatch
         f"runtime current_position={runtime} contradicts open ledger quantity={ledger} "
         f"and the seat is not quarantined (broker net={live.broker.position and live.broker.position.side})"
     )
+
+
+@pytest.mark.asyncio
+async def test_D7_marketable_limit_entry_differs_from_declared_market_entry(monkeypatch):
+    params = dict(MR_1M)
+    case = Case("D7", "mr", "NQ.v.0", params, week_bars(), warmup_bars=900,
+                session_start=NY_EXT[0], session_end=NY_EXT[1],
+                settings_env={"RALPH_CROSSTRADE_LIMIT_FORMAT_SEATS": "1901"})
+    _bt, result, diffs = await replay(case, monkeypatch)
+    assert {o.order_type for o in result.orders if o.command == "place"} == {"limit"}
+    assert diffs == [], _fmt(diffs)

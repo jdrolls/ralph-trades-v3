@@ -4,14 +4,11 @@ Healthy execution must match the declared backtest model; genuine broker
 rejections / partial fills must surface as TECHNICAL state (visible in the diff
 and the broker/recorder evidence), never be counted as matched strategy trades.
 
-Documented gaps (not faked here):
-  * Late acknowledgements and sibling (TP/SL OCO) fills arrive through the NT
-    ``nt_order_events``/``nt_executions`` feeds and ``_check_fills_crosstrade``;
-    the harness books fills directly, so ack latency and sibling-leg races
-    cannot be modeled honestly without those feeds.
-  * Copy-trade follower mismatch is owned by #1617 and is not replayed.
-  * The restart-with-unresolved-entry case (webhook sent, no fill evidence) is
-    the #2134 quarantine path; ``LiveReplay.restart`` refuses to model it.
+Broker-state adverse paths (late acknowledgements, never-acknowledged entries,
+sibling/OCO over-fills, restart with an unresolved entry, entry order types) are
+replayed through the REAL fill reconciler in ``test_broker_adverse_1901.py``
+(#1901 GAP-2). Remaining gap: copy-trade follower mismatch is owned by #1617 and
+is not replayed.
 """
 from __future__ import annotations
 

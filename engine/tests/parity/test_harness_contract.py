@@ -136,3 +136,48 @@ def test_real_ib_async_is_not_shadowed_when_installed():
         assert getattr(sys.modules["ib_async"], "__parity_stub__", False)
     else:
         assert not getattr(sys.modules["ib_async"], "__parity_stub__", False)
+
+
+def test_real_reconcile_replay_follows_run_fill_check_order():
+    """real_reconcile replays call the fill check, then the 300 s reconcile, before
+    the strategy loop — pin that run() still does the same."""
+    from src.live.executor import StrategyExecutor
+    from tests.parity import harness
+
+    run_src = inspect.getsource(StrategyExecutor.run)
+    loop = run_src.find("while self.running:")
+    assert loop != -1
+    _assert_in_order(run_src[loop:], [
+        "await self._check_fills()",
+        "_preclose_flatten_attempted = self._snapshot_session_flatten_candidates()",
+        "await self._reconcile_positions()",
+        "trade_signal = await self.generate_signal(strategy)",
+    ], "StrategyExecutor.run (fill/reconcile order)")
+    assert "await self._check_fills_crosstrade()" in inspect.getsource(StrategyExecutor._check_fills)
+    _assert_in_order(inspect.getsource(harness.LiveReplay._real_fill_pass), [
+        "await self.ex._check_fills_crosstrade()",
+        "await self.ex._reconcile_positions()",
+    ], "harness.LiveReplay._real_fill_pass")
+
+
+# Production decision logic the real_reconcile replay must run UNSTUBBED. Only
+# NT-feed/broker seams and receipt/page writers may be replaced (see
+# harness._install_real_reconcile_seams).
+REAL_RECONCILE_UNSTUBBED = (
+    "_check_fills_crosstrade", "_quarantine_unconfirmed_entry", "_clear_orphan_state",
+    "_quarantine_orphan", "_reconcile_positions", "_create_position", "_preflight_ct_entry_booking",
+    "_pending_entry_open_position_match", "_resolve_entry_fill_price", "_lookup_broker_fill_time",
+    "_try_nt_entry_only_recovery", "_try_nt_execution_recovery", "_close_position",
+)
+
+
+def test_real_reconcile_seams_do_not_stub_decision_logic(monkeypatch):
+    from tests.parity import harness as H
+
+    store = H.SeatStore(seat_id=1901, strategy_type="mr", instrument_id="NQ.v.0", params={})
+    clock = H.ReplayClock(__import__("pandas").Timestamp("2026-10-06 12:00"))
+    broker = H.FakeNinjaTrader(tick_size=0.25, fill_model=H.declared_fill_model("NQ"), clock=clock)
+    ex = H.build_executor(monkeypatch, store=store, feed=H.FakeFeed({}), broker=broker,
+                          recorder=H.LiveRecorder(), real_reconcile=True)
+    stubbed = sorted(n for n in REAL_RECONCILE_UNSTUBBED if n in ex.__dict__)
+    assert stubbed == [], f"real_reconcile replay stubs production decision logic: {stubbed}"
