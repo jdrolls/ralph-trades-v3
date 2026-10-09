@@ -616,6 +616,51 @@ def test_sol_probe_faithful_setting_annotation_bool_to_str_trips_guard(tmp_path)
                for p in problems)
 
 
+def _prepend(path: Path, prefix: bytes) -> None:
+    path.write_bytes(prefix + path.read_bytes())
+
+
+def test_sol_probe_unicode_escape_coding_cookie_fails_check(tmp_path):
+    """Sol round 6: a PEP 263 cookie changes how Python decodes the file; read_text() ignored it."""
+    manifest = _copy_repo_subset(tmp_path)
+    _prepend(tmp_path / "engine/src/live/executor.py", b"# coding: unicode_escape\n")
+    problems = guard.check(tmp_path, manifest)
+    assert [(p["code"], p["symbols"]) for p in problems] == [
+        ("unsupported_source_encoding", ["engine/src/live/executor.py"])]
+    assert "unicode_escape" in problems[0]["message"] or "unicode-escape" in problems[0]["message"]
+    with pytest.raises(guard.GuardError, match="executor.py"):
+        guard.record(tmp_path, manifest, acknowledge_nonsemantic="should be refused")
+
+
+@pytest.mark.parametrize("prefix, label", [
+    (b"\xef\xbb\xbf", "bom"),
+    (b"# -*- coding: latin-1 -*-\n", "latin-1 cookie"),
+    (b"\xef\xbb\xbf# coding: latin-1\n", "bom + conflicting cookie"),
+])
+def test_non_utf8_sources_fail_with_unsupported_source_encoding(tmp_path, prefix, label):
+    manifest = _copy_repo_subset(tmp_path)
+    _prepend(tmp_path / "engine/src/crosstrade/client.py", prefix)
+    problems = guard.check(tmp_path, manifest)
+    assert [(p["code"], p["symbols"]) for p in problems] == [
+        ("unsupported_source_encoding", ["engine/src/crosstrade/client.py"])], label
+
+
+def test_explicit_utf8_cookie_is_allowed_and_is_a_comment_change(tmp_path):
+    manifest = _copy_repo_subset(tmp_path)
+    _prepend(tmp_path / "engine/src/live/session.py", b"# -*- coding: utf-8 -*-\n")
+    assert guard.check(tmp_path, manifest) == []
+
+
+def test_parse_uses_python_encoding_detection_and_hash_includes_encoding():
+    src = b"X = '\\u00e9'\n"
+    latin = b"# coding: latin-1\n" + src
+    assert guard.source_encoding(src) == "utf-8"
+    assert guard.source_encoding(latin) == "iso-8859-1"
+    assert guard.module_hash_from_source(src) != guard.module_hash_from_source(latin)
+    assert guard.source_encoding_problem(src) is None
+    assert "iso-8859-1" in guard.source_encoding_problem(latin)
+
+
 def test_waiver_with_order_effect_is_rejected(tmp_path):
     (tmp_path / "scripts").mkdir()
     (tmp_path / "pkg").mkdir()
