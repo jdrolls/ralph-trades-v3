@@ -537,7 +537,7 @@ On the two commits specifically checked:
 - **#2022 (`0e53676c`)** changed `_send_order_now`. It removed the Apex intraday dispatch veto and added a DLL dispatch recheck. It also changed `load_strategies`, but only in SQL comments inside the seat query. Because string literals are hashed verbatim, the guard would have required `--acknowledge-nonsemantic` for that change.
 - **#2151 (`1f5a5a02`)** changed `_send_order_now` by adding the stale-mark gate.
 
-Both are **entry-admission** changes. Neither changes order type, quantity, brackets, timing or contract. On their own, they should not have required a bump to `executor_order_translation`.
+Both are **entry-admission** changes. Neither changes order type, quantity, brackets, timing or contract, but they do change *which* orders are sent. Under the current mapping, entry-admission gates belong to `executor_order_translation`, so a semantic change of this kind requires a bump to that component under the workflow above. These two predate the manifest and are absorbed by recording it at `1f5a5a02` as the v1 baseline.
 
 The manifest is recorded at `1f5a5a02`, which declares current code to be the v1 semantics. Whether to bump `instrument_roll_mapping` (and `execution_verify_reconstruction`) is an owner call:
 
