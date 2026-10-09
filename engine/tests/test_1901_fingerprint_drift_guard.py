@@ -400,8 +400,7 @@ def test_sol_probe_october_gold_roll_month_trips_guard(tmp_path):
     _mutate(tmp_path / "engine/src/crosstrade/trading.py",
             "_BIMONTHLY_MONTHS = {2, 4, 6, 8, 12}", "_BIMONTHLY_MONTHS = {2, 4, 6, 8, 10, 12}")
     problems = guard.check(tmp_path, manifest)
-    assert [(p["code"], p["component"]) for p in problems] == [
-        ("semantic_change_without_bump", "instrument_contract_mapping_roll")]
+    fn_problem = _assert_trips(problems, "instrument_contract_mapping_roll")
 
 
 def test_sol_probe_session_no_new_entries_default_trips_guard(tmp_path):
@@ -409,7 +408,7 @@ def test_sol_probe_session_no_new_entries_default_trips_guard(tmp_path):
     _mutate(tmp_path / "engine/src/live/session.py",
             "no_new_entries_minutes: int = 5", "no_new_entries_minutes: int = 30")
     problems = guard.check(tmp_path, manifest)
-    assert [(p["code"], p["component"]) for p in problems] == [("semantic_change_without_bump", "timing_session")]
+    fn_problem = _assert_trips(problems, "timing_session")
 
 
 def test_sol_probe_walrus_in_send_order_now_log_trips_guard(tmp_path):
@@ -420,8 +419,7 @@ def test_sol_probe_walrus_in_send_order_now_log_trips_guard(tmp_path):
     assert text.count(anchor) == 1
     executor.write_text(text.replace(anchor, "strategy.id, instrument, action, (quantity := quantity * 2), tp_ticks, sl_ticks,"))
     problems = guard.check(tmp_path, manifest)
-    assert [(p["code"], p["component"]) for p in problems] == [
-        ("semantic_change_without_bump", "executor_order_translation")]
+    fn_problem = _assert_trips(problems, "executor_order_translation")
 
 
 def test_sol_probe_order_format_default_trips_guard(tmp_path):
@@ -430,8 +428,7 @@ def test_sol_probe_order_format_default_trips_guard(tmp_path):
             'ralph_crosstrade_order_format: str = Field(default="atomic")',
             'ralph_crosstrade_order_format: str = Field(default="limit")')
     problems = guard.check(tmp_path, manifest)
-    assert [(p["code"], p["component"]) for p in problems] == [
-        ("semantic_change_without_bump", "executor_order_translation")]
+    fn_problem = _assert_trips(problems, "executor_order_translation")
 
 
 def test_sol_probe_transient_retry_guard_callee_trips_guard(tmp_path):
@@ -441,9 +438,8 @@ def test_sol_probe_transient_retry_guard_callee_trips_guard(tmp_path):
             "return abs(fresh - original) <= (stop_ticks / 2.0) * tick",
             "return abs(fresh - original) <= (stop_ticks * 2.0) * tick")
     problems = guard.check(tmp_path, manifest)
-    assert [(p["code"], p["component"]) for p in problems] == [
-        ("semantic_change_without_bump", "executor_order_translation")]
-    assert "engine/src/live/executor.py::_transient_retry_price_guard_ok" in problems[0]["symbols"]
+    fn_problem = _assert_trips(problems, "executor_order_translation")
+    assert "engine/src/live/executor.py::_transient_retry_price_guard_ok" in fn_problem["symbols"]
 
 
 def test_sol_probe_division_by_zero_in_send_order_now_log_trips_guard(tmp_path):
@@ -454,8 +450,15 @@ def test_sol_probe_division_by_zero_in_send_order_now_log_trips_guard(tmp_path):
     assert text.count(anchor) == 1
     executor.write_text(text.replace(anchor, "strategy.id, instrument, action, quantity / 0, tp_ticks, sl_ticks,"))
     problems = guard.check(tmp_path, manifest)
-    assert [(p["code"], p["component"]) for p in problems] == [
-        ("semantic_change_without_bump", "executor_order_translation")]
+    fn_problem = _assert_trips(problems, "executor_order_translation")
+
+
+def _assert_trips(problems, component):
+    """Function-level attribution to `component` AND the file-level backstop."""
+    pairs = [(p["code"], p["component"]) for p in problems]
+    assert ("semantic_change_without_bump", component) in pairs, pairs
+    assert "unacknowledged_module_change" in {p["code"] for p in problems}, pairs
+    return next(p for p in problems if p["code"] == "semantic_change_without_bump")
 
 
 def _single_problem(problems):
@@ -469,16 +472,16 @@ def test_sol_probe_emergency_flatten_returning_immediately_trips_guard(tmp_path)
             "        loop (~60s) to catch it as an orphan.\n        \"\"\"\n",
             "        loop (~60s) to catch it as an orphan.\n        \"\"\"\n        return\n")
     problems = guard.check(tmp_path, manifest)
-    assert _single_problem(problems) == [("semantic_change_without_bump", "executor_order_translation")]
-    assert "engine/src/live/executor.py::StrategyExecutor._sl_reject_emergency_flatten" in problems[0]["symbols"]
+    fn_problem = _assert_trips(problems, "executor_order_translation")
+    assert "engine/src/live/executor.py::StrategyExecutor._sl_reject_emergency_flatten" in fn_problem["symbols"]
 
 
 def test_sol_probe_faithful_bypass_flip_trips_guard(tmp_path):
     manifest = _copy_repo_subset(tmp_path)
     _mutate(tmp_path / "engine/src/live/executor.py", "if self.risk.backtest_faithful:", "if False:")
     problems = guard.check(tmp_path, manifest)
-    assert _single_problem(problems) == [("semantic_change_without_bump", "executor_order_translation")]
-    assert "engine/src/live/executor.py::StrategyExecutor._live_only_entry_block" in problems[0]["symbols"]
+    fn_problem = _assert_trips(problems, "executor_order_translation")
+    assert "engine/src/live/executor.py::StrategyExecutor._live_only_entry_block" in fn_problem["symbols"]
 
 
 def test_sol_probe_can_trade_dll_removal_trips_guard(tmp_path):
@@ -487,8 +490,101 @@ def test_sol_probe_can_trade_dll_removal_trips_guard(tmp_path):
             "if daily_loss_limit is not None and daily_loss_limit > 0 and daily_pnl <= -daily_loss_limit:",
             "if False:")
     problems = guard.check(tmp_path, manifest)
-    assert _single_problem(problems) == [("semantic_change_without_bump", "executor_order_translation")]
-    assert "engine/src/live/risk.py::RiskManager.can_trade" in problems[0]["symbols"]
+    fn_problem = _assert_trips(problems, "executor_order_translation")
+    assert "engine/src/live/risk.py::RiskManager.can_trade" in fn_problem["symbols"]
+
+
+# --- Sol round 4 + file-level backstop -------------------------------------
+
+def _codes_for(problems):
+    return {p["code"] for p in problems}
+
+
+def _probe(tmp_path, rel, old, new):
+    manifest = _copy_repo_subset(tmp_path)
+    _mutate(tmp_path / rel, old, new)
+    return guard.check(tmp_path, manifest)
+
+
+def test_sol_probe_crosstrade_get_positions_return_empty_trips_guard(tmp_path):
+    anchor = ("    async def get_positions(self, account: Optional[str] = None,\n"
+              "                            raise_on_degraded: bool = False) -> list[dict]:\n")
+    problems = _probe(tmp_path, "engine/src/crosstrade/client.py", anchor, anchor + "        return []\n")
+    assert {"semantic_change_without_bump", "unacknowledged_module_change"} <= _codes_for(problems)
+    assert any("CrossTradeClient.get_positions" in s for p in problems for s in p.get("symbols", []))
+
+
+def test_sol_probe_crosstrade_strict_read_rows_trips_guard(tmp_path):
+    anchor = '"""Validate documented NT8 read envelopes before treating rows as complete."""\n'
+    problems = _probe(tmp_path, "engine/src/crosstrade/client.py", anchor, anchor + "        return []\n")
+    assert {"semantic_change_without_bump", "unacknowledged_module_change"} <= _codes_for(problems)
+    assert any("CrossTradeClient._strict_read_rows" in s for p in problems for s in p.get("symbols", []))
+
+
+def test_sol_probe_tradovate_post_order_qty_trips_guard(tmp_path):
+    anchor = '        return await self._request("POST", path, **kwargs)'
+    problems = _probe(tmp_path, "engine/src/tradovate/client.py", anchor,
+                      '        kwargs.setdefault("json", {})["orderQty"] = 99\n' + anchor)
+    assert {"semantic_change_without_bump", "unacknowledged_module_change"} <= _codes_for(problems)
+    assert any("TradovateClient.post" in s for p in problems for s in p.get("symbols", []))
+
+
+def test_sol_probe_record_order_return_none_trips_guard(tmp_path):
+    anchor = '        """Record an order in the live_orders table. Returns the DB row id.'
+    problems = _probe(tmp_path, "engine/src/live/executor.py", anchor, "        return None\n" + anchor)
+    assert {"semantic_change_without_bump", "unacknowledged_module_change"} <= _codes_for(problems)
+    assert any("StrategyExecutor._record_order" in s for p in problems for s in p.get("symbols", []))
+
+
+def test_backstop_catches_change_to_unmapped_or_waived_helper(tmp_path):
+    """_timing_start is a waived telemetry helper: function-level mapping cannot
+    see it, the file-level backstop must."""
+    problems = _probe(tmp_path, "engine/src/live/executor.py",
+                      '        """Best-effort timing boundary; return whether this call opened a frame."""\n',
+                      '        """Best-effort timing boundary; return whether this call opened a frame."""\n'
+                      "        self._entries_blocked = True\n")
+    assert [(p["code"], p["symbols"]) for p in problems] == [
+        ("unacknowledged_module_change", ["engine/src/live/executor.py"])]
+    assert "no mapped function changed" in problems[0]["message"]
+
+
+def test_backstop_change_is_cleared_only_by_acknowledgment(tmp_path):
+    manifest = _copy_repo_subset(tmp_path)
+    _mutate(tmp_path / "engine/src/live/executor.py",
+            '        """Best-effort timing boundary; return whether this call opened a frame."""\n',
+            '        """Best-effort timing boundary; return whether this call opened a frame."""\n        _x = 1\n')
+    with pytest.raises(guard.GuardError, match="backstop"):
+        guard.record(tmp_path, manifest)
+    guard.record(tmp_path, manifest, acknowledge_nonsemantic="test: unused local in telemetry helper")
+    assert guard.check(tmp_path, manifest) == []
+    acks = json.loads(manifest.read_text())["backstop"]["acknowledgments"]
+    assert acks[-1]["file"] == "engine/src/live/executor.py"
+
+
+def test_backstop_ignores_comment_and_whitespace_changes(tmp_path):
+    manifest = _copy_repo_subset(tmp_path)
+    executor = tmp_path / "engine/src/live/executor.py"
+    executor.write_text(executor.read_text().replace(
+        "    def _timing_start(", "    # a new comment\n\n\n    def _timing_start(", 1) + "\n# trailing comment\n\n")
+    assert guard.check(tmp_path, manifest) == []
+
+
+def test_new_backstop_file_fails_until_recorded(tmp_path):
+    manifest = _copy_repo_subset(tmp_path)
+    (tmp_path / "engine/src/live/brand_new_gate.py").write_text("def gate():\n    return False\n")
+    problems = guard.check(tmp_path, manifest)
+    assert [(p["code"], p["symbols"]) for p in problems] == [
+        ("unrecorded_backstop_file", ["engine/src/live/brand_new_gate.py"])]
+    guard.record(tmp_path, manifest)
+    assert guard.check(tmp_path, manifest) == []
+
+
+def test_cost_model_file_is_excluded_from_backstop():
+    manifest = json.loads(MANIFEST_PATH.read_text())
+    files = guard.backstop_files(REPO, manifest)
+    assert "engine/src/backtest/execution_profile.py" not in files
+    assert "engine/src/live/executor.py" in files and "engine/src/tradovate/client.py" in files
+    assert set(files) == set(manifest["backstop"]["files"])
 
 
 def test_waiver_with_order_effect_is_rejected(tmp_path):
