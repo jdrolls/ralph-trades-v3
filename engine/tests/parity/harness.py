@@ -671,6 +671,8 @@ def build_executor(monkeypatch, *, store: SeatStore, feed: FakeFeed, broker: Fak
     ex._accumulate_risk_block_events = lambda reasons: None
     ex._maybe_record_blowout_event = _noop_async
     ex._notify_exit_attribution_collision = _noop_async
+    # #1901 part C frozen-contract persistence is an append-only DB write; not under test.
+    ex._schedule_execution_contract_recording = lambda: None
     return ex
 
 
