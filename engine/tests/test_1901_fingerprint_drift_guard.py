@@ -117,7 +117,7 @@ def test_cosmetic_changes_do_not_change_hash():
         class Exec:
             def size(self, strategy, qty):
                 """A totally different docstring."""
-                log.warning("reworded log line %s %s", qty, strategy)
+                log.info("sizing %s", qty)
                 if qty <= 0:   # trailing comment
                     return 0
 
@@ -140,18 +140,22 @@ def test_string_literals_are_hashed_verbatim():
     assert _hash(src(base), "load") != _hash(src(base.replace("\n  WHERE", "\n  -- c\n  WHERE")), "load")
 
 
-def test_logging_call_with_side_effect_is_kept_in_hash():
-    """Sol probe: a walrus hidden in a log argument changes quantity."""
-    walrus = BASE.replace('log.info("sizing %s", qty)', 'log.info("sizing %s", (qty := qty * 2))')
-    assert _hash(BASE, "Exec.size") != _hash(walrus, "Exec.size")
-    call = BASE.replace('log.info("sizing %s", qty)', 'log.info("sizing %s", bump(qty))')
-    assert _hash(BASE, "Exec.size") != _hash(call, "Exec.size")
-
-
-def test_pure_logging_variants_are_still_cosmetic():
-    pure = BASE.replace('log.info("sizing %s", qty)',
-                        'log.warning(f"sizing {qty} {self.name}", qty, strategy.cfg["x"], qty > 0, exc_info=True)')
-    assert _hash(BASE, "Exec.size") == _hash(pure, "Exec.size")
+def test_logging_calls_are_hashed_like_any_other_code():
+    """Sol round 2: argument purity cannot be proven (properties, __getitem__,
+    operators that raise), so every logging call is part of the hash."""
+    probes = {
+        "walrus": 'log.info("sizing %s", (qty := qty * 2))',
+        "call": 'log.info("sizing %s", bump(qty))',
+        "division_by_zero": 'log.info("sizing %s", qty / 0)',
+        "property_mutation": 'log.info("sizing %s", strategy.consume_next_quantity)',
+        "reworded_message": 'log.info("sized %s", qty)',
+    }
+    for label, replacement in probes.items():
+        probe = BASE.replace('log.info("sizing %s", qty)', replacement)
+        assert _hash(BASE, "Exec.size") != _hash(probe, "Exec.size"), label
+    removed = BASE.replace('        log.info("sizing %s", qty)\n', "")
+    assert removed != BASE
+    assert _hash(BASE, "Exec.size") != _hash(removed, "Exec.size")
 
 
 def test_assignment_symbol_hashes_value():
@@ -183,6 +187,7 @@ def _make_tree(tmp_path: Path, version: str = "sizing/v1", body: str = BASE) -> 
     manifest = {
         "schema": guard.MANIFEST_SCHEMA,
         "excluded_from_execution_components": [],
+        "waived_dependencies": [{"ref": "pkg/mod.py::log", "reason": "module logger object"}],
         "components": {
             "sizing": {
                 "recorded_version": version,
@@ -363,16 +368,18 @@ def test_settings_default_is_discovered_and_only_default_is_hashed(tmp_path):
 
 
 def _copy_repo_subset(tmp_path: Path) -> Path:
+    """Copy the engine sources plus the scripts the manifest maps, so the
+    guard sees the same call/dependency graph as the real repository."""
+    shutil.copytree(REPO / "engine" / "src", tmp_path / "engine" / "src",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     manifest = json.loads(MANIFEST_PATH.read_text())
-    paths = {"scripts/archetype_verify.py", "scripts/execution_fingerprint_sources.json", guard.SETTINGS_PATH}
+    paths = {"scripts/archetype_verify.py", "scripts/execution_fingerprint_sources.json"}
     for entry in manifest["components"].values():
         paths.update(src["path"] for src in entry["sources"])
-    # Import targets of mapped modules (dependency discovery parses them).
-    paths.update({"engine/src/data/resampling.py", "engine/src/strategies/__init__.py",
-                  "engine/src/utils/trading_calendar.py"})
     for rel in paths:
-        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(REPO / rel, tmp_path / rel)
+        if not (tmp_path / rel).exists():
+            (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(REPO / rel, tmp_path / rel)
     return tmp_path / "scripts" / "execution_fingerprint_sources.json"
 
 
@@ -424,6 +431,100 @@ def test_sol_probe_order_format_default_trips_guard(tmp_path):
     problems = guard.check(tmp_path, manifest)
     assert [(p["code"], p["component"]) for p in problems] == [
         ("semantic_change_without_bump", "executor_order_translation")]
+
+
+def test_sol_probe_transient_retry_guard_callee_trips_guard(tmp_path):
+    """Sol round 2 exact probe: a callee of _send_order_now changed SL/2 -> SL*2."""
+    manifest = _copy_repo_subset(tmp_path)
+    _mutate(tmp_path / "engine/src/live/executor.py",
+            "return abs(fresh - original) <= (stop_ticks / 2.0) * tick",
+            "return abs(fresh - original) <= (stop_ticks * 2.0) * tick")
+    problems = guard.check(tmp_path, manifest)
+    assert [(p["code"], p["component"]) for p in problems] == [
+        ("semantic_change_without_bump", "executor_order_translation")]
+    assert "engine/src/live/executor.py::_transient_retry_price_guard_ok" in problems[0]["symbols"]
+
+
+def test_sol_probe_division_by_zero_in_send_order_now_log_trips_guard(tmp_path):
+    manifest = _copy_repo_subset(tmp_path)
+    executor = tmp_path / "engine/src/live/executor.py"
+    text = executor.read_text()
+    anchor = "strategy.id, instrument, action, quantity, tp_ticks, sl_ticks,"
+    assert text.count(anchor) == 1
+    executor.write_text(text.replace(anchor, "strategy.id, instrument, action, quantity / 0, tp_ticks, sl_ticks,"))
+    problems = guard.check(tmp_path, manifest)
+    assert [(p["code"], p["component"]) for p in problems] == [
+        ("semantic_change_without_bump", "executor_order_translation")]
+
+
+CALLEE_MODULE = textwrap.dedent('''
+    def _leaf(x):
+        return x / 2.0
+
+    def _middle(x):
+        return _leaf(x) + 1
+
+    class Exec:
+        def _helper(self, x):
+            return _middle(x)
+
+        def send(self, x):
+            return self._helper(x)
+''')
+
+
+def _make_callee_tree(tmp_path: Path, sources, waived=()) -> Path:
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "scripts" / "archetype_verify.py").write_text(AV_TEMPLATE.format(version="sizing/v1"))
+    (tmp_path / "pkg" / "mod.py").write_text(CALLEE_MODULE)
+    manifest = {
+        "schema": guard.MANIFEST_SCHEMA,
+        "excluded_from_execution_components": [],
+        "waived_dependencies": [],
+        "waived_callees": [{"ref": f"pkg/mod.py::{s}", "reason": "test"} for s in waived],
+        "components": {"sizing": {"recorded_version": "sizing/v1",
+                                  "sources": [{"path": "pkg/mod.py", "symbol": s} for s in sources],
+                                  "acknowledgments": []}},
+    }
+    path = tmp_path / "scripts" / "execution_fingerprint_sources.json"
+    path.write_text(json.dumps(manifest))
+    guard.record(tmp_path, path)
+    return path
+
+
+def test_unmapped_callee_fails_and_is_enforced_transitively(tmp_path):
+    manifest = _make_callee_tree(tmp_path, ["Exec.send"])
+    problems = guard.check(tmp_path, manifest)
+    assert [(p["code"], p["symbols"]) for p in problems] == [("unmapped_callee", ["pkg/mod.py::Exec._helper"])]
+
+
+def test_mapping_one_level_exposes_the_next(tmp_path):
+    manifest = _make_callee_tree(tmp_path, ["Exec.send", "Exec._helper"])
+    problems = guard.check(tmp_path, manifest)
+    assert [(p["code"], p["symbols"]) for p in problems] == [("unmapped_callee", ["pkg/mod.py::_middle"])]
+
+
+def test_full_callee_closure_passes_and_leaf_change_trips(tmp_path):
+    manifest = _make_callee_tree(tmp_path, ["Exec.send", "Exec._helper", "_middle", "_leaf"])
+    assert guard.check(tmp_path, manifest) == []
+    (tmp_path / "pkg" / "mod.py").write_text(CALLEE_MODULE.replace("x / 2.0", "x * 2.0"))
+    problems = guard.check(tmp_path, manifest)
+    assert [(p["code"], p["symbols"]) for p in problems] == [("semantic_change_without_bump", ["pkg/mod.py::_leaf"])]
+
+
+def test_waived_callee_stops_traversal(tmp_path):
+    manifest = _make_callee_tree(tmp_path, ["Exec.send"], waived=["Exec._helper"])
+    assert guard.check(tmp_path, manifest) == []
+
+
+def test_unresolvable_calls_are_reported_not_failed(tmp_path):
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "mod.py").write_text(
+        "def f(client, x):\n    return getattr(client, 'send')(x) + client.place(x) + len(x)\n")
+    resolved, unresolved = guard.discover_callees(tmp_path, "pkg/mod.py", "f", {})
+    assert resolved == set()
+    assert set(unresolved) == {"getattr(client, 'send')", "getattr", "client.place", "len"}
 
 
 # --------------------------------------------------------------------------
