@@ -77,7 +77,7 @@
       "engine/src/live/copy_episode.py": "sha256:320517b346551e14281834d2cacaa5b9741f540d5056c8b2ed74ee1135e7e00c",
       "engine/src/live/execution_contract.py": "sha256:7c555e8c8ce099106b59d248d2122f033020a5c333fea04c7e26f7b1fc991895",
       "engine/src/live/execution_ledger.py": "sha256:b0f9a15bc588289a5bc660d336119d0a9b73c2c918d99629416716c677095528",
-      "engine/src/live/executor.py": "sha256:84664282df804d154f903fe7f7034a47e778d81802a84050b4820c5c0dc3f500",
+      "engine/src/live/executor.py": "sha256:a67ca116d5d98078c164edf11c6f900e8beb9f68352fb3a2f43925eb30590bca",
       "engine/src/live/feature_router.py": "sha256:dbd9af58eeb1518e095ca5ecd5429e3b0230b0ee1c155539efb26dfeb4dd9885",
       "engine/src/live/risk.py": "sha256:94442d03fb5e77ac5d9432f4aafac02a85959802b6e8af28731d349a9fa8b1d5",
       "engine/src/live/session.py": "sha256:8bb2c6e4c7f9ab377e8d3141841f7581c11b5a8e7df7c5a145d14a36a791bc21",
@@ -1368,7 +1368,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._reconcile_positions",
-          "sha256": "sha256:068444ecd2869d72b72d34389b3fa8bb5d15a6e57175a589a678fc3fdef3d0e1"
+          "sha256": "sha256:60e7ef2981abd450c1891b6762c25a89793fe267f55e02e26ea4cca52b42fd6a"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -1718,7 +1718,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._check_fills_crosstrade",
-          "sha256": "sha256:7f855acf9e482bfcfdcb1891334a93e4ccf92a2fdd6af979ca87dc245de690aa"
+          "sha256": "sha256:9a38919d5ea9e8e6f0350a6142a1c3acfae576554e2c4f0bae8e3d5bf155f1c2"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -1743,12 +1743,12 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._broker_contradiction_verdict",
-          "sha256": "sha256:893a7ca10e1b256e9d25f1ca9cfc68fde90130594fa9718d6d0285f1e27c27e3"
+          "sha256": "sha256:0026ba9a7c74c164bb5a26235e4df8fde39e9e126b043b7cc9944360349483b1"
         },
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._contain_broker_position_contradiction_locked",
-          "sha256": "sha256:16220e3c8b8900e96a5e7d6f7120dad8a0186660c632376d28ebb1b9f9adce9a"
+          "sha256": "sha256:a025490f3c9b66162d5ceb2a017e8ff8874793d2a7c3d1d1aef3a4cca53266d6"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -1758,12 +1758,12 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._verify_hydrated_positions_against_ledger",
-          "sha256": "sha256:21c0342f6a8d81697a822f748fcc11820ea421574e2d60ce5df737eeaab0f1f4"
+          "sha256": "sha256:0b6ba5a3c324d9f57ed0db6d336a38412fe2624d124f86b5b48ce10bffc63dee"
         },
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._contradiction_blocks_booking",
-          "sha256": "sha256:048a4a5dacf8ef23ae5e9563620afe0f3d080bcaac5334bc369785c4a05d6401"
+          "sha256": "sha256:8202a1f35ad7cdfb43004a9829c3433a65af53118700858468aa58f64e847d5d"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -1773,12 +1773,42 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._persist_contradiction_containment_locked",
-          "sha256": "sha256:056cb62c532e81692859b39029952f587ddd606efcf735b7778dce789d819a38"
+          "sha256": "sha256:42da31a4f0a83a868d2d083c5bf532201cca606cf45a4fc853d6a99f3f0471b7"
         },
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._retry_contradiction_persist",
-          "sha256": "sha256:ea57eaa07edd2e7779aa994a0418f53e3cf179012bdfb04de4a7dc5e9b61738d"
+          "sha256": "sha256:9f7c94372e42c076427e57d727a5b34f3d1290b0b046e7bd61c50ce4525bb34b"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._c2186_state",
+          "sha256": "sha256:c689bc950aacdfaf38dbe0f76b45e21168b543667bccfdd80179de2633cda770"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._current_seat",
+          "sha256": "sha256:5eb18ce63acbb72f5e16b46955755dc1b62f26feed16900b361844c963d75264"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._apply_contradiction_runtime_gate",
+          "sha256": "sha256:2880c3347e60443cf61ce3d655fffb51b07f127ffa60b4f8ded0cd0be7539c21"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._rebind_contradiction_containment",
+          "sha256": "sha256:7d4816b4b23748da3f4b989fdf8635e00ac97e6ed4913a0da60f2b64a633d527"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._seat_gate_held",
+          "sha256": "sha256:3c4f54599d0349b18ca67d249465f92131662907f1ac206ae691c53bab8b5999"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._lift_contradiction_state",
+          "sha256": "sha256:36c5cd166b4fabbd4a1a453a2ac183f87dcf85756a6e6dab6abb177fa41c649e"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -1963,7 +1993,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._reload_strategies",
-          "sha256": "sha256:e011e4d23fb3e232e4e91782049346e407a0a0ccc54a77cba64c2432f88dd45b"
+          "sha256": "sha256:41a0933f5197f973b9af4a581659817db8bff4dbe1d766987bbd2a08829d3b25"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -1973,7 +2003,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._retry_orphan_gate_repersists",
-          "sha256": "sha256:0fb93ec45a94a831816b9b263dc65a5db538e127a4dc2cba358488d6f44ea9f3"
+          "sha256": "sha256:67edf09416d7551710636b794bf154b031f73c23445223ab9197988cc9a734a3"
         },
         {
           "path": "engine/src/live/executor.py",
