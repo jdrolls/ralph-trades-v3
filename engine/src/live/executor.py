@@ -25531,7 +25531,7 @@ class StrategyExecutor:
                 )
                 if verdict != "none":
                     continue
-            elif not getattr(strategy, "_ledger_hydration_pending", False):
+            elif not (getattr(strategy, "_ledger_hydration_pending", False) is True):
                 # A consistent (or absent) observation breaks any suspected streak.
                 # (A hydration suspect's runtime already equals the broker, so its
                 # streak is owned by the reconcile-side ledger verification.)
@@ -25545,8 +25545,8 @@ class StrategyExecutor:
                     still_open = True
                     break
 
-            if not still_open and self._contradiction_blocks_booking(
-                strategy, instrument, "check_fills_crosstrade",
+            if not still_open and StrategyExecutor._contradiction_blocks_booking(
+                self, strategy, instrument, "check_fills_crosstrade",
             ):
                 # #2186 (Sol r4): the open row is an unresolved contradiction —
                 # never book an ordinary strategy exit against it.
@@ -27543,7 +27543,7 @@ class StrategyExecutor:
             and getattr(strategy, "orphan_quarantined_at", None) is not None
             and getattr(strategy, "orphan_recovery_suppressed", False)
         ):
-            if not getattr(strategy, "_broker_contradiction_marked", False):
+            if not (getattr(strategy, "_broker_contradiction_marked", False) is True):
                 await self._ensure_contradiction_rows_marked(strategy)
             return "contained"
         epoch = StrategyExecutor._seat_position_epoch(strategy)
@@ -27663,7 +27663,7 @@ class StrategyExecutor:
         strategy.orphan_recovery_suppressed = True
         strategy._session_close_recovery_suppressed = True
         if already_contained:
-            if not getattr(strategy, "_broker_contradiction_marked", False):
+            if not (getattr(strategy, "_broker_contradiction_marked", False) is True):
                 await self._ensure_contradiction_rows_marked(strategy)
             return
         log.critical(
@@ -27759,16 +27759,16 @@ class StrategyExecutor:
         not yet read its ledger marker. Logs and pages once per seat object.
         Never raises."""
         try:
-            blocked = bool(getattr(strategy, "_broker_contradiction_unresolved", False)) or (
-                not getattr(strategy, "_ledger_hydration_checked", False)
-                and getattr(strategy, "orphan_quarantined_at", None) is not None
-                and getattr(strategy, "orphan_recovery_suppressed", False)
+            blocked = (getattr(strategy, "_broker_contradiction_unresolved", False) is True) or (
+                not (getattr(strategy, "_ledger_hydration_checked", False) is True)
+                and isinstance(getattr(strategy, "orphan_quarantined_at", None), datetime)
+                and getattr(strategy, "orphan_recovery_suppressed", False) is True
             )
         except Exception:  # noqa: BLE001 — fail closed
             blocked = True
         if not blocked:
             return False
-        if not getattr(strategy, "_broker_contradiction_booking_block_logged", False):
+        if not (getattr(strategy, "_broker_contradiction_booking_block_logged", False) is True):
             try:
                 strategy._broker_contradiction_booking_block_logged = True
             except Exception:  # noqa: BLE001
@@ -27903,7 +27903,7 @@ class StrategyExecutor:
         Everything else is marked verified. Read failures leave seats unchecked
         for the next cycle. Never raises (except cancellation).
         """
-        unchecked = [s for s in self.strategies if not getattr(s, "_ledger_hydration_checked", False)]
+        unchecked = [s for s in self.strategies if not (getattr(s, "_ledger_hydration_checked", False) is True)]
         if not unchecked:
             return
         candidates = []
@@ -28171,7 +28171,7 @@ class StrategyExecutor:
             # through the debounced, locked verdict. A disagreement (db != nt) is
             # judged by the normal branch further down instead (one observation
             # per cycle, never double-counted).
-            if getattr(strategy, "_ledger_hydration_pending", False):
+            if (getattr(strategy, "_ledger_hydration_pending", False) is True):
                 if db_pos == 0:
                     strategy._ledger_hydration_pending = False
                 elif db_pos == nt_pos:
@@ -28297,8 +28297,8 @@ class StrategyExecutor:
                             self._notify_reconcile_mismatch(strategy, instrument, db_pos, nt_pos)
                         )
 
-            if db_pos != 0 and nt_pos == 0 and self._contradiction_blocks_booking(
-                strategy, instrument, "reconcile_positions",
+            if db_pos != 0 and nt_pos == 0 and StrategyExecutor._contradiction_blocks_booking(
+                self, strategy, instrument, "reconcile_positions",
             ):
                 # #2186 (Sol r4): unresolved contradiction — no flatten close booked.
                 continue
