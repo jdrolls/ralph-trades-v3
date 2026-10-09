@@ -244,3 +244,47 @@ def test_swept_entrypoint_calls_apply_log_hygiene(rel):
     ]
     assert basic, f"{rel} no longer calls basicConfig — re-check this guard"
     assert min(c.lineno for c in calls) > min(basic), f"{rel}: apply_log_hygiene() must follow basicConfig"
+
+
+# ------------------------------------------- Sol review hardening (#2117)
+
+def test_redaction_leaves_ordinary_bot_words_alone():
+    text = "robot123:running chatbot42:ready bot7:short"
+    assert redact_secrets(text) == text
+
+
+def _record(msg, args=(), **kw):
+    return logging.LogRecord("t", logging.WARNING, __file__, 1, msg, args, None, **kw)
+
+
+def test_unformattable_args_fallback_is_redacted():
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
+    rec = _record("failed %s %s", (url,))
+    assert SecretRedactingFilter().filter(rec) is True
+    rendered = rec.getMessage()
+    assert TG_TOKEN not in rendered
+    assert "bot<redacted>" in rendered
+
+
+def test_stack_info_is_redacted():
+    rec = _record("x", sinfo=f"Stack: /v1/send/{CT_ID}/{CT_SECRET} here")
+    SecretRedactingFilter().filter(rec)
+    assert CT_SECRET not in rec.stack_info and CT_ID not in rec.stack_info
+
+
+def test_filter_never_raises_on_malformed_exc_info():
+    rec = _record("x")
+    rec.exc_info = (ValueError, ValueError("x"), "invalid-tb")
+    assert SecretRedactingFilter().filter(rec) is True
+
+
+def test_handle_error_path_does_not_leak_to_stderr(isolated_root, capsys):
+    root = isolated_root()
+    stream = io.StringIO()
+    logging.basicConfig(level=logging.INFO, stream=stream)
+    apply_log_hygiene()
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
+    logging.getLogger("leak").warning("failed %s %s", url)
+    out = stream.getvalue() + capsys.readouterr().err
+    assert TG_TOKEN not in out
+    assert root.handlers

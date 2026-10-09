@@ -29,7 +29,9 @@ import re
 NOISY_HTTP_LOGGERS = ("httpx", "httpcore")
 
 # bot<digits>:<token> — matches both full URLs and requests' path-only form.
-_TELEGRAM_TOKEN_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
+# The lookbehind and token-length floor keep ordinary words ("robot123:ok") intact;
+# real tokens follow "/" and carry a 35-char secret.
+_TELEGRAM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])bot\d+:[A-Za-z0-9_-]{20,}")
 # /v1/send/<id>/<secret> — the CrossTrade webhook path.
 _CROSSTRADE_SEND_RE = re.compile(r"/v1/send/[^/\s'\"?#]+/[^/\s'\"?#]+")
 
@@ -51,21 +53,35 @@ class SecretRedactingFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
+            self._redact(record)
+        except Exception:
+            # Logging hygiene must never break the caller (money path).
+            pass
+        return True
+
+    @staticmethod
+    def _redact(record: logging.LogRecord) -> None:
+        try:
             message = record.getMessage()
         except Exception:
-            # Malformed %-args: leave the record alone so logging's own
-            # handleError reports it exactly as before.
-            return True
-        redacted = redact_secrets(message)
-        if redacted != message:
-            record.msg = redacted
+            # Malformed %-args: logging's handleError would print the raw msg and
+            # args to stderr (the journal). Collapse them into one redacted string.
+            record.msg = redact_secrets(
+                f"{record.msg} (unformattable log args: {record.args!r})"
+            )
             record.args = None
+        else:
+            redacted = redact_secrets(message)
+            if redacted != message:
+                record.msg = redacted
+                record.args = None
         if record.exc_info and not record.exc_text:
             # Pre-render the traceback so Formatter.format uses the redacted text.
             record.exc_text = logging.Formatter().formatException(record.exc_info)
         if record.exc_text:
             record.exc_text = redact_secrets(record.exc_text)
-        return True
+        if record.stack_info:
+            record.stack_info = redact_secrets(record.stack_info)
 
 
 def quiet_http_client_loggers(level: int = logging.WARNING) -> None:
