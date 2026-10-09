@@ -294,3 +294,29 @@ def test_handle_error_path_does_not_leak_to_stderr(isolated_root, capsys):
     out = stream.getvalue() + capsys.readouterr().err
     assert TG_TOKEN not in out
     assert root.handlers
+
+
+def test_filter_keeps_record_with_bad_repr_exc_and_flaky_str_arg():
+    class BadRepr(Exception):
+        def __repr__(self):
+            raise RuntimeError("no repr")
+
+    class Flaky:
+        calls = 0
+
+        def __str__(self):
+            Flaky.calls += 1
+            if Flaky.calls > 1:
+                raise RuntimeError("second render")
+            return "order rejected"
+
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.addFilter(SecretRedactingFilter())
+    rec = _record("x")
+    rec.exc_info = (BadRepr, BadRepr(), "invalid-tb")
+    handler.handle(rec)
+    handler.handle(_record("execution %s", (Flaky(),)))
+    out = stream.getvalue()
+    assert "unrenderable exc_info" in out
+    assert "execution order rejected" in out

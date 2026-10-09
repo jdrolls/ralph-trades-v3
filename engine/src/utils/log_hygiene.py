@@ -71,10 +71,10 @@ class SecretRedactingFilter(logging.Filter):
             )
             record.args = None
         else:
-            redacted = redact_secrets(message)
-            if redacted != message:
-                record.msg = redacted
-                record.args = None
+            # Freeze the rendered text so the handler never re-renders the args
+            # (an arg whose __str__ is not repeatable would otherwise drop the record).
+            record.msg = redact_secrets(message)
+            record.args = None
         if record.stack_info:
             record.stack_info = redact_secrets(record.stack_info)
         if record.exc_info and not record.exc_text:
@@ -84,8 +84,12 @@ class SecretRedactingFilter(logging.Filter):
             except Exception:
                 # Unrenderable exc_info would make the handler drop the record;
                 # keep the message and a redacted summary instead.
-                record.exc_text = f"(unrenderable exc_info: {record.exc_info!r})"
-                record.exc_info = None
+                exc_info, record.exc_info = record.exc_info, None
+                try:
+                    summary = repr(exc_info)
+                except Exception:
+                    summary = "<unrepresentable>"
+                record.exc_text = f"(unrenderable exc_info: {summary})"
         if record.exc_text:
             record.exc_text = redact_secrets(record.exc_text)
 
