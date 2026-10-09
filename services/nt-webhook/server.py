@@ -9,7 +9,9 @@ nt_order_events so the entry-fill → bracket-stop placement gap is measured
 directly. Also receives /tick_heartbeat POSTs (issue #571 Ask #2) — per-instrument
 market-data liveness heartbeats from the NT sim-master — and writes them into
 nt_tick_heartbeats so the executor can detect a FROZEN NT feed before a stale
-fill is booked.
+fill is booked. Serves read-only GET /tracked_roots (issue #2156 item 8) — the
+distinct roots of enabled live_strategies and each root's executor-resolved NT
+contract — so the heartbeat AddOn hooks newly traded roots without a recompile.
 
 Bind: tailscale IP only (reachable from tailnet peers, not public internet).
 Auth: Bearer token in Authorization header.
@@ -44,6 +46,7 @@ telemetry beyond TELEMETRY_MAX is rejected in ~1ms, so a burst cannot hold the
 EXECUTION_RESERVED handlers, and the backlog drains to the critical POSTs.
 """
 import hmac
+import importlib.util
 import json
 import logging
 import os
@@ -53,6 +56,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -654,6 +658,62 @@ RETURNING id
 
 HEARTBEAT_REQUIRED_FIELDS = ("instrument", "last_tick_utc")
 
+# /tracked_roots — issue #2156 item 8. Read-only list of the roots the executor
+# trades and the NT contract it would send for each, so the heartbeat AddOn
+# hooks a newly enabled root within one refresh, with no F5. Target selection,
+# the micro mapping and contract resolution are NOT reimplemented here: they come
+# from scripts/nt_heartbeat_coverage.py (its _TARGETS_SQL + resolve_coverage,
+# which call the production resolver _instrument_for_nt), so this endpoint and
+# the coverage guard that pages on a missing heartbeat cannot disagree.
+TRACKED_ROOTS_PATH = "/tracked_roots"
+TRACKED_ROOTS_STATEMENT_TIMEOUT_MS = 3000
+_COVERAGE_PATH = Path(__file__).resolve().parents[2] / "scripts" / "nt_heartbeat_coverage.py"
+_COVERAGE_MODULE = None
+_COVERAGE_LOCK = threading.Lock()
+
+
+def coverage_module():
+    """Load the coverage guard lazily (it imports engine/ code, so it needs the
+    engine's dependencies). An import failure raises and the handler answers
+    503; the listener and every ingestion path stay up either way."""
+    global _COVERAGE_MODULE
+    with _COVERAGE_LOCK:
+        if _COVERAGE_MODULE is None:
+            spec = importlib.util.spec_from_file_location("ralph_nt_heartbeat_coverage", _COVERAGE_PATH)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"cannot load {_COVERAGE_PATH}")
+            module = importlib.util.module_from_spec(spec)
+            # Registered before exec: its @dataclass decorators resolve the
+            # defining module through sys.modules.
+            sys.modules[spec.name] = module
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(spec.name, None)
+                raise
+            _COVERAGE_MODULE = module
+        return _COVERAGE_MODULE
+
+
+def tracked_roots_payload(rows, now_utc, coverage=None):
+    """Build the /tracked_roots body from enabled (instrument_id, contract_size)
+    rows. Raises on any resolution error, so a partial list is never returned
+    as complete. ``unmapped`` roots (no traded contract) are listed for
+    visibility; the AddOn has nothing to hook for them."""
+    coverage = coverage or coverage_module()
+    targets, unmapped = coverage.resolve_coverage(
+        [(str(iid or ""), None if size is None else float(size)) for iid, size in rows],
+        now_utc,
+    )
+    return {
+        "roots": [
+            {"root": root, "instrument_id": effective, "nt_contract": contract}
+            for root, (effective, contract) in sorted(targets.items())
+        ],
+        "unmapped": sorted(unmapped),
+        "generated_at_utc": now_utc.isoformat().replace("+00:00", "Z"),
+    }
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "ralph-nt-webhook/1.0"
@@ -687,6 +747,20 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             self._send(200, {"status": "ok"})
+            return
+        if self.path == TRACKED_ROOTS_PATH:
+            # Non-critical read: it shares the telemetry sub-cap, so it can never
+            # take a handler reserved for /fills or /order_update.
+            admission = getattr(self.server, "admission", None)
+            if admission is not None and not admission.try_enter_telemetry():
+                log.warning("ingestion_backlogged path=%s reason=telemetry_capacity", self.path)
+                self._send(503, {"status": "backlogged", "reason": "telemetry_capacity"})
+                return
+            try:
+                self._handle_tracked_roots()
+            finally:
+                if admission is not None:
+                    admission.leave_telemetry()
             return
         self._send(404, {"error": "not found"})
 
@@ -1103,6 +1177,45 @@ class Handler(BaseHTTPRequestHandler):
             provider,
         )
         self._send(200, {"status": "stored", "id": inserted_id})
+
+    def _handle_tracked_roots(self):
+        """Issue #2156 item 8 — read-only GET, same Bearer secret as
+        /tick_heartbeat. The DB read runs in a READ ONLY transaction under a
+        statement timeout. Any failure (pool, DB, import, resolver) is a 503
+        with an error body, never a partial roots list."""
+        if not self._check_auth():
+            return
+        conn = None
+        try:
+            try:
+                conn = acquire_conn(self.server)
+            except PoolError:
+                log.warning("tracked_roots_unavailable reason=db_capacity")
+                self._send(503, {"status": "unavailable", "reason": "db_capacity"})
+                return
+            coverage = coverage_module()
+            with conn.cursor() as cur:
+                cur.execute("SET TRANSACTION READ ONLY")
+                cur.execute(f"SET LOCAL statement_timeout = {int(TRACKED_ROOTS_STATEMENT_TIMEOUT_MS)}")
+                cur.execute(coverage._TARGETS_SQL)
+                rows = cur.fetchall()
+            conn.rollback()
+            body = tracked_roots_payload(rows, datetime.now(timezone.utc), coverage)
+        except Exception as exc:
+            log.exception("tracked_roots_failed")
+            if not getattr(self, "_response_sent", False):
+                self._send(503, {
+                    "status": "unavailable",
+                    "reason": "tracked_roots_failed",
+                    "error": type(exc).__name__,
+                })
+            return
+        finally:
+            release_conn(conn, self.server)
+
+        log.info("tracked_roots_served: contracts=%s unmapped=%s",
+                 [r["nt_contract"] for r in body["roots"]], body["unmapped"])
+        self._send(200, body)
 
     def _send(self, status, body):
         payload_bytes = json.dumps(body).encode()

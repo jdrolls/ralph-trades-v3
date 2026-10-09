@@ -24,8 +24,8 @@ from typing import Any, Callable, Mapping, Protocol
 OPERATION = "heartbeat_addon_deploy"
 HOST = "nt-windows"
 MAX_WINDOW_SECONDS = 900
-EXPECTED_VERSION = "v2026-10-09-heartbeat-front-seeds"
-EXPECTED_ARTIFACT_SHA = "e47ed6e6ff5d04bd3aaea7adb24b1ebc4faa5d3cb6780d81b089dfa6ab4dfcb6"
+EXPECTED_VERSION = "v2026-10-09-tracked-roots"
+EXPECTED_ARTIFACT_SHA = "20ef20466fabb1a151d3c2366db15feb8edd3511d3b11ff5ab5539b5f064330a"
 STAGED_SOURCE = r"C:\ralph-deploy\RalphTickHeartbeatExporter.cs"
 NATIVE_SOURCE = r"C:\Users\Administrator\Documents\NinjaTrader 8\bin\Custom\AddOns\RalphTickHeartbeatExporter.cs"
 _SHA = re.compile(r"^[0-9a-f]{64}$")

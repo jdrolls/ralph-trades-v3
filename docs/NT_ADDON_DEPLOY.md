@@ -200,6 +200,12 @@ at 11:30 UTC via `ralph-nt-addon-parity.timer`. It hashes **every** `AddOns\*.cs
 naming each drifted file and its deployed `ADDON_VERSION`. It is source-parity only — it does not
 read the compiled DLL or the running process, which is what A2/A3 above are for.
 
+`UNDEPLOYED_BY_DESIGN` in the checker lists repo-tracked AddOns that are intentionally not on the
+box. Today that is `RalphCopierNativeObserver.cs`, the #1617 review candidate. Their absence prints
+`SKIP: ... undeployed_by_design` instead of `missing_on_box` (#2156). The exemption covers absence
+only. If such a file does land on the box, it is compared and its drift reports like any other.
+Remove the entry when the file is deployed.
+
 Reach for the parity check to learn *that* something drifted; reach for this one to learn *which
 deploy step* was missed. Both are read-only.
 
@@ -217,6 +223,16 @@ it resolves the executor's NT contract through `_instrument_for_nt`, then checks
 | `missing_root` | no row for the root at all | the heartbeat exporter is not subscribed to the root; see the Heartbeat exporter section above |
 | `clock_skew` | the resolved contract's only rows have `last_tick_utc` more than 2 min in the future, so liveness is unknown | check the nt-windows clock/NTP sync; future rows never count as fresh |
 | `unmapped` | an enabled row maps to no traded instrument (blank `instrument_id`, or a fractional `contract_size` the executor rounds to zero micros) and no other row covers its root | fix or disable the `live_strategies` row; the executor skips it too |
+
+The heartbeat AddOn (`v2026-10-09-tracked-roots`) consumes the same target set through the
+webhook's read-only, bearer-authenticated `GET :8900/tracked_roots`. The endpoint reuses this
+guard's `_TARGETS_SQL` and `resolve_coverage`, so both answer the same question. The AddOn fetches
+it at startup and every 15 min (1 min after a failure), on a background task with a 5 s timeout.
+It unions those roots with `SEED_ROOTS`, resolves each front through NT's rollover table, and also
+hooks the executor's exact contract. A failed or invalid fetch keeps the last-known set and never
+removes a hook. A newly enabled root therefore heartbeats within about 15 min with no F5. The
+endpoint answers 503 rather than return a partial list. It needs the webhook's Python to import
+`engine/` (the engine venv), and it returns 503 `tracked_roots_failed` when it cannot.
 
 `contract_size` follows the executor's `float(contract_size or 1.0)`, so `NULL` and `0` both mean one full-size contract.
 Every enabled root appears in the output: mapped roots get a contract class, and the rest are reported `unmapped`.

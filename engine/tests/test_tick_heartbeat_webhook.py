@@ -220,7 +220,7 @@ def test_resolve_provider_logs_all_failure_cases():
 
 def test_addon_version_bumped():
     # Must be bumped for the #2115 feed self-heal (round 6) deployment.
-    assert 'private const string ADDON_VERSION = "v2026-10-09-heartbeat-front-seeds";' in _CS
+    assert 'private const string ADDON_VERSION = "v2026-10-09-tracked-roots";' in _CS
 
 
 def test_addon_writes_atomic_non_secret_runtime_configuration_receipt():

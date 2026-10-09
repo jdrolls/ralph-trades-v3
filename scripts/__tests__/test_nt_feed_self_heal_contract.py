@@ -225,4 +225,4 @@ def test_loaded_checker_markers_remain_present():
     for marker in ("HEARTBEAT_TICK_SKIPPED reason=batch_in_flight counters_preserved=true",
                    "HEARTBEAT_POSTED", "RALPH_NT_WEBHOOK_TOKEN", "heartbeat-config-"):
         assert marker in CS
-    assert 'private const string ADDON_VERSION = "v2026-10-09-heartbeat-front-seeds";' in CS
+    assert 'private const string ADDON_VERSION = "v2026-10-09-tracked-roots";' in CS

@@ -16,6 +16,8 @@
 #      both reported
 #   8. the wrapper alerts through scripts/notify.sh, never a fresh curl
 #   9. the checker never mutates the deployed state it read
+#  14. an UNDEPLOYED_BY_DESIGN addon (#2156 item 6) absent from the box is not
+#      missing_on_box, but still reports drift if a copy lands on the box
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -55,6 +57,15 @@ namespace NinjaTrader.NinjaScript.AddOns
     {
         private const string ADDON_VERSION = "v2026-08-02-beta";
     }
+}
+CS
+# Tracked but intentionally undeployed (#1617 / #2156 item 6) — must be exempt
+# from missing_on_box only.
+cat > "$TREE/services/nt-webhook/RalphCopierNativeObserver.cs" <<'CS'
+// RalphCopierNativeObserver.cs — review candidate, not deployed
+namespace NinjaTrader.NinjaScript.AddOns
+{
+    public sealed class RalphCopierNativeObserver { }
 }
 CS
 cp "$CHECKER" "$TREE/scripts/nt_addon_parity.py"
@@ -176,6 +187,39 @@ if [[ "$RC" -eq 1 ]] \
     pass "a tracked addon missing from the box and an untracked addon on it both report"
 else
     fail "inventory drift not detected (rc=$RC): $OUT"
+fi
+
+# ── 14. undeployed-by-design addon: absent is fine, present-and-drifted is not
+BOX_NO_OBSERVER="$SCRATCH/box-no-observer"
+mkdir -p "$BOX_NO_OBSERVER"
+cp "$TREE/services/nt-webhook/"*.cs "$BOX_NO_OBSERVER/"
+rm "$BOX_NO_OBSERVER/RalphCopierNativeObserver.cs"
+OUT="$(run_checker --deployed-dir "$BOX_NO_OBSERVER")"; RC=$?
+if [[ "$RC" -eq 0 ]] && ! grep -q 'RalphCopierNativeObserver.cs kind=missing_on_box' <<< "$OUT" \
+   && grep -q '^SKIP: RalphCopierNativeObserver.cs undeployed_by_design' <<< "$OUT"; then
+    pass "an undeployed-by-design addon absent from the box is not missing_on_box"
+else
+    fail "undeployed-by-design addon reported missing (rc=$RC): $OUT"
+fi
+BOX_OBSERVER_DRIFT="$SCRATCH/box-observer-drift"
+mkdir -p "$BOX_OBSERVER_DRIFT"
+cp "$TREE/services/nt-webhook/"*.cs "$BOX_OBSERVER_DRIFT/"
+sed -i 's/{ }/{ int handPatched; }/' "$BOX_OBSERVER_DRIFT/RalphCopierNativeObserver.cs"
+OUT="$(run_checker --deployed-dir "$BOX_OBSERVER_DRIFT")"; RC=$?
+if [[ "$RC" -eq 1 ]] && grep -q '^DRIFT: RalphCopierNativeObserver.cs kind=content_drift' <<< "$OUT"; then
+    pass "an undeployed-by-design addon that DOES land on the box still reports drift"
+else
+    fail "drift on a present undeployed-by-design addon was hidden (rc=$RC): $OUT"
+fi
+BOX_MISSING_OBS="$SCRATCH/box-missing-observer-and-beta"
+mkdir -p "$BOX_MISSING_OBS"
+cp "$TREE/services/nt-webhook/AlphaExporter.cs" "$BOX_MISSING_OBS/"
+OUT="$(run_checker --deployed-dir "$BOX_MISSING_OBS")"; RC=$?
+if [[ "$RC" -eq 1 ]] && grep -q '^DRIFT: BetaExporter.cs kind=missing_on_box' <<< "$OUT" \
+   && ! grep -q 'RalphCopierNativeObserver.cs kind=missing_on_box' <<< "$OUT"; then
+    pass "the exclusion is exactly scoped — other tracked addons still report missing_on_box"
+else
+    fail "exclusion scope wrong (rc=$RC): $OUT"
 fi
 
 # ── 9. the checker never mutates what it read ───────────────────────────────

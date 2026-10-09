@@ -47,6 +47,9 @@ version_unreadable   reported ALONGSIDE a content_drift when the deployed file
                      box. Flagging it would make this detector fire on a
                      correctly-deployed file, which is how detectors get muted.
 missing_on_box       tracked in the repo, absent from the AddOns directory.
+                     Files in UNDEPLOYED_BY_DESIGN are exempt from this kind
+                     ONLY — if one does appear on the box, it is compared
+                     like any other tracked addon and its drift still reports.
 untracked_on_box     present on the box, tracked nowhere in the repo.
 
 Every finding line carries the deployed `ADDON_VERSION`, per the same criterion.
@@ -80,6 +83,16 @@ DEFAULT_NT_HOST = "nt-windows"
 DEFAULT_REF = "origin/main"
 DEFAULT_REPO_SUBDIR = "services/nt-webhook"
 DEFAULT_ADDON_DIR = r"Documents\NinjaTrader 8\bin\Custom\AddOns"
+
+# Repo-tracked AddOns that are intentionally NOT deployed to nt-windows. Their
+# absence from the box is the designed state, so it is not `missing_on_box`
+# (#2156 item 6). Presence is still checked: a copy that does land on the box is
+# compared against the repo and any drift reports normally.
+UNDEPLOYED_BY_DESIGN = frozenset({
+    # #1617 review candidate; its header says it is "not NinjaScript-compiled,
+    # loaded, or deployed". Remove from this set when it is deployed.
+    "RalphCopierNativeObserver.cs",
+})
 
 # Matches `private const string ADDON_VERSION = "v2026-08-08-issue1500";`
 VERSION_RE = re.compile(rb'ADDON_VERSION\s*=\s*"([^"]*)"')
@@ -245,6 +258,8 @@ def evaluate(repo: dict[str, bytes], deployed: dict[str, bytes], ignore_untracke
         repo_version = extract_version(repo_raw)
 
         if name not in deployed:
+            if name in UNDEPLOYED_BY_DESIGN:
+                continue
             findings.append(Finding(
                 file=name, kind="missing_on_box",
                 deployed_version="absent", repo_version=repo_version,
@@ -338,7 +353,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     findings = evaluate(repo, deployed, args.ignore_untracked)
     drifted_files = {finding.file for finding in findings}
-    in_parity = sorted(set(repo) - drifted_files)
+    undeployed = sorted(name for name in repo if name in UNDEPLOYED_BY_DESIGN and name not in deployed)
+    in_parity = sorted(set(repo) - drifted_files - set(undeployed))
 
     if args.json:
         print(json.dumps({
@@ -346,11 +362,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "ref": args.ref,
             "tracked": sorted(repo),
             "in_parity": in_parity,
+            "undeployed_by_design": undeployed,
             "findings": [asdict(finding) for finding in findings],
         }, sort_keys=True))
     else:
         for name in in_parity:
             print(f"OK: {name} version={extract_version(repo[name])} sha={sha(normalize(repo[name]))[:16]}")
+        for name in undeployed:
+            print(f"SKIP: {name} undeployed_by_design (absent from the box as intended)")
         for finding in findings:
             print(format_finding(finding))
 
