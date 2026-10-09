@@ -68,9 +68,10 @@ def _strategy(**overrides) -> SimpleNamespace:
 
 
 def _ng_state(*, fill=True, reject=True, master=True, follower_price=3.119,
-              closed=False, protected=False):
+              net_qty=2, protected=False):
     return {
-        "follower_closed": closed,
+        "follower_net_qty": net_qty,
+        "follower_closed": net_qty is not None and net_qty <= 0,
         "protective_stop_working": protected,
         "follower_fill": (
             {
@@ -350,12 +351,28 @@ async def test_failed_send_is_retried_on_next_poll_then_done():
     assert [c.kwargs["check_dedup"] for c in calls] == [True, False]
 
 
+def _attempt_clock(ex):
+    """Watch-clock seconds (poll index * 2s) at which each notify happened."""
+    polls: list[int] = []
+
+    async def _notify(*_a, **_k):
+        polls.append(ex._lookup_copy_follower_state.call_count)
+        return "failed"
+
+    ex._notify_copy_follower_alert = AsyncMock(side_effect=_notify)
+    return lambda: [(p - 1) * executor_mod._COPY_FOLLOWER_WATCH_POLL_INTERVAL_S for p in polls]
+
+
 @pytest.mark.asyncio
-async def test_failed_sends_are_bounded():
+async def test_failed_sends_back_off_across_the_window_and_are_bounded():
     ex = _executor([_ng_state(master=False)])
-    ex._notify_copy_follower_alert = AsyncMock(return_value="failed")
+    clock = _attempt_clock(ex)
     await _run(ex)
-    assert len(_naked_calls(ex)) == executor_mod._COPY_FOLLOWER_ALERT_MAX_ATTEMPTS
+    # ~0s / 10s / 30s / 60s on the 2s poll grid: an outage of up to ~60s
+    # still gets the page out; never more than 4 attempts.
+    assert clock() == [0.0, 10.0, 30.0, 60.0]
+    assert executor_mod._COPY_FOLLOWER_ALERT_MAX_ATTEMPTS == 4
+    assert clock()[-1] < executor_mod._COPY_FOLLOWER_WATCH_WINDOW_S
 
 
 @pytest.mark.asyncio
@@ -383,12 +400,21 @@ async def test_divergence_alert_is_retried_too():
 
 
 @pytest.mark.asyncio
-async def test_closing_follower_execution_suppresses_naked_page(caplog):
-    ex = _executor([_ng_state(closed=True, master=False)])
+async def test_full_follower_exit_suppresses_naked_page(caplog):
+    ex = _executor([_ng_state(net_qty=0, master=False)])   # 2 in / 2 out
     with caplog.at_level(logging.INFO, logger="src.live.executor"):
         await _run(ex)
     assert _naked_calls(ex) == []
     assert caplog.text.count("copy_follower_naked_suppressed") == 1
+
+
+@pytest.mark.asyncio
+async def test_partial_follower_exit_still_pages_with_remaining_qty():
+    ex = _executor([_ng_state(net_qty=1, master=False)])   # 2 in / 1 out
+    await _run(ex)
+    calls = _naked_calls(ex)
+    assert len(calls) == 1
+    assert "LONG x1 (net open)" in calls[0].args[4]
 
 
 @pytest.mark.asyncio
@@ -570,7 +596,7 @@ def test_lookup_sql_matches_root_account_and_any_order_name(monkeypatch):
                              order_name="External", stop_price=3.155, nt_time=SINCE,
                              native_reason=None, instrument="NG NOV26")
     master = SimpleNamespace(id=22595, avg_entry_price=3.261, opened_at=MASTER_OPENED)
-    exposure = SimpleNamespace(follower_closed=False, protective_stop_working=False)
+    exposure = SimpleNamespace(follower_net_qty=2, protective_stop_working=False)
     db = _FakeDB([fill, reject, exposure, master])
     monkeypatch.setattr(executor_mod, "get_db", lambda: _fake_get_db(db))
     ex = StrategyExecutor.__new__(StrategyExecutor)
@@ -598,8 +624,10 @@ def test_lookup_sql_matches_root_account_and_any_order_name(monkeypatch):
     assert "split_part(instrument, ' ', 1) = :root" in reject_sql
     assert reject_params["action"] == "Buy"
     exposure_sql, exposure_params = sqls[2]
-    assert "AS follower_closed" in exposure_sql and "AS protective_stop_working" in exposure_sql
-    assert exposure_params["close_side"] == "Short"
+    assert "AS follower_net_qty" in exposure_sql and "AS protective_stop_working" in exposure_sql
+    assert "DISTINCT ON" in exposure_sql   # replay de-duplication
+    assert exposure_params["close_side"] == "Short" and exposure_params["entry_side"] == "Long"
+    assert state["follower_net_qty"] == 2
     assert "Working" in exposure_sql and "Cancelled" in exposure_params["terminal"]
     master_sql, master_params = sqls[3]
     assert "FROM live_positions" in master_sql and "closed_at IS NULL" in master_sql
@@ -679,7 +707,8 @@ def test_real_sql_ng_incident_shape(monkeypatch):
         conn.execute(text("""
             DROP TABLE IF EXISTS nt_executions, nt_order_events, live_positions;
             CREATE TABLE nt_executions(id serial primary key, account text, instrument text,
-              side text, price numeric, quantity int, nt_time timestamptz, order_id text);
+              side text, price numeric, quantity int, nt_time timestamptz, order_id text,
+              execution_id text);
             CREATE TABLE nt_order_events(id bigserial primary key, account varchar,
               instrument varchar, order_id varchar, order_action varchar, order_type varchar,
               order_state varchar, order_name varchar, stop_price double precision,
@@ -750,17 +779,25 @@ def test_real_sql_ng_incident_shape(monkeypatch):
         """))
     assert _again()["protective_stop_working"] is False   # cancelled -> naked again
 
-    # (a) a closing-side follower execution after the entry fill -> flat/flattening.
+    # (a) NET exposure: only a full exit counts as flat.
+    assert state["follower_net_qty"] == 2
     with engine.begin() as conn:
         conn.execute(text("""
-            INSERT INTO nt_executions(account, instrument, side, price, quantity, nt_time, order_id) VALUES
-              ('BX103090-11', 'NGX NOV26', 'Short', 9.9, 1, '2026-10-08 16:19:40+00', 'other-root-close');
+            INSERT INTO nt_executions(account, instrument, side, price, quantity, nt_time, order_id, execution_id) VALUES
+              ('BX103090-11', 'NGX NOV26', 'Short', 9.9, 1, '2026-10-08 16:19:40+00', 'other-root-close', 'x-o'),
+              ('BX103090-11', 'NG NOV26', 'Short', 3.10, 1, '2026-10-08 16:20:00+00', 'close-1', 'x-c1'),
+              -- Rithmic reconnect replays the same execution: must not double-count.
+              ('BX103090-11', 'NG NOV26', 'Short', 3.10, 1, '2026-10-08 16:20:00+00', 'close-1', 'x-c1');
         """))
-    assert _again()["follower_closed"] is False            # another root never counts
+    partial = _again()                                      # 2 in / 1 out
+    assert partial["follower_net_qty"] == 1
+    assert partial["follower_closed"] is False
     with engine.begin() as conn:
         conn.execute(text("""
-            INSERT INTO nt_executions(account, instrument, side, price, quantity, nt_time, order_id) VALUES
-              ('BX103090-11', 'NG NOV26', 'Short', 3.10, 2, '2026-10-08 16:20:00+00', 'close-1');
+            INSERT INTO nt_executions(account, instrument, side, price, quantity, nt_time, order_id, execution_id) VALUES
+              ('BX103090-11', 'NG NOV26', 'Short', 3.09, 1, '2026-10-08 16:20:05+00', 'close-2', 'x-c2');
         """))
-    assert _again()["follower_closed"] is True
+    full = _again()                                         # 2 in / 2 out
+    assert full["follower_net_qty"] == 0
+    assert full["follower_closed"] is True
     engine.dispose()

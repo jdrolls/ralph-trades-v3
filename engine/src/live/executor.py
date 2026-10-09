@@ -1181,9 +1181,11 @@ _COPY_FOLLOWER_FILL_PAIR_WINDOW_S = 10.0
 # A CRITICAL "stop through market" divergence also needs at least this many
 # adverse ticks, so a tight-SL seat's ordinary slippage cannot page CRITICAL.
 _COPY_FILL_DIVERGENCE_CRITICAL_MIN_TICKS = 4.0
-# Bounded retries for a copy-follower alert whose Telegram send failed; each
-# retry happens on a later poll inside the watch window.
-_COPY_FOLLOWER_ALERT_MAX_ATTEMPTS = 3
+# Bounded retries for a copy-follower alert whose Telegram send failed, spread
+# across the watch window so a multi-second Telegram outage cannot exhaust them:
+# delays (watch-clock seconds) after attempt N -> attempts at ~0s/10s/30s/60s.
+_COPY_FOLLOWER_ALERT_RETRY_DELAYS_S = (10.0, 20.0, 30.0)
+_COPY_FOLLOWER_ALERT_MAX_ATTEMPTS = len(_COPY_FOLLOWER_ALERT_RETRY_DELAYS_S) + 1
 # Protective-stop lifecycle states that mean the stop is no longer protecting.
 # (prod nt_order_events states, 7d sample 2026-10-08: Initialized, Submitted,
 # Accepted, Working, Filled, PartFilled, CancelPending, CancelSubmitted,
@@ -1257,11 +1259,16 @@ def _fmt_px(value) -> str:
 def _format_naked_follower_alert(
     *, follower_account: str, master_account: str, strategy_id: int,
     strategy_name: str, instrument: str, action: str, follower_fill,
-    master_fill, stop_price, reason, order_name, tick_size,
+    master_fill, stop_price, reason, order_name, tick_size, open_qty=None,
 ) -> str:
     """#2122: CRITICAL naked-follower page body (HTML-escaped)."""
     esc = lambda v: html.escape(str(v), quote=True)  # noqa: E731
     side = "LONG" if action == "Buy" else "SHORT"
+    if open_qty is not None:
+        try:
+            side = f"{side} x{int(open_qty)} (net open)"
+        except (TypeError, ValueError):
+            pass
     gap = _copy_fill_gap_ticks(master_fill, follower_fill, action, tick_size)
     if master_fill is None:
         master_line = "master fill not yet booked"
@@ -8900,11 +8907,12 @@ class StrategyExecutor:
         tick_size = getattr(strategy, "tick_size", None)
         # Each alert is done once DELIVERED or deliberately SUPPRESSED (forward-
         # test seat, Telegram mode gate, no transport, dedup by an earlier fire),
-        # or after _COPY_FOLLOWER_ALERT_MAX_ATTEMPTS failed sends. A transient
-        # Telegram failure is retried on later polls inside the window.
-        naked = {"type": "copy_follower_naked", "attempts": 0, "done": False}
+        # or after _COPY_FOLLOWER_ALERT_MAX_ATTEMPTS failed sends. A failed send
+        # is retried on a later poll after _COPY_FOLLOWER_ALERT_RETRY_DELAYS_S
+        # (watch-clock seconds, so the schedule is deterministic).
+        naked = {"type": "copy_follower_naked", "attempts": 0, "done": False, "next_at": 0.0}
         divergence = {"type": "copy_fill_divergence", "attempts": 0, "done": False,
-                      "evaluated": False, "pending": None}
+                      "next_at": 0.0, "evaluated": False, "pending": None}
         naked_suppressed_logged = False
         lookup_warned = False
         waited_s = 0.0
@@ -8946,18 +8954,19 @@ class StrategyExecutor:
                                     rejected.get("order_id"),
                                 )
                                 naked_suppressed_logged = True
-                        else:
+                        elif waited_s >= naked["next_at"]:
                             if naked["attempts"] == 0:
                                 log.critical(
                                     "copy_follower_naked: strategy_id=%d master=%s follower=%s "
                                     "instrument=%s follower_fill=%s master_fill=%s stop_price=%s "
-                                    "order_name=%s native_reason=%s (#2122)",
+                                    "order_name=%s native_reason=%s net_qty=%s (#2122)",
                                     strategy.id, master_account, follower_account, instrument,
                                     fill.get("price"), master_fill, rejected.get("stop_price"),
                                     rejected.get("order_name"), rejected.get("native_reason"),
+                                    state.get("follower_net_qty"),
                                 )
                             await self._attempt_copy_follower_alert(
-                                strategy, naked, subject, SEVERITY_CRITICAL,
+                                strategy, naked, subject, waited_s, SEVERITY_CRITICAL,
                                 _format_naked_follower_alert(
                                     follower_account=follower_account,
                                     master_account=master_account,
@@ -8967,6 +8976,7 @@ class StrategyExecutor:
                                     stop_price=rejected.get("stop_price"),
                                     reason=rejected.get("native_reason"),
                                     order_name=rejected.get("order_name"), tick_size=tick_size,
+                                    open_qty=state.get("follower_net_qty"),
                                 ),
                             )
                     if not divergence["evaluated"] and master is not None:
@@ -8977,9 +8987,12 @@ class StrategyExecutor:
                         )
                         if divergence["pending"] is None:
                             divergence["done"] = True
-                    if divergence["pending"] is not None and not divergence["done"]:
+                    if (
+                        divergence["pending"] is not None and not divergence["done"]
+                        and waited_s >= divergence["next_at"]
+                    ):
                         await self._attempt_copy_follower_alert(
-                            strategy, divergence, subject, *divergence["pending"],
+                            strategy, divergence, subject, waited_s, *divergence["pending"],
                         )
                 if naked["done"] and divergence["done"]:
                     return
@@ -9000,9 +9013,13 @@ class StrategyExecutor:
             )
 
     async def _attempt_copy_follower_alert(
-        self, strategy: LiveStrategy, alert: dict, subject: str, severity: str, msg: str,
+        self, strategy: LiveStrategy, alert: dict, subject: str, now_s: float,
+        severity: str, msg: str,
     ) -> None:
         """#2122: one bounded delivery attempt; updates ``alert`` in place.
+
+        ``now_s`` is the watcher's own clock; after a failure the next attempt
+        is not before ``now_s + _COPY_FOLLOWER_ALERT_RETRY_DELAYS_S[n-1]``.
 
         Dedup (``should_fire``) is consulted only on the FIRST attempt: it
         records the fire before transport, so consulting it again would turn a
@@ -9021,6 +9038,8 @@ class StrategyExecutor:
             )
             status = "failed"
         alert["attempts"] += 1
+        if status == "failed" and alert["attempts"] < _COPY_FOLLOWER_ALERT_MAX_ATTEMPTS:
+            alert["next_at"] = now_s + _COPY_FOLLOWER_ALERT_RETRY_DELAYS_S[alert["attempts"] - 1]
         if status != "failed" or alert["attempts"] >= _COPY_FOLLOWER_ALERT_MAX_ATTEMPTS:
             alert["done"] = True
             if status == "failed":
@@ -9145,7 +9164,7 @@ class StrategyExecutor:
         """#2122: one bounded read of the follower's post-entry evidence.
 
         Returns ``{"follower_fill", "rejected_stop", "master_position"}`` (each a
-        dict or None) plus ``follower_closed`` / ``protective_stop_working``
+        dict or None) plus ``follower_net_qty`` / ``follower_closed`` (net <= 0) / ``protective_stop_working``
         booleans, read only when a rejected stop exists. Instrument identity is the #898 collision-safe ROOT
         (``split_part`` first-token equality — NG never matches NGX), account
         match is case-insensitive, and every nt_* read is forward-only from the
@@ -9204,21 +9223,31 @@ class StrategyExecutor:
             }).fetchone()
             exposure_row = None
             if reject_row is not None:
-                # CURRENT exposure/protection (no upper time bound): a closing-
-                # side follower execution after the entry fill means the follower
-                # is flat or flattening; a protective stop order that reached
-                # Working/Accepted with no terminal row for the same order_id
-                # means a stop IS protecting. NT rows for one order can arrive
-                # out of order, hence the per-order_id NOT EXISTS.
+                # CURRENT exposure/protection (no upper time bound). Net follower
+                # exposure from the entry fill onward = entry-side qty minus
+                # closing-side qty; only net <= 0 counts as flat (a partial
+                # exit leaves the rest naked). Executions are de-duplicated by
+                # execution_id so a Rithmic reconnect replay cannot double-count.
+                # A protective stop order that reached Working/Accepted with no
+                # terminal row for the same order_id means a stop IS protecting.
+                # NT rows for one order can arrive out of order, hence the
+                # per-order_id NOT EXISTS.
                 exposure_row = db.execute(text("""
                     SELECT
-                      EXISTS (
-                        SELECT 1 FROM nt_executions
-                         WHERE LOWER(account) = LOWER(:account)
-                           AND split_part(instrument, ' ', 1) = :root
-                           AND side = :close_side
-                           AND nt_time > :fill_time
-                      ) AS follower_closed,
+                      (SELECT COALESCE(SUM(CASE WHEN x.side = :entry_side
+                                                THEN x.quantity ELSE -x.quantity END), 0)
+                         FROM (
+                           SELECT DISTINCT ON (COALESCE(execution_id, 'id:' || id::text))
+                                  side, quantity
+                             FROM nt_executions
+                            WHERE LOWER(account) = LOWER(:account)
+                              AND split_part(instrument, ' ', 1) = :root
+                              AND side IN (:entry_side, :close_side)
+                              AND nt_time >= :fill_time
+                              AND NOT (side = :close_side AND nt_time = :fill_time)
+                            ORDER BY COALESCE(execution_id, 'id:' || id::text)
+                         ) x
+                      ) AS follower_net_qty,
                       EXISTS (
                         SELECT 1 FROM nt_order_events w
                          WHERE LOWER(w.account) = LOWER(:account)
@@ -9237,6 +9266,7 @@ class StrategyExecutor:
                       ) AS protective_stop_working
                 """), {
                     "account": follower_account, "root": root, "action": action,
+                    "entry_side": side,
                     "close_side": "Short" if action == "Buy" else "Long",
                     "fill_time": fill_row.nt_time, "since_ts": since_aware,
                     "terminal": list(_COPY_FOLLOWER_STOP_TERMINAL_STATES),
@@ -9250,8 +9280,14 @@ class StrategyExecutor:
                  ORDER BY id DESC
                  LIMIT 1
             """), {"sid": strategy_id, "since_naive": since_naive}).fetchone()
+        net_qty = (
+            int(exposure_row.follower_net_qty)
+            if exposure_row is not None and exposure_row.follower_net_qty is not None
+            else None
+        )
         return {
-            "follower_closed": bool(exposure_row.follower_closed) if exposure_row else False,
+            "follower_net_qty": net_qty,
+            "follower_closed": net_qty is not None and net_qty <= 0,
             "protective_stop_working": (
                 bool(exposure_row.protective_stop_working) if exposure_row else False
             ),
