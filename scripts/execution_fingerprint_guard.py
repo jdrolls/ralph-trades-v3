@@ -318,6 +318,10 @@ def discover_callees(root: Path, path: str, symbol: str, cache: dict) -> tuple:
         if isinstance(owner, ast.ClassDef):
             owner_name, owner_methods = symbol.rsplit(".", 1)[0], _defined_functions(owner.body)
     target_funcs: dict = {}
+    nested_defs = {
+        n.name for n in ast.walk(node)
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n is not node
+    }
     resolved, unresolved = set(), []
     for sub in ast.walk(node):
         if not isinstance(sub, ast.Call):
@@ -336,13 +340,15 @@ def discover_callees(root: Path, path: str, symbol: str, cache: dict) -> tuple:
         elif (
             isinstance(func, ast.Attribute)
             and isinstance(func.value, ast.Name)
-            and func.value.id in ("self", "cls")
+            and func.value.id in ("self", "cls", owner_name)
             and owner_name
             and func.attr in owner_methods
         ):
             ref = f"{path}::{owner_name}.{func.attr}"
         if ref is not None:
             resolved.add(ref)
+        elif isinstance(func, ast.Name) and func.id in nested_defs:
+            continue  # defined inside the mapped function: already part of its hash
         else:
             try:
                 unresolved.append(ast.unparse(func))

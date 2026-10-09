@@ -853,6 +853,26 @@
           "path": "engine/src/live/stale_tick_detector.py",
           "symbol": "_NUMERIC_MONTH_YEAR",
           "sha256": "sha256:c7a564de0bcec810d29d12649328e02ac5155142ed3a3b1ccb10ffe6325bf93a"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._close_intent_claim_refused_as_latched",
+          "sha256": "sha256:b8b11bf83f16de635d974327e93f00bda41c7f9cc60de80b6505230080d6dde7"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._offload_through_cancel",
+          "sha256": "sha256:822de28f54157a70d6d77a81b92880ac1a14d322011a202acfc3fa5c14669944"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._orphan_gate_lock_for",
+          "sha256": "sha256:c9880f987170326330b5d488f5e46e350dad0f227c82f9efadd94492d8fbb9c1"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._close_intent_latched",
+          "sha256": "sha256:dbeeb07fdd14e4ddee0c8f8b020f8de523e536c87f3a5c5b652fb031a207254e"
         }
       ],
       "acknowledgments": []
