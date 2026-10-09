@@ -77,7 +77,7 @@
       "engine/src/live/copy_episode.py": "sha256:320517b346551e14281834d2cacaa5b9741f540d5056c8b2ed74ee1135e7e00c",
       "engine/src/live/execution_contract.py": "sha256:7c555e8c8ce099106b59d248d2122f033020a5c333fea04c7e26f7b1fc991895",
       "engine/src/live/execution_ledger.py": "sha256:b0f9a15bc588289a5bc660d336119d0a9b73c2c918d99629416716c677095528",
-      "engine/src/live/executor.py": "sha256:eb8dafa591c1f103b2d48caf43247e477f8a8dcc3a07aa88a27b1195ccaad25f",
+      "engine/src/live/executor.py": "sha256:4e4f5f37d8798a9bbf21f506a9c7a6a01727b720d4d38929a02e7890173a58b5",
       "engine/src/live/feature_router.py": "sha256:dbd9af58eeb1518e095ca5ecd5429e3b0230b0ee1c155539efb26dfeb4dd9885",
       "engine/src/live/risk.py": "sha256:94442d03fb5e77ac5d9432f4aafac02a85959802b6e8af28731d349a9fa8b1d5",
       "engine/src/live/session.py": "sha256:8bb2c6e4c7f9ab377e8d3141841f7581c11b5a8e7df7c5a145d14a36a791bc21",
@@ -1364,7 +1364,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._reconcile_positions",
-          "sha256": "sha256:7ecd52a05b086fc643d39ec33cc7aee58b7e3045ae5779d915c28b64a8ef7b9a"
+          "sha256": "sha256:6a4d8de283c71dca0a36340c4ddfc2399caefde306f7c7d7a3135652996b1e9d"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -1714,7 +1714,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._check_fills_crosstrade",
-          "sha256": "sha256:57ce81564d3812b269c0d73f0ae44e647231cfc2c2fe097e0da2304bd5e62948"
+          "sha256": "sha256:6552bf21748bbf6c6d552e7c882df3395e780d018e53f2ac2b197426e77b0ec4"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -1723,8 +1723,18 @@
         },
         {
           "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._read_open_ledger_quantity_bounded",
+          "sha256": "sha256:7e83202d445f7112f7f4cde9190dd3c4eca3b53a468ed3e998db79ff7e95d0b4"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._broker_contradiction_verdict",
+          "sha256": "sha256:a62586b1069926ff7a175f6150d0ff047ad2a9d46f51af3eb7f1392f237170c9"
+        },
+        {
+          "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._contain_broker_position_contradiction",
-          "sha256": "sha256:f0c03436116a03bea14772258d27838585168ce1da0ecae1d8e82e54c540cdd8"
+          "sha256": "sha256:cf227775054e3a5a70c854d00f3ba81792aab4890de83dded8514e2bf21dacb2"
         },
         {
           "path": "engine/src/live/executor.py",
