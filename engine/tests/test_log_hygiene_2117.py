@@ -320,3 +320,25 @@ def test_filter_keeps_record_with_bad_repr_exc_and_flaky_str_arg():
     out = stream.getvalue()
     assert "unrenderable exc_info" in out
     assert "execution order rejected" in out
+
+
+def test_fallback_survives_unrenderable_msg_and_args():
+    class BadStr:
+        def __str__(self):
+            raise RuntimeError("no str")
+
+    class BadRepr:
+        def __repr__(self):
+            raise RuntimeError("no repr")
+
+        __str__ = __repr__
+
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.addFilter(SecretRedactingFilter())
+    handler.handle(_record(BadStr(), (url,)))
+    handler.handle(_record("a %s %s", (BadRepr(), url, "extra")))
+    out = stream.getvalue()
+    assert out.count("unformattable log args") == 2
+    assert TG_TOKEN not in out

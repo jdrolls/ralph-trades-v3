@@ -44,6 +44,14 @@ def redact_secrets(text: str) -> str:
     return _CROSSTRADE_SEND_RE.sub("/v1/send/<redacted>/<redacted>", text)
 
 
+def _safe_text(render, obj) -> str:
+    """``render(obj)`` that never raises — fallback paths must not drop a record."""
+    try:
+        return render(obj)
+    except Exception:
+        return f"<unrenderable {type(obj).__name__}>"
+
+
 class SecretRedactingFilter(logging.Filter):
     """Handler filter that redacts secrets from the rendered message and traceback.
 
@@ -66,8 +74,13 @@ class SecretRedactingFilter(logging.Filter):
         except Exception:
             # Malformed %-args: logging's handleError would print the raw msg and
             # args to stderr (the journal). Collapse them into one redacted string.
+            args = record.args
+            if isinstance(args, tuple):
+                args_text = "(" + ", ".join(_safe_text(repr, a) for a in args) + ")"
+            else:
+                args_text = _safe_text(repr, args)
             record.msg = redact_secrets(
-                f"{record.msg} (unformattable log args: {record.args!r})"
+                f"{_safe_text(str, record.msg)} (unformattable log args: {args_text})"
             )
             record.args = None
         else:
@@ -85,11 +98,7 @@ class SecretRedactingFilter(logging.Filter):
                 # Unrenderable exc_info would make the handler drop the record;
                 # keep the message and a redacted summary instead.
                 exc_info, record.exc_info = record.exc_info, None
-                try:
-                    summary = repr(exc_info)
-                except Exception:
-                    summary = "<unrepresentable>"
-                record.exc_text = f"(unrenderable exc_info: {summary})"
+                record.exc_text = f"(unrenderable exc_info: {_safe_text(repr, exc_info)})"
         if record.exc_text:
             record.exc_text = redact_secrets(record.exc_text)
 
