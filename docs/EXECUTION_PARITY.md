@@ -562,8 +562,8 @@ This is intentional: a change to execution cannot pass silently. The cost is mor
 |---|---|---|
 | Logger | `log.*` (~860) | Logging calls are hashed in the calling function |
 | Standard library and third-party | `datetime`, `pd`, `np`, `asyncio`, `math`, `time`, `ZoneInfo`, SQLAlchemy `text` / `db.execute` | Not repo code; dependency upgrades are outside the fingerprint |
-| Methods on injected collaborators | `self.ct_trader.{place_bracket, place_limit_bracket, place_order, flatten_position}` | The CrossTrade order and flatten methods, and `CrossTradeClient.send_webhook`, are mapped explicitly in `crosstrade_route_protocol_order_type` |
-| Unmapped broker methods | `self.ct_trader.get_{positions, orders, executions}` (broker reads), `self.trader.*` and `self.contracts.*` (Tradovate fallback), `self.md_feed.{get_bars, is_ready}` (IBKR feed), `self.client.send_webhook` | Not mapped |
+| Broker methods on injected objects | `self.ct_trader.*`, `self.trader.*`, `self.client.*`, and the `ct_trader.*` calls in `_flatten_recovery` | Mapped explicitly in `crosstrade_route_protocol_order_type`: the `CrossTradeTrader` place, flatten, cancel and read methods; `CrossTradeClient.send_webhook`, `_request` and `_rate_limit`; and the `TradovateTrader` place, cancel, modify, flatten and read methods |
+| Still unmapped | `self.contracts.*` (Tradovate contract lookup) and `self.md_feed.{get_bars, is_ready}` (IBKR market-data feed) | Inputs to signals and contracts, not order mechanics. Listed as a gap |
 | Methods on data objects | `strategy.*`, `account.*`, row and evidence objects | `strategy.session.is_active` resolves to the mapped `SessionConfig.is_active` |
 | Strategy implementations | `module.generate_signals`, through `_get_strategy_module` | Strategy alpha: identified by winner and parameters, not by the execution fingerprint |
 
