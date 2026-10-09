@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -457,6 +458,76 @@ def test_sol_probe_division_by_zero_in_send_order_now_log_trips_guard(tmp_path):
         ("semantic_change_without_bump", "executor_order_translation")]
 
 
+def _single_problem(problems):
+    return [(p["code"], p["component"]) for p in problems]
+
+
+def test_sol_probe_emergency_flatten_returning_immediately_trips_guard(tmp_path):
+    """Sol round 3: fault-only containment still changes execution."""
+    manifest = _copy_repo_subset(tmp_path)
+    _mutate(tmp_path / "engine/src/live/executor.py",
+            "        loop (~60s) to catch it as an orphan.\n        \"\"\"\n",
+            "        loop (~60s) to catch it as an orphan.\n        \"\"\"\n        return\n")
+    problems = guard.check(tmp_path, manifest)
+    assert _single_problem(problems) == [("semantic_change_without_bump", "executor_order_translation")]
+    assert "engine/src/live/executor.py::StrategyExecutor._sl_reject_emergency_flatten" in problems[0]["symbols"]
+
+
+def test_sol_probe_faithful_bypass_flip_trips_guard(tmp_path):
+    manifest = _copy_repo_subset(tmp_path)
+    _mutate(tmp_path / "engine/src/live/executor.py", "if self.risk.backtest_faithful:", "if False:")
+    problems = guard.check(tmp_path, manifest)
+    assert _single_problem(problems) == [("semantic_change_without_bump", "executor_order_translation")]
+    assert "engine/src/live/executor.py::StrategyExecutor._live_only_entry_block" in problems[0]["symbols"]
+
+
+def test_sol_probe_can_trade_dll_removal_trips_guard(tmp_path):
+    manifest = _copy_repo_subset(tmp_path)
+    _mutate(tmp_path / "engine/src/live/risk.py",
+            "if daily_loss_limit is not None and daily_loss_limit > 0 and daily_pnl <= -daily_loss_limit:",
+            "if False:")
+    problems = guard.check(tmp_path, manifest)
+    assert _single_problem(problems) == [("semantic_change_without_bump", "executor_order_translation")]
+    assert "engine/src/live/risk.py::RiskManager.can_trade" in problems[0]["symbols"]
+
+
+def test_waiver_with_order_effect_is_rejected(tmp_path):
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "scripts" / "archetype_verify.py").write_text(AV_TEMPLATE.format(version="sizing/v1"))
+    (tmp_path / "pkg" / "mod.py").write_text(textwrap.dedent(\'\'\'
+        class Exec:
+            def _notify_and_pause(self, sid):
+                self._failure_pause_until[sid] = 1
+
+            def send(self, sid):
+                self._notify_and_pause(sid)
+    \'\'\'))
+    manifest = {
+        "schema": guard.MANIFEST_SCHEMA,
+        "excluded_from_execution_components": [],
+        "waived_dependencies": [],
+        "waived_callees": [{"ref": "pkg/mod.py::Exec._notify_and_pause", "reason": "looks like a notifier"}],
+        "components": {"sizing": {"recorded_version": "sizing/v1",
+                                  "sources": [{"path": "pkg/mod.py", "symbol": "Exec.send"}],
+                                  "acknowledgments": []}},
+    }
+    path = tmp_path / "scripts" / "execution_fingerprint_sources.json"
+    path.write_text(json.dumps(manifest))
+    guard.record(tmp_path, path)
+    problems = guard.check(tmp_path, path)
+    assert [p["code"] for p in problems] == ["waiver_has_order_effect"]
+    assert "_failure_pause_until" in problems[0]["message"]
+
+
+def test_every_committed_waiver_passes_the_order_effect_audit():
+    manifest = json.loads(MANIFEST_PATH.read_text())
+    cache: dict = {}
+    for w in manifest["waived_callees"]:
+        assert guard.waiver_order_effects(REPO, w["ref"], cache) == [], w["ref"]
+        assert len(w["reason"]) > 20, w
+
+
 CALLEE_MODULE = textwrap.dedent('''
     def _leaf(x):
         return x / 2.0
@@ -525,6 +596,74 @@ def test_unresolvable_calls_are_reported_not_failed(tmp_path):
     resolved, unresolved = guard.discover_callees(tmp_path, "pkg/mod.py", "f", {})
     assert resolved == set()
     assert set(unresolved) == {"getattr(client, 'send')", "getattr", "client.place", "len"}
+
+
+# --------------------------------------------------------------------------
+# Matrix <-> guard consistency: the behavior matrix and the manifest cannot drift.
+# --------------------------------------------------------------------------
+
+DOC_PATH = REPO / "docs" / "EXECUTION_PARITY.md"
+_ROW = re.compile(r"^\| (SG|RL|DS|FL|CP)-\d+ \|")
+_TOKEN = re.compile(r"`([^`]+)`")
+_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _matrix_function_names() -> set:
+    names = set()
+    for line in DOC_PATH.read_text().splitlines():
+        if not _ROW.match(line):
+            continue
+        location = line.split("|")[3]
+        for token in _TOKEN.findall(location):
+            token = token.split("::")[-1]
+            parts = token.split(".")
+            if not all(_IDENT.match(p) for p in parts):
+                continue
+            # keep Class.member qualification, drop module prefixes (copy_episode.x)
+            if len(parts) > 1 and not parts[-2][:1].isupper():
+                parts = parts[-1:]
+            names.add(".".join(parts[-2:]) if len(parts) > 1 else parts[-1])
+    return names
+
+
+def _documented_out_of_guard() -> dict:
+    text = DOC_PATH.read_text()
+    section = text.split("### Matrix functions outside the guard", 1)[1].split("\n## ", 1)[0].split("\n### ", 1)[0]
+    out = {}
+    for line in section.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) >= 2 and cells[0].startswith("`"):
+            for token in _TOKEN.findall(cells[0]):
+                out[token.split("::")[-1]] = cells[1]
+    return out
+
+
+def test_every_matrix_function_is_guarded_or_documented_out_of_scope():
+    manifest = json.loads(MANIFEST_PATH.read_text())
+    symbols = {s["symbol"] for c in manifest["components"].values() for s in c["sources"]}
+    last_parts = {s.split(".")[-1] for s in symbols}
+    outside = _documented_out_of_guard()
+    missing = []
+    for name in sorted(_matrix_function_names()):
+        if "." in name:
+            covered = name in symbols or any(s.endswith("." + name) for s in symbols)
+        else:
+            covered = name in last_parts
+        if not covered and name not in outside:
+            missing.append(name)
+    assert not missing, (
+        "matrix functions neither mapped in scripts/execution_fingerprint_sources.json nor listed under "
+        f"'Matrix functions outside the guard' in docs/EXECUTION_PARITY.md: {missing}"
+    )
+    for name, why in outside.items():
+        assert why and len(why) > 10, f"out-of-guard entry {name!r} needs a justification"
+
+
+def test_out_of_guard_entries_are_not_secretly_mapped():
+    manifest = json.loads(MANIFEST_PATH.read_text())
+    last_parts = {s["symbol"].split(".")[-1] for c in manifest["components"].values() for s in c["sources"]}
+    stale = [n for n in _documented_out_of_guard() if n.split(".")[-1] in last_parts]
+    assert not stale, f"documented as outside the guard but actually mapped (remove from the gaps table): {stale}"
 
 
 # --------------------------------------------------------------------------

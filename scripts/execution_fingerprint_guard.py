@@ -226,6 +226,25 @@ def _imported_names(root: Path, path: str, nodes: Iterable[ast.AST]) -> dict:
     return out
 
 
+_MODULE_IMPORTS: dict = {}
+
+
+def _module_imports(root: Path, path: str, tree: ast.Module) -> dict:
+    key = (str(root), path, id(tree))
+    if key not in _MODULE_IMPORTS:
+        _MODULE_IMPORTS[key] = _imported_names(root, path, tree.body)
+    return _MODULE_IMPORTS[key]
+
+
+def _docstring_node_ids(node: ast.AST) -> set:
+    ids = set()
+    for sub in ast.walk(node):
+        body = getattr(sub, "body", None)
+        if isinstance(body, list) and body and _is_docstring(body[0]):
+            ids.add(id(body[0].value))
+    return ids
+
+
 def _read(root: Path, path: str, cache: dict) -> str:
     if path not in cache:
         file_path = root / path
@@ -243,9 +262,9 @@ def discover_dependencies(root: Path, path: str, symbol: str, cache: dict) -> se
     node = _find_symbol(tree, symbol)
     if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return set()
-    node = _Strip().visit(copy.deepcopy(node))
+    # Docstrings contain no names, so discovery walks the parsed node directly.
     constants = _assigned_names(tree.body)
-    imports = _imported_names(root, path, tree.body)
+    imports = dict(_module_imports(root, path, tree))
     imports.update(_imported_names(root, path, ast.walk(node)))
     owner_name, owner_defaults = None, set()
     if "." in symbol:
@@ -254,6 +273,7 @@ def discover_dependencies(root: Path, path: str, symbol: str, cache: dict) -> se
             owner_name, owner_defaults = symbol.rsplit(".", 1)[0], _assigned_names(owner.body)
     target_constants: dict = {}
     settings_fields: Optional[set] = None
+    doc_ids = _docstring_node_ids(node)
     deps = set()
     for sub in ast.walk(node):
         if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
@@ -276,7 +296,8 @@ def discover_dependencies(root: Path, path: str, symbol: str, cache: dict) -> se
         setting = None
         if isinstance(sub, ast.Attribute) and _SETTING_NAME.match(sub.attr):
             setting = sub.attr
-        elif isinstance(sub, ast.Constant) and isinstance(sub.value, str) and _SETTING_NAME.match(sub.value):
+        elif (isinstance(sub, ast.Constant) and isinstance(sub.value, str) and id(sub) not in doc_ids
+              and _SETTING_NAME.match(sub.value)):
             setting = sub.value
         if setting:
             if settings_fields is None:
@@ -310,7 +331,7 @@ def discover_callees(root: Path, path: str, symbol: str, cache: dict) -> tuple:
     if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return set(), []
     module_funcs = _defined_functions(tree.body)
-    imports = _imported_names(root, path, tree.body)
+    imports = dict(_module_imports(root, path, tree))
     imports.update(_imported_names(root, path, ast.walk(node)))
     owner_name, owner_methods = None, set()
     if "." in symbol:
@@ -356,6 +377,59 @@ def discover_callees(root: Path, path: str, symbol: str, cache: dict) -> tuple:
                 unresolved.append(type(func).__name__)
     resolved.discard(f"{path}::{symbol}")
     return resolved, unresolved
+
+
+# A waived callee must be pure infrastructure (DB persistence, logging,
+# telemetry, notification, settings read).  This audit is the mechanical part
+# of that proof: it rejects a waiver whose body sends, cancels, flattens,
+# quarantines, pauses or latches, or mutates executor order/gate state.
+_ORDER_EFFECT_CALL = re.compile(
+    r"(flatten|cancel|place_order|place_bracket|place_limit_bracket|send_webhook|closeposition|"
+    r"quarantine|disable_strategy|enable_strategy|_set_daily_loss_latch|failure_pause|_execute_)",
+    re.IGNORECASE,
+)
+_ORDER_STATE_ATTR = re.compile(
+    r"^(_pending_orders|_pending_next_bar_entries|_failure_pause_until|_consecutive_failures|"
+    r"current_position|orphan_quarantined_at|orphan_recovery_suppressed|_last_entry_bar_time|"
+    r"entries_today|last_signal_time|_eval_pending_sim_accounts|_disabled_strategies|"
+    r"_daily_loss_latch\w*|_flatten_pending|_sl_overlap_flatten_pending|live_quantity|"
+    r"live_instrument_id|strategies|daily_pnl|unrealized_pnl)$"
+)
+_MUTATORS = frozenset({"pop", "discard", "add", "clear", "append", "update", "remove", "setdefault", "extend", "insert"})
+
+
+def waiver_order_effects(root: Path, ref: str, cache: dict) -> list:
+    """Order-affecting operations found in a waived function (empty == clean)."""
+    path, symbol = ref.split("::", 1)
+    node = _find_symbol(_parse(_read(Path(root), path, cache)), symbol)
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return []
+    found = []
+
+    def _state_target(t) -> Optional[str]:
+        while isinstance(t, ast.Subscript):
+            t = t.value
+        if isinstance(t, ast.Attribute) and _ORDER_STATE_ATTR.match(t.attr):
+            return t.attr
+        return None
+
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            func = sub.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            if name and _ORDER_EFFECT_CALL.search(name):
+                found.append(f"calls {name}()")
+            if isinstance(func, ast.Attribute) and func.attr in _MUTATORS:
+                attr = _state_target(func.value)
+                if attr:
+                    found.append(f"mutates {attr}.{func.attr}()")
+        elif isinstance(sub, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Delete)):
+            targets = sub.targets if isinstance(sub, (ast.Assign, ast.Delete)) else [sub.target]
+            for t in targets:
+                attr = _state_target(t)
+                if attr:
+                    found.append(f"assigns {attr}")
+    return sorted(set(found))
 
 
 def _symbol_hash(root: Path, path: str, symbol: str, cache: dict) -> str:
@@ -416,6 +490,21 @@ def check(root: Path, manifest_path: Path) -> list[dict]:
         if not str(w.get("reason", "")).strip():
             problems.append(_problem("waiver_without_reason", None, f"waiver {w.get('ref')!r} has no reason"))
     all_mapped = {_ref(src) for entry in components.values() for src in entry.get("sources", [])}
+    for w in manifest.get("waived_callees", []):
+        try:
+            effects = waiver_order_effects(root, w["ref"], cache)
+        except SymbolNotFound as exc:
+            problems.append(_problem("missing_symbol", None, f"waived callee no longer exists: {exc}", symbol=w["ref"]))
+            continue
+        if effects:
+            problems.append(_problem(
+                "waiver_has_order_effect", None,
+                f"waived callee {w['ref']} is not pure infrastructure ({'; '.join(effects)}); "
+                f"map it into a component instead of waiving it.",
+                symbols=[w["ref"]],
+            ))
+        if w["ref"] in all_mapped:
+            problems.append(_problem("waived_and_mapped", None, f"{w['ref']} is both mapped and waived", symbols=[w["ref"]]))
 
     for name in sorted(set(versions) - set(components)):
         problems.append(_problem(
