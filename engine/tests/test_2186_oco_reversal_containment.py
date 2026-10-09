@@ -105,6 +105,7 @@ class _DB:
         self.latency = latency
         self.fail_gate_write = fail_gate_write
         self.fail_row_mark = False
+        self.nt_executions: list[dict] = []
         self.executions: list[tuple[str, dict]] = []
         self.threads: set[str] = set()
         self.off_loop_ledger_reads = 0
@@ -149,6 +150,15 @@ class _DB:
         if "live_strategy_id = ANY(:strategy_ids)" in sql:
             return _Result(rows=[SimpleNamespace(**r) for r in self.ledger_rows
                                  if r["live_strategy_id"] in set(params["strategy_ids"])])
+        if "FROM nt_executions" in sql and "bracket_ids" in params:
+            acct = params["account"]
+            return _Result(rows=[
+                SimpleNamespace(**e) for e in self.nt_executions
+                if e["account"].strip().lower() == acct
+                and params["start_t"] <= e["nt_time"] <= params["end_t"]
+                and (e.get("matched_position_id") == params["pid"]
+                     or e["order_id"] in params["bracket_ids"])
+            ])
         if "UPDATE live_positions SET close_reason = :reason" in sql:
             if self.fail_row_mark:
                 raise RuntimeError("statement timeout")
@@ -412,7 +422,9 @@ async def test_reconcile_in_sync_is_untouched_and_reads_no_ledger(monkeypatch):
         await _drain()
     assert s.current_position == -1
     _assert_untouched(ex, s, db)
-    assert ex.pages == [] and ex.saved == [] and len(db.ledger_reads()) == 1
+    # One-time hydration only: the ledger prefilter + the durable double-fill
+    # evidence read (Sol r7). Later in-sync cycles read nothing.
+    assert ex.pages == [] and ex.saved == [] and len(db.ledger_reads()) == 2
 
 
 @pytest.mark.asyncio
@@ -1292,3 +1304,127 @@ async def test_booking_refusal_survives_a_reload_and_lifts_only_on_gate_clear(mo
     await _drain()
     assert s.id not in _c(ex)["unresolved"] and s.id not in _c(ex)["marked"]
     assert ex.closes == []
+
+
+# ---------------------------------------------------------------------------
+# Sol r7: durable OCO double-fill evidence (nt_executions) refuses booking even
+# after in-memory containment was lost
+# ---------------------------------------------------------------------------
+
+from datetime import datetime as _dt, timedelta as _td  # noqa: E402
+
+_T0 = _dt(2026, 10, 9, 14, 0, 0)
+
+
+def _bracketed_row(qty=1, sl="SL-1", tp="TP-1"):
+    return {"id": 1, "live_strategy_id": SID, "quantity": qty, "opened_at": _T0,
+            "stop_order_id": sl, "take_profit_order_id": tp}
+
+
+def _fill(order_id, side="Short", qty=1, minutes=1, matched_position_id=None):
+    return {"order_id": order_id, "account": ACCOUNT, "nt_time": _T0 + _td(minutes=minutes),
+            "side": side, "quantity": qty, "matched_order_id": None,
+            "matched_position_id": matched_position_id}
+
+
+@pytest.mark.parametrize("rows,brackets,qty,expected", [
+    ([_fill("TP-1"), _fill("SL-1")], ["SL-1", "TP-1"], 1, True),            # both OCO legs filled
+    ([_fill("TP-1")], ["SL-1", "TP-1"], 1, False),                         # ordinary single-leg exit
+    ([_fill("X", matched_position_id=1), _fill("Y", matched_position_id=1)], [], 1, True),  # over-fill
+    ([_fill("X", matched_position_id=1)], [], 1, False),
+    ([_fill("X", side=None, matched_position_id=1),
+      _fill("Y", side=None, matched_position_id=1)], [], 1, False),        # unmeasurable over-fill
+    ([_fill("TP-1", side="Long"), _fill("SL-1", side="Long")], ["SL-1", "TP-1"], -1, True),
+])
+def test_oco_double_fill_signature_core(rows, brackets, qty, expected):
+    objs = [SimpleNamespace(**r) for r in rows]
+    assert ex_mod._oco_double_fill_from_rows(objs, 1, brackets, qty) is expected
+
+
+@pytest.mark.asyncio
+async def test_sol_r7_restart_after_failed_persist_with_durable_double_fill_books_nothing(monkeypatch):
+    """Sol r7 probe: the gate + marker write failed (nothing durable), the
+    operator flattened, and the PROCESS restarted (fresh executor, no in-memory
+    state). The delayed SL evidence is now in nt_executions next to the TP
+    fill. Before: the flat poll booked an ordinary exit at -$300. Now the
+    durable double-fill signature refuses booking and contains the seat."""
+    s, db, trader, ex = _contain_long_reversed_to_short(monkeypatch)
+    db.ledger_rows[:] = [_bracketed_row()]
+    db.fail_row_mark = True
+    for _ in range(2):
+        await ex._check_fills_crosstrade()
+        await _drain()
+    assert db.seat["orphan_quarantined_at"] is None, "persist failed: nothing durable"
+
+    # Operator flattened; the SL leg's execution lands late; the process restarts.
+    db.fail_row_mark = False
+    db.nt_executions[:] = [_fill("TP-1", minutes=1), _fill("SL-1", minutes=1)]
+    fresh = _strategy(position=1)                     # durable runtime +1, no quarantine
+    ex2 = _executor([fresh], _Trader([]), db, monkeypatch)
+    assert _c(ex2)["unresolved"] == {}
+    for _ in range(3):
+        await ex2._check_fills_crosstrade()           # before any hydration
+        await _drain()
+    assert ex2.closes == [], "no ordinary exit may be booked against the double-filled row"
+    assert fresh.id in _c(ex2)["unresolved"] and fresh.id in _c(ex2)["marked"]
+    assert fresh.orphan_quarantined_at is not None and fresh.orphan_recovery_suppressed is True
+    assert db.seat["orphan_quarantined_at"] is not None and db.seat["orphan_recovery_suppressed"] is True
+    assert db.ledger_rows[0]["close_reason"] == "unresolved_broker_contradiction"
+    assert ex2.pages, "paged"
+    for _ in range(2):
+        await ex2._reconcile_positions()
+        await _drain()
+    assert ex2.closes == []
+
+
+@pytest.mark.asyncio
+async def test_sol_r7_hydration_contains_a_durable_double_fill(monkeypatch):
+    db = _DB(ledger_rows=[_bracketed_row()])
+    db.nt_executions[:] = [_fill("TP-1"), _fill("SL-1", minutes=2)]
+    s = _strategy(position=1)
+    ex = _executor([s], _Trader([]), db, monkeypatch)
+    await ex._reconcile_positions()
+    await _drain()
+    assert s.id in _c(ex)["unresolved"] and s.id in _c(ex)["marked"]
+    assert ex.closes == []
+    assert "MainThread" not in db.threads
+
+
+@pytest.mark.asyncio
+async def test_sol_r7_control_ordinary_single_leg_exit_still_books(monkeypatch):
+    db = _DB(ledger_rows=[_bracketed_row()])
+    db.nt_executions[:] = [_fill("TP-1")]
+    s = _strategy(position=1)
+    ex = _executor([s], _Trader([]), db, monkeypatch)
+    _c(ex)["hydration_checked"].add(s.id)
+    await ex._check_fills_crosstrade()
+    await _drain()
+    assert len(ex.closes) == 1
+    assert _c(ex)["unresolved"] == {} and db.gate_writes() == []
+
+
+@pytest.mark.asyncio
+async def test_sol_r7_exit_side_over_fill_without_bracket_ids_is_contained(monkeypatch):
+    db = _DB(ledger_rows=[_bracketed_row(sl=None, tp=None)])
+    db.nt_executions[:] = [_fill("X-1", matched_position_id=1), _fill("X-2", matched_position_id=1)]
+    s = _strategy(position=1)
+    ex = _executor([s], _Trader([]), db, monkeypatch)
+    _c(ex)["hydration_checked"].add(s.id)
+    await ex._check_fills_crosstrade()
+    await _drain()
+    assert ex.closes == [] and s.id in _c(ex)["unresolved"]
+
+
+@pytest.mark.asyncio
+async def test_sol_r7_unreadable_evidence_holds_the_booking_this_cycle(monkeypatch):
+    db = _DB(ledger_rows=[_bracketed_row()])
+    s = _strategy(position=1)
+    ex = _executor([s], _Trader([]), db, monkeypatch)
+    _c(ex)["hydration_checked"].add(s.id)
+    ex._read_oco_double_fill_evidence_bounded = lambda *_a, **_k: None
+    monkeypatch.setattr(
+        StrategyExecutor, "_read_oco_double_fill_evidence_bounded", lambda *_a, **_k: None,
+    )
+    await ex._check_fills_crosstrade()
+    await _drain()
+    assert ex.closes == [] and _c(ex)["unresolved"] == {}

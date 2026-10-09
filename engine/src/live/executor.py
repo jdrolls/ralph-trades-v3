@@ -1946,6 +1946,84 @@ def _query_position_exit_time(position_id: int, account: str, session_factory=No
         return _position_exit_time(db, account, pos)
 
 
+def _oco_double_fill_from_rows(rows, position_id: int, bracket_ids, ledger_qty: int) -> bool:
+    """#2186 (Sol r7): pure core of the durable OCO double-fill signature.
+
+    ``rows`` are ``nt_executions`` rows durably linked to ONE open position (its
+    recorded bracket order ids or ``matched_position_id``) within its lifetime,
+    scoped by account — the same link rule as ``_linked_exit_time`` (#2173).
+    True when EITHER
+      * BOTH recorded bracket orders (stop AND take-profit) have fill
+        executions — an OCO pair that should be mutually exclusive both filled; or
+      * the exit-side fill quantity of the linked non-entry orders exceeds the
+        ledger quantity (over-fill), when every such row carries side + quantity.
+    """
+    brackets = {str(b).strip() for b in (bracket_ids or ()) if b is not None and str(b).strip()}
+    by_order: dict = {}
+    for r in rows:
+        oid = str(getattr(r, "order_id", "") or "").strip()
+        linked = getattr(r, "matched_position_id", None) == position_id or (oid and oid in brackets)
+        if linked and oid:
+            by_order.setdefault(oid, []).append(r)
+    if len(brackets) == 2 and brackets.issubset(by_order):
+        return True
+    try:
+        qty = int(ledger_qty)
+    except (TypeError, ValueError):
+        return False
+    if qty == 0:
+        return False
+    exit_side = "Short" if qty > 0 else "Long"
+    exit_rows = [
+        r for oid, group in by_order.items()
+        if oid in brackets or not any(getattr(x, "matched_order_id", None) is not None for x in group)
+        for r in group
+    ]
+    total = 0
+    for r in exit_rows:
+        side, q = getattr(r, "side", None), getattr(r, "quantity", None)
+        if side is None or q is None:
+            return False  # cannot measure the over-fill; only the bracket pair decides
+        if str(side) == exit_side:
+            try:
+                total += abs(int(q))
+            except (TypeError, ValueError):
+                return False
+    return total > abs(qty)
+
+
+def _oco_double_fill_signature(db, account: str, pos, now_utc: datetime) -> bool:
+    """#2186 (Sol r7): durable OCO double-fill evidence for ONE open position.
+
+    Same scoping as ``_position_exit_time`` (#2173): account, the position's
+    lifetime ``[opened_at - grace, now + 30s]`` and durable links only (recorded
+    bracket ids / ``matched_position_id``)."""
+    from sqlalchemy import text
+
+    if not account or pos is None or getattr(pos, "opened_at", None) is None:
+        return False
+    brackets = [str(b).strip() for b in (pos.stop_order_id, pos.take_profit_order_id)
+                if b is not None and str(b).strip()]
+    rows = db.execute(
+        text("""
+            SELECT order_id, matched_position_id, matched_order_id, nt_time, side, quantity
+            FROM nt_executions
+            WHERE LOWER(BTRIM(account)) = LOWER(:account)
+              AND nt_time >= :start_t
+              AND nt_time <= :end_t
+              AND (matched_position_id = :pid OR order_id = ANY(:bracket_ids))
+        """),
+        {
+            "account": account.strip().lower(),
+            "start_t": pos.opened_at - timedelta(seconds=_EXIT_FILL_ANCHOR_GRACE_S),
+            "end_t": now_utc + timedelta(seconds=30),
+            "pid": int(pos.id),
+            "bracket_ids": brackets,
+        },
+    ).fetchall()
+    return _oco_double_fill_from_rows(rows, int(pos.id), brackets, getattr(pos, "quantity", 0))
+
+
 def _linked_exit_time(rows, position_id: int, bracket_ids) -> Optional[datetime]:
     """Pure core of the durable-link rule (Sol #2176 r2/r3).
 
@@ -25600,6 +25678,13 @@ class StrategyExecutor:
                 )
                 if defer_close:
                     continue
+                # #2186 (Sol r7): durable OCO double-fill evidence on this open row
+                # (both recorded bracket legs filled / exit over-fill) refuses the
+                # ordinary exit and contains the seat even if in-memory state was lost.
+                if await StrategyExecutor._double_fill_blocks_booking(
+                    self, strategy, instrument, "check_fills_crosstrade",
+                ):
+                    continue
 
                 # Both reads confirmed flat — TP or SL hit.
                 # V4.1.2: Compute exit price from known bracket levels instead of
@@ -27655,21 +27740,17 @@ class StrategyExecutor:
         into the trading loop (except cancellation).
         """
         sid = int(strategy.id)
-        pending = getattr(self, "_orphan_gate_repersist", None) or {}
-        already_contained = (
-            getattr(strategy, "orphan_quarantined_at", None) is not None
-            and getattr(strategy, "orphan_recovery_suppressed", False)
-            and sid not in pending
-        )
+        state = StrategyExecutor._c2186_state(self)
+        first = sid not in state["unresolved"]
         StrategyExecutor._bump_orphan_gate_generation(strategy)
         # Sol r4/r6: from this point no ordinary strategy exit may be booked
         # against the open ledger row (executor-level, keyed by seat id — see
         # ``_contradiction_blocks_booking``); the runtime gate goes on the seat.
-        StrategyExecutor._c2186_state(self)["unresolved"].setdefault(sid, datetime.utcnow())
+        state["unresolved"].setdefault(sid, datetime.utcnow())
         StrategyExecutor._apply_contradiction_runtime_gate(strategy)
-        if already_contained and sid not in StrategyExecutor._c2186_state(self)["persist_pending"]:
-            return
-        if not already_contained:
+        if not first and sid not in state["persist_pending"] and sid in state["marked"]:
+            return  # already durably contained: no repeated write
+        if first:
             log.critical(
                 "broker_position_contradicts_ledger: strategy_id=%d account=%s instrument=%s "
                 "ledger_qty=%d broker_qty=%d source=%s — NOT adopted; seat quarantined with "
@@ -27881,6 +27962,111 @@ class StrategyExecutor:
             state[key].discard(sid)
         for name in ("_broker_contradiction_obs", "_broker_contradiction_contained"):
             vars(executor).get(name, {}).pop(sid, None)
+
+    def _read_oco_double_fill_evidence_bounded(
+        self, strategy_id: int, account: str,
+    ) -> Optional[dict]:
+        """#2186 (Sol r7): durable OCO double-fill evidence for the seat's OPEN
+        ledger row(s) (bounded; run off-loop).
+
+        Returns ``{position_id: bool}`` (True = double-fill signature present,
+        see ``_oco_double_fill_signature``), ``{}`` when no row is open, or None
+        on any failure/timeout. Never raises."""
+        from sqlalchemy import text
+
+        try:
+            with get_db_bounded(
+                statement_timeout=PRE_SEND_STATEMENT_TIMEOUT,
+                lock_timeout=PRE_SEND_LOCK_TIMEOUT,
+            ) as db:
+                rows = db.execute(
+                    text("""
+                        SELECT id, live_strategy_id, quantity, opened_at,
+                               stop_order_id, take_profit_order_id
+                        FROM live_positions
+                        WHERE closed_at IS NULL
+                          AND live_strategy_id = ANY(:strategy_ids)
+                        ORDER BY live_strategy_id, opened_at DESC
+                    """),
+                    {"strategy_ids": [int(strategy_id)]},
+                ).fetchall()
+                now_utc = datetime.utcnow()
+                return {
+                    int(pos.id): bool(_oco_double_fill_signature(db, account, pos, now_utc))
+                    for pos in rows
+                }
+        except Exception as exc:  # noqa: BLE001 — caller holds the booking on error
+            log.warning(
+                "oco_double_fill_evidence_read_failed: strategy_id=%s error_type=%s",
+                strategy_id, type(exc).__name__,
+            )
+            return None
+
+    async def _double_fill_blocks_booking(
+        self, strategy: LiveStrategy, instrument: str, source: str,
+    ) -> bool:
+        """#2186 (Sol r7): last check before an ORDINARY strategy-exit booking
+        against an open ledger row (fill-poll flat path, reconcile flat path)
+        and at restart hydration.
+
+        In-memory containment can be lost (persist failed, then a process
+        restart). The OCO double fill itself is durable in ``nt_executions``:
+        when the open row's recorded stop AND take-profit orders both filled
+        (or the exit side over-filled the ledger quantity), the row is treated
+        exactly like a #2186 contradiction — booking refused, containment
+        applied (gate + marker persisted atomically, retried until committed),
+        paged once. A failed evidence read holds the booking for this cycle.
+        Only runs on the booking path (rows about to be closed) and at
+        hydration, never per poll for healthy seats. Never raises (except
+        cancellation)."""
+        state = StrategyExecutor._c2186_state(self)
+        sid = int(strategy.id)
+        if sid in state["unresolved"]:
+            return True
+        try:
+            evidence = await asyncio.to_thread(
+                StrategyExecutor._read_oco_double_fill_evidence_bounded,
+                self, sid, str(getattr(strategy, "broker_account_name", "") or ""),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "oco_double_fill_evidence_read_failed: strategy_id=%d error_type=%s",
+                sid, type(exc).__name__,
+            )
+            evidence = None
+        if evidence is None:
+            log.warning(
+                "oco_double_fill_evidence_unverifiable: strategy_id=%d source=%s — exit booking "
+                "held this cycle (#2186)",
+                sid, source,
+            )
+            return True
+        if not any(evidence.values()):
+            return False
+        log.critical(
+            "oco_double_fill_evidence_found: strategy_id=%d account=%s instrument=%s positions=%s "
+            "source=%s — both recorded bracket legs filled (or exit side over-filled); ordinary "
+            "exit booking refused, seat contained (#2186)",
+            sid, strategy.broker_account_name, instrument,
+            sorted(pid for pid, hit in evidence.items() if hit), source,
+        )
+        ledger_qty = int(getattr(strategy, "current_position", 0) or 0)
+        lock = StrategyExecutor._orphan_gate_lock_for(self, strategy)
+        if lock.locked():
+            # Another gate transition is in flight: hold in memory, persist by id
+            # on the next retry pass.
+            state["unresolved"].setdefault(sid, datetime.utcnow())
+            state["persist_pending"].add(sid)
+            StrategyExecutor._apply_contradiction_runtime_gate(strategy)
+        else:
+            async with lock:
+                await self._contain_broker_position_contradiction_locked(
+                    strategy, instrument, ledger_qty, 0, f"{source}:oco_double_fill_evidence",
+                )
+        self._page_broker_contradiction(strategy, instrument, ledger_qty, 0)
+        return True
 
     def _contradiction_blocks_booking(
         self, strategy: LiveStrategy, instrument: str, source: str,
@@ -28122,6 +28308,17 @@ class StrategyExecutor:
                     "hydration_runtime_contradicts_ledger: strategy_id=%d runtime_qty=%d "
                     "ledger_qty=%d — verifying against the current broker position (#2186)",
                     sid, int(s.current_position), rows[0][1],
+                )
+            if (
+                rows
+                and sid not in state["unresolved"]
+                and self._broker_contradiction_attributable(s, instrument)
+            ):
+                # Sol r7: in-memory containment may have been lost (a persist that
+                # failed, then this restart); the double fill itself is durable in
+                # nt_executions. Evidence → contained exactly like a contradiction.
+                await StrategyExecutor._double_fill_blocks_booking(
+                    self, s, instrument, "hydration",
                 )
             state["hydration_checked"].add(sid)
 
@@ -28559,6 +28756,11 @@ class StrategyExecutor:
                     strategy, instrument, "reconcile_positions",
                 )
                 if defer_close:
+                    continue
+                # #2186 (Sol r7): same durable double-fill check before booking.
+                if await StrategyExecutor._double_fill_blocks_booking(
+                    self, strategy, instrument, "reconcile_positions",
+                ):
                     continue
                 # Both queries confirmed flat — close the DB position.
                 log.info(
