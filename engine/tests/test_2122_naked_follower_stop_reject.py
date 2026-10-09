@@ -449,13 +449,48 @@ def test_lookup_protection_requires_full_cover(monkeypatch, net, protected_qty, 
     reject = SimpleNamespace(order_id="s-1", order_action="Sell", order_type="StopMarket",
                              order_name="External", stop_price=3.155, nt_time=SINCE,
                              native_reason=None, instrument="NG NOV26")
-    exposure = SimpleNamespace(follower_net_qty=net, protected_qty=protected_qty)
+    exposure = SimpleNamespace(follower_window_qty=net, follower_baseline_qty=0, protected_qty=protected_qty)
     db = _FakeDB([fill, reject, exposure, None])
     monkeypatch.setattr(executor_mod, "get_db", lambda: _fake_get_db(db))
     ex = StrategyExecutor.__new__(StrategyExecutor)
     state = StrategyExecutor._lookup_copy_follower_state(ex, FOLLOWER, "NG", "Buy", SINCE, 1326)
     assert state["protective_stop_working"] is expected
     assert state["protected_qty"] == protected_qty
+
+
+@pytest.mark.parametrize(
+    "window,baseline,net,closed",
+    [(0, 1, 1, False),    # held 1 before; copied 1 in and 1 out -> still long 1
+     (0, 0, 0, True),     # genuinely flat
+     (2, -2, 0, True),    # was short 2, the copy flattened it
+     (1, None, 1, False)],
+)
+def test_lookup_adds_pre_entry_baseline(monkeypatch, window, baseline, net, closed):
+    fill = SimpleNamespace(price=3.119, quantity=1, nt_time=SINCE, order_id="f-1",
+                           instrument="NG NOV26")
+    reject = SimpleNamespace(order_id="s-1", order_action="Sell", order_type="StopMarket",
+                             order_name="External", stop_price=3.155, nt_time=SINCE,
+                             native_reason=None, instrument="NG NOV26")
+    exposure = SimpleNamespace(follower_window_qty=window, follower_baseline_qty=baseline,
+                               protected_qty=0)
+    db = _FakeDB([fill, reject, exposure, None])
+    monkeypatch.setattr(executor_mod, "get_db", lambda: _fake_get_db(db))
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    state = StrategyExecutor._lookup_copy_follower_state(ex, FOLLOWER, "NG", "Buy", SINCE, 1326)
+    assert state["follower_net_qty"] == net
+    assert state["follower_closed"] is closed
+
+
+@pytest.mark.asyncio
+async def test_closed_master_still_drives_divergence():
+    # The lookup no longer filters closed_at; a closed master row reaches the
+    # watcher and the NG gap still alerts CRITICAL.
+    state = _ng_state(reject=False)
+    ex = _executor([state])
+    await _run(ex)
+    alerts = _alerts(ex)
+    assert [a[1] for a in alerts] == ["copy_fill_divergence"]
+    assert alerts[0][3] == executor_mod.SEVERITY_CRITICAL
 
 
 def test_partfilled_is_live_not_terminal():
@@ -639,7 +674,7 @@ def test_lookup_sql_matches_root_account_and_any_order_name(monkeypatch):
                              order_name="External", stop_price=3.155, nt_time=SINCE,
                              native_reason=None, instrument="NG NOV26")
     master = SimpleNamespace(id=22595, avg_entry_price=3.261, opened_at=MASTER_OPENED)
-    exposure = SimpleNamespace(follower_net_qty=2, protected_qty=0)
+    exposure = SimpleNamespace(follower_window_qty=2, follower_baseline_qty=0, protected_qty=0)
     db = _FakeDB([fill, reject, exposure, master])
     monkeypatch.setattr(executor_mod, "get_db", lambda: _fake_get_db(db))
     ex = StrategyExecutor.__new__(StrategyExecutor)
@@ -667,7 +702,9 @@ def test_lookup_sql_matches_root_account_and_any_order_name(monkeypatch):
     assert "split_part(instrument, ' ', 1) = :root" in reject_sql
     assert reject_params["action"] == "Buy"
     exposure_sql, exposure_params = sqls[2]
-    assert "AS follower_net_qty" in exposure_sql and "AS protected_qty" in exposure_sql
+    assert "AS follower_window_qty" in exposure_sql and "AS protected_qty" in exposure_sql
+    assert "AS follower_baseline_qty" in exposure_sql and ":baseline_from" in exposure_sql
+    assert exposure_params["baseline_from"] == SINCE - timedelta(hours=24)
     # Terminal evidence is scoped to THIS lifecycle (order ids recycle).
     assert "t.nt_time >= :since_ts" in exposure_sql
     assert "PartFilled" in exposure_params["live_states"]
@@ -677,7 +714,8 @@ def test_lookup_sql_matches_root_account_and_any_order_name(monkeypatch):
     assert state["follower_net_qty"] == 2
     assert "Cancelled" in exposure_params["not_protecting"]
     master_sql, master_params = sqls[3]
-    assert "FROM live_positions" in master_sql and "closed_at IS NULL" in master_sql
+    assert "FROM live_positions" in master_sql
+    assert "closed_at" not in master_sql   # a fast-closed master is still evidence
     assert master_params["sid"] == 1326
     assert master_params["since_naive"].tzinfo is None
 
@@ -767,7 +805,7 @@ def test_real_sql_ng_incident_shape(monkeypatch):
             INSERT INTO nt_executions(account, instrument, side, price, quantity, nt_time, order_id) VALUES
               ('BX103090-11', 'NG NOV26', 'Long', 3.119, 2, '2026-10-08 16:19:17+00', 'f-1'),
               -- Rithmic replay of an OLD fill: before the window, must not match.
-              ('BX103090-11', 'NG NOV26', 'Long', 2.900, 1, '2026-10-08 14:00:00+00', 'old'),
+              ('BX103090-11', 'NG NOV26', 'Long', 2.900, 1, '2026-10-07 10:00:00+00', 'old'),
               ('BX103090-11', 'NGX NOV26', 'Long', 9.999, 1, '2026-10-08 16:19:16+00', 'other-root');
             INSERT INTO nt_order_events(account, instrument, order_id, order_action, order_type,
               order_state, order_name, stop_price, nt_time, native_reason) VALUES
@@ -858,6 +896,36 @@ def test_real_sql_ng_incident_shape(monkeypatch):
     assert pf["follower_net_qty"] == 1
     assert pf["protected_qty"] == 1          # 2-lot stop minus its 1 fill
     assert pf["protective_stop_working"] is True
+
+    # Pre-existing exposure: the follower already held 1 before the copied
+    # 1-lot (whose stop was rejected), then sold 1. The window alone nets 0,
+    # but the follower still holds 1 unprotected contract -> NOT flat.
+    with engine.begin() as conn:
+        conn.execute(text("""
+            INSERT INTO nt_executions(account, instrument, side, price, quantity, nt_time, order_id, execution_id) VALUES
+              ('PRE-ACCT', 'NG NOV26', 'Long', 3.000, 1, '2026-10-08 10:00:00+00', 'pre-1', 'pre-x0'),
+              -- more than 24h back: outside the baseline lookback, never counted
+              ('PRE-ACCT', 'NG NOV26', 'Long', 2.500, 5, '2026-10-06 10:00:00+00', 'ancient', 'pre-xa'),
+              ('PRE-ACCT', 'NG NOV26', 'Long', 3.119, 1, '2026-10-08 16:19:17+00', 'pre-entry', 'pre-x1'),
+              ('PRE-ACCT', 'NG NOV26', 'Short', 3.10, 1, '2026-10-08 16:20:00+00', 'pre-exit', 'pre-x2');
+            INSERT INTO nt_order_events(account, instrument, order_id, order_action, order_type,
+              order_state, order_name, stop_price, nt_time, quantity) VALUES
+              ('PRE-ACCT', 'NG NOV26', 'pre-rej', 'Sell', 'StopMarket', 'Rejected', 'External', 3.155, '2026-10-08 16:19:18+00', 1);
+        """))
+    pre = StrategyExecutor._lookup_copy_follower_state(ex, "PRE-ACCT", "NG", "Buy", SINCE, 1326)
+    assert pre["follower_baseline_qty"] == 1
+    assert pre["follower_net_qty"] == 1
+    assert pre["follower_closed"] is False
+    assert pre["protective_stop_working"] is False
+
+    # Closed master: a fast bracket exit must not hide the divergence evidence.
+    with engine.begin() as conn:
+        conn.execute(text(
+            "UPDATE live_positions SET closed_at = '2026-10-08 16:19:40' WHERE id = 22595"
+        ))
+    closed_master = _again()["master_position"]
+    assert closed_master is not None and closed_master["id"] == 22595
+    assert closed_master["avg_entry_price"] == pytest.approx(3.261)
 
     # (a) NET exposure: only a full exit counts as flat.
     assert state["follower_net_qty"] == 2

@@ -1178,6 +1178,9 @@ _COPY_FOLLOWER_WATCH_POLL_INTERVAL_S = 2.0
 _COPY_FOLLOWER_LOOKUP_HORIZON_S = 120.0
 # Master/follower fills further apart than this are not paired for divergence.
 _COPY_FOLLOWER_FILL_PAIR_WINDOW_S = 10.0
+# Lookback for the follower's PRE-ENTRY net position on the root. It covers a
+# full CME trading day, so exposure carried into this entry is counted.
+_COPY_FOLLOWER_BASELINE_LOOKBACK_S = 24 * 60 * 60
 # A CRITICAL "stop through market" divergence also needs at least this many
 # adverse ticks, so a tight-SL seat's ordinary slippage cannot page CRITICAL.
 _COPY_FILL_DIVERGENCE_CRITICAL_MIN_TICKS = 4.0
@@ -8953,11 +8956,13 @@ class StrategyExecutor:
                             if not naked_suppressed_logged:
                                 log.info(
                                     "copy_follower_naked_suppressed: strategy_id=%d follower=%s "
-                                    "instrument=%s net_qty=%s protected_qty=%s "
+                                    "instrument=%s net_qty=%s baseline_qty=%s protected_qty=%s "
                                     "follower_closed=%s fully_protected=%s "
                                     "rejected_order_id=%s (#2122)",
                                     strategy.id, follower_account, instrument,
-                                    state.get("follower_net_qty"), state.get("protected_qty"),
+                                    state.get("follower_net_qty"),
+                                    state.get("follower_baseline_qty"),
+                                    state.get("protected_qty"),
                                     state.get("follower_closed"),
                                     state.get("protective_stop_working"),
                                     rejected.get("order_id"),
@@ -9249,22 +9254,19 @@ class StrategyExecutor:
                 # live event minus its own fills in nt_executions (same order_id
                 # namespace, de-duplicated). nt_order_events carries no filled
                 # qty, so a NULL quantity counts as 0: unknown never protects.
+                #
+                # Pre-existing exposure: the follower may already have held this
+                # root before the copied entry, so the window sum alone cannot
+                # prove flat. ``baseline_qty`` is the signed net of the follower's
+                # executions on this root in the bounded lookback before its
+                # entry fill (``_COPY_FOLLOWER_BASELINE_LOOKBACK_S``); the total
+                # (baseline + window) is what decides flat/covered. Any residue
+                # in the baseline (including a missing historical exit row)
+                # therefore pages rather than suppresses.
                 exposure_row = db.execute(text("""
                     SELECT
-                      (SELECT COALESCE(SUM(CASE WHEN x.side = :entry_side
-                                                THEN x.quantity ELSE -x.quantity END), 0)
-                         FROM (
-                           SELECT DISTINCT ON (COALESCE(execution_id, 'id:' || id::text))
-                                  side, quantity
-                             FROM nt_executions
-                            WHERE LOWER(account) = LOWER(:account)
-                              AND split_part(instrument, ' ', 1) = :root
-                              AND side IN (:entry_side, :close_side)
-                              AND nt_time >= :fill_time
-                              AND NOT (side = :close_side AND nt_time = :fill_time)
-                            ORDER BY COALESCE(execution_id, 'id:' || id::text)
-                         ) x
-                      ) AS follower_net_qty,
+                      n.window_qty AS follower_window_qty,
+                      n.baseline_qty AS follower_baseline_qty,
                       (SELECT COALESCE(SUM(GREATEST(
                                 COALESCE(l.qty, 0) - COALESCE(f.filled, 0), 0)), 0)
                          FROM (
@@ -9299,27 +9301,50 @@ class StrategyExecutor:
                              ) fx
                          ) f ON TRUE
                       ) AS protected_qty
+                    FROM (
+                      SELECT
+                        COALESCE(SUM(x.signed_qty) FILTER (WHERE x.in_window), 0) AS window_qty,
+                        COALESCE(SUM(x.signed_qty) FILTER (WHERE NOT x.in_window), 0) AS baseline_qty
+                        FROM (
+                          SELECT DISTINCT ON (COALESCE(execution_id, 'id:' || id::text))
+                                 CASE WHEN side = :entry_side THEN quantity ELSE -quantity END
+                                   AS signed_qty,
+                                 (nt_time >= :fill_time
+                                  AND NOT (side = :close_side AND nt_time = :fill_time)) AS in_window
+                            FROM nt_executions
+                           WHERE LOWER(account) = LOWER(:account)
+                             AND split_part(instrument, ' ', 1) = :root
+                             AND side IN (:entry_side, :close_side)
+                             AND nt_time >= :baseline_from
+                           ORDER BY COALESCE(execution_id, 'id:' || id::text)
+                        ) x
+                    ) n
                 """), {
                     "account": follower_account, "root": root, "action": action,
                     "entry_side": side,
                     "close_side": "Short" if action == "Buy" else "Long",
                     "fill_time": fill_row.nt_time, "since_ts": since_aware,
+                    "baseline_from": fill_row.nt_time - timedelta(
+                        seconds=_COPY_FOLLOWER_BASELINE_LOOKBACK_S,
+                    ),
                     "live_states": list(_COPY_FOLLOWER_STOP_LIVE_STATES),
                     "not_protecting": list(_COPY_FOLLOWER_STOP_NOT_PROTECTING_STATES),
                 }).fetchone()
+            # A master closed by a fast bracket exit is still valid divergence
+            # evidence (its avg_entry_price is the copied basis), so no
+            # closed_at filter — the opened_at window ties it to this dispatch.
             master_row = db.execute(text("""
                 SELECT id, avg_entry_price, opened_at
                   FROM live_positions
                  WHERE live_strategy_id = :sid
-                   AND closed_at IS NULL
                    AND opened_at >= :since_naive - INTERVAL '5 seconds'
                  ORDER BY id DESC
                  LIMIT 1
             """), {"sid": strategy_id, "since_naive": since_naive}).fetchone()
+        window_qty = getattr(exposure_row, "follower_window_qty", None) if exposure_row else None
+        baseline_qty = getattr(exposure_row, "follower_baseline_qty", None) if exposure_row else None
         net_qty = (
-            int(exposure_row.follower_net_qty)
-            if exposure_row is not None and exposure_row.follower_net_qty is not None
-            else None
+            int(window_qty) + int(baseline_qty or 0) if window_qty is not None else None
         )
         protected_qty = (
             int(exposure_row.protected_qty)
@@ -9327,7 +9352,9 @@ class StrategyExecutor:
             else 0
         )
         return {
+            # Total = pre-entry baseline + this entry's window; flat only if <= 0.
             "follower_net_qty": net_qty,
+            "follower_baseline_qty": int(baseline_qty) if baseline_qty is not None else None,
             "follower_closed": net_qty is not None and net_qty <= 0,
             "protected_qty": protected_qty,
             # Fully protected only when live stops cover EVERY open contract;
