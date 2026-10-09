@@ -77,7 +77,7 @@
       "engine/src/live/copy_episode.py": "sha256:320517b346551e14281834d2cacaa5b9741f540d5056c8b2ed74ee1135e7e00c",
       "engine/src/live/execution_contract.py": "sha256:7c555e8c8ce099106b59d248d2122f033020a5c333fea04c7e26f7b1fc991895",
       "engine/src/live/execution_ledger.py": "sha256:b0f9a15bc588289a5bc660d336119d0a9b73c2c918d99629416716c677095528",
-      "engine/src/live/executor.py": "sha256:ee8937c5a3ee140245b3744a7d739f9d92fc4807ec7f5370a54316d7b9992fd0",
+      "engine/src/live/executor.py": "sha256:facec0dda460dc099c392b58160a4c3404dc80aa8541dddcd216663b0432945a",
       "engine/src/live/feature_router.py": "sha256:dbd9af58eeb1518e095ca5ecd5429e3b0230b0ee1c155539efb26dfeb4dd9885",
       "engine/src/live/risk.py": "sha256:94442d03fb5e77ac5d9432f4aafac02a85959802b6e8af28731d349a9fa8b1d5",
       "engine/src/live/session.py": "sha256:8bb2c6e4c7f9ab377e8d3141841f7581c11b5a8e7df7c5a145d14a36a791bc21",
@@ -1364,7 +1364,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._reconcile_positions",
-          "sha256": "sha256:26762cd3fe45ef1dc79957cea974e6ee3f72cc42002f4b6a5579a95943337e45"
+          "sha256": "sha256:640c1bee47cdb2654bfcc5edd6831840bd7b0cb610c0069b0c0431279897f17c"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -1714,7 +1714,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._check_fills_crosstrade",
-          "sha256": "sha256:6552bf21748bbf6c6d552e7c882df3395e780d018e53f2ac2b197426e77b0ec4"
+          "sha256": "sha256:afaebefa2714e1342538d608231ba1f6e568e230c2ae0e372f6c73ac224b0ea2"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -1739,7 +1739,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._broker_contradiction_verdict",
-          "sha256": "sha256:46ec9e418ec00dac158d6ae843adb19f84513a8e625fa5d9498dc54e808cc744"
+          "sha256": "sha256:adb8e239ebe7db6c7d821ec8cead3f531bcc08306d1a1a0b10fa3f92a308ab5b"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -1754,7 +1754,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._verify_hydrated_positions_against_ledger",
-          "sha256": "sha256:0b67252e33917378cf15476f80544e4cfeedd0d34c018a1cd3f041e79a415f7e"
+          "sha256": "sha256:c499928a24c90c89ada49da2160cc027ec8b840fb73ceb6d1b3274fc20bb7a01"
         },
         {
           "path": "engine/src/live/executor.py",
