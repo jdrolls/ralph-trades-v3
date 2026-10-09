@@ -278,41 +278,67 @@ Before this guard, nothing tied a version to the code that implements it.
 
 | File | Role |
 |---|---|
-| `scripts/execution_fingerprint_sources.json` | Maps each component to its implementing symbols, each a `path` plus qualified `symbol`. A symbol can be a function or method, a module constant (`_BIMONTHLY_MONTHS`, `MINI_INSTRUMENT_MAP`), a class default (`SessionConfig.no_new_entries_minutes`) or a settings default (`Settings.ralph_crosstrade_order_format`). Records a normalized-AST `sha256`, the `recorded_version`, an `acknowledgments` log, and `waived_dependencies` (each with a reason) |
+| `scripts/execution_fingerprint_sources.json` | Maps each component to its implementing symbols, each a `path` plus qualified `symbol`. A symbol can be a function or method, a module constant (`_BIMONTHLY_MONTHS`, `MINI_INSTRUMENT_MAP`), a class default (`SessionConfig.no_new_entries_minutes`) or a settings default (`Settings.ralph_crosstrade_order_format`). Records a normalized-AST `sha256`, the `recorded_version` and an `acknowledgments` log. Waivers live in `waived_dependencies` and `waived_callees`, each with a reason |
 | `scripts/execution_fingerprint_guard.py` | Standard library only; never imports the code it hashes. Commands: `check`, `record [--acknowledge-nonsemantic "<reason>"]`, `diff-since <rev> [--to <rev>]` |
-| `engine/tests/test_1901_fingerprint_drift_guard.py` | Fails on a semantic change without a version bump, a missing mapped symbol, an unmapped dependency, or a component-set mismatch. Replays the Sol review probes against a copy of the repo (October gold month, `no_new_entries_minutes` 5→30, walrus in a `_send_order_now` log argument, order-format default). Also proves certificate reuse (below) |
+| `engine/tests/test_1901_fingerprint_drift_guard.py` | Fails on a semantic change without a version bump, a missing mapped symbol, an unmapped dependency or callee, or a component-set mismatch. Replays the Sol review probes against a copy of the repo (listed below). Also proves certificate reuse |
+
+Sol review probes replayed against a copy of the repo:
+
+- round 1: October added to the gold month table; `no_new_entries_minutes` 5→30; a walrus in a `_send_order_now` log argument; the order-format default flipped;
+- round 2: `_transient_retry_price_guard_ok` changed from SL/2 to SL×2; `quantity / 0` in a `_send_order_now` log argument; a property read in a log argument.
 
 ### Normalization
 
-Cosmetic edits do not trip the guard. Before hashing, the guard:
+Before hashing, the guard:
 
-- removes comments and whitespace (the source is parsed with `ast`);
-- removes docstrings and type annotations;
-- removes a `log.*` / `logger.*` / `logging.*` statement **only when every argument is side-effect free**: constants, names, attribute or subscript loads, operators and f-strings. A logging call containing a call, walrus, lambda or comprehension is kept in the hash, because it can change state;
+- drops comments and whitespace (the source is parsed with `ast`);
+- drops docstrings and type annotations;
 - hashes only the `default` of a pydantic `Field(...)`, so description edits are cosmetic.
 
-String literals, including embedded SQL, are hashed **verbatim**. Any normalization inside a literal can make distinct values collide (`'a b'` and `'a  b'`). As a result, SQL comment and whitespace edits do trip the guard and need `--acknowledge-nonsemantic`.
+**Everything else is hashed as written:**
+
+- **Logging calls.** Their arguments can run code: a property, `__getitem__`, or an operator that raises (`quantity / 0`). Purity cannot be proven soundly, so a reworded log message trips the guard.
+- **String literals, including embedded SQL.** Normalizing inside a literal can make distinct values collide (`'a b'` and `'a  b'`). SQL comment and whitespace edits therefore trip the guard.
+
+Both kinds of edit need `record --acknowledge-nonsemantic "<reason>"`.
 
 The hash is serialized version-stably, so it does not differ between Python 3.11 and 3.13.
 
-### Dependency discovery
+### Dependency and callee coverage
 
-`check` parses every mapped function and lists the following that it reads:
+`check` parses every mapped function and enforces two closures.
+
+**Dependencies (`unmapped_dependency`).** These are values a mapped function reads:
 
 - module constants in the same file;
 - constants imported from in-repo `src.*` or relative modules;
 - `self.<attr>` class defaults of the owning class;
-- any `ralph_*` setting, whether read as an attribute or as a `getattr` string, that is a field of `engine/src/config.py::Settings`.
+- any `ralph_*` setting, read as an attribute or as a `getattr` string, that is a field of `engine/src/config.py::Settings`.
 
-Each must be mapped in the **same component** or listed in `waived_dependencies` with a reason; otherwise the check fails with `unmapped_dependency`. The only current waivers are the three module `log` objects.
+Each must be mapped in the **same component** or listed in `waived_dependencies` with a reason. The current waivers are module logger objects and one runtime memoization cache.
 
-Called helper *functions* are not followed transitively (see Coverage gaps).
+**Callees (`unmapped_callee`).** These are calls that resolve statically to an in-repo function:
+
+- `self._m()`, `cls._m()` and `Owner._m()` methods of the owning class;
+- module-level functions of the same module;
+- functions imported from in-repo `src.*` or relative modules.
+
+Each must be mapped, in any component, or listed in `waived_callees` with a reason. Mapping a callee makes it a source, so its own callees and dependencies are checked in turn: coverage is transitive. A waived callee stops the traversal. Functions defined inside a mapped function are already part of its hash.
+
+**Current mapping.** At this revision 255 symbols are mapped across the 7 components, and 43 callees are waived. Waivers fall into three groups:
+
+- **pure infrastructure:** DB sessions, the settings loader, notifications, audit and evidence persistence, canary and telemetry, logging helpers;
+- **copier/follower observation** (matrix CP-01 to CP-07);
+- **technical-fault containment** entered only on an identified fault: quarantine, SL-reject emergency flatten, naked-bracket response, failed-flatten reporting.
+
+Healthy-path admission gates, retry rules, flatten send and verify, and exit-price booking are all **mapped**.
 
 ### Workflow when the test fails
 
 1. If the change can alter orders, fills, brackets, sizing, timing or contract choice, bump the component in `EXECUTION_FINGERPRINT_COMPONENTS` and run `scripts/execution_fingerprint_guard.py record`.
 2. Otherwise run `scripts/execution_fingerprint_guard.py record --acknowledge-nonsemantic "<reason>"`. The reason is appended to that component's `acknowledgments` and is reviewed in the PR.
 3. If a function was renamed or moved, edit its `symbol`/`path` in the manifest, decide step 1 or 2, then run `record`.
+4. `unmapped_dependency` / `unmapped_callee`: add the reported symbol to the component's `sources` and run `record`. If it cannot change execution, add it to `waived_dependencies` / `waived_callees` with a reason instead. The reason is reviewed in the PR.
 
 ### Scope of invalidation
 
@@ -335,7 +361,7 @@ Changes to the following do **not** reset execution certification. Each is liste
 
 ### Un-bumped semantic drift found (finding F8, routed, not bumped here)
 
-`diff-since 91496a69` compares the commit that set every component to v1 (2026-07-16, #1105) against HEAD. It shows that **every component's implementing code changed without a version bump**: 20 mapped symbols changed and 30 were added (they did not exist then) across all 7 components. The changed symbols include the roll tables `_BIMONTHLY_MONTHS`, `_QUARTERLY` and `_MONTHLY_EARLY_ROLL_DAYS`.
+`diff-since 91496a69` compares the commit that set every component to v1 (2026-07-16, #1105) against HEAD. It shows that **every component's implementing code changed without a version bump**: 28 mapped symbols changed and 131 were added (they did not exist then) across all 7 components. The changed symbols include the roll tables `_BIMONTHLY_MONTHS`, `_QUARTERLY` and `_MONTHLY_EARLY_ROLL_DAYS`.
 
 Material examples:
 
@@ -407,9 +433,18 @@ The Test owner column names a file for every other row. Some executor tests skip
 - `_send_order_now` and `generate_signal`;
 - `load_strategies`, which contains mini-contract scaling inline.
 
-Edits to gates in those functions trip the guard and need an `--acknowledge-nonsemantic` record. Extracting the translation code into small functions would make the mapping exact.
+Because callee coverage is transitive, the admission-gate helpers these functions call (DLL latch and stale mark, news lockout, authorization, dispatcher lease) are also mapped into `executor_order_translation`. Edits to any of them trip the guard and need a bump or an `--acknowledge-nonsemantic` record. Extracting the translation code into small functions would make the mapping more precise.
 
-**Helper functions are not followed transitively.** Dependency discovery covers constants, class defaults and settings that a mapped function reads directly. It does not follow helpers a mapped function *calls*: for example `_send_order_now` calls `_in_cme_maintenance_halt` and `_dll_mark_max_age_s`. Their own semantics, and the settings they read, are covered only if they are mapped. The admission gates reached this way are inventoried in the matrix; the order-translation path itself is mapped.
+**Calls that cannot be resolved statically.** Callee coverage follows only calls that resolve to a known in-repo function. At this revision the mapped functions contain about 1,180 non-builtin call sites the guard cannot resolve. They fall into these groups:
+
+| Group | Examples | How it is covered instead |
+|---|---|---|
+| Logger | `log.*` (~205) | Logging calls are hashed in the calling function |
+| Standard library and third-party | `datetime`, `pd`, `np`, `asyncio`, `math`, `time`, `ZoneInfo`, SQLAlchemy `text` / `db.execute` | Not repo code; dependency upgrades are outside the fingerprint |
+| Methods on injected collaborators | `self.ct_trader.{place_bracket, place_limit_bracket, place_order, flatten_position}` | The CrossTrade order and flatten methods, and `CrossTradeClient.send_webhook`, are mapped explicitly in `crosstrade_route_protocol_order_type` |
+| Unmapped broker methods | `self.ct_trader.get_{positions, orders, executions}` (broker reads), `self.trader.*` and `self.contracts.*` (Tradovate fallback), `self.md_feed.{get_bars, is_ready}` (IBKR feed), `self.client.send_webhook` | Not mapped |
+| Methods on data objects | `strategy.*`, `account.*`, row and evidence objects | `strategy.session.is_active` resolves to the mapped `SessionConfig.is_active` |
+| Strategy implementations | `module.generate_signals`, through `_get_strategy_module` | Strategy alpha: identified by winner and parameters, not by the execution fingerprint |
 
 **Per-component certificate invalidation.** This is not implemented: a bump to any component invalidates all certificates.
 
