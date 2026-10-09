@@ -1,7 +1,28 @@
 -- #2069 attended repair: live_orders 20976 (native Rejected) and 23834 (native Filled).
--- Order/intent receipts ONLY. No live_positions, P&L, current_position, quarantine,
--- nt_executions classification, or transport-attempt rows are written.
+-- Order/intent receipts plus one execution label (47377). No live_positions, P&L,
+-- current_position, quarantine, execution links, or transport-attempt rows are written.
 -- Dry-run ends in ROLLBACK; the reviewed apply copy replaces the last line with COMMIT.
+--
+-- REQUIRED ATTENDED PRECONDITIONS (not provable in SQL; the operator records each):
+--   1. ralph-live.service stopped; reconciler timer, nt-webhook receiver and
+--      heartbeat paused (no concurrent writer of live_orders / nt_* rows).
+--   2. IMMEDIATELY BEFORE COMMIT: a strict CrossTrade broker read
+--      (get_positions/get_orders with raise_on_degraded=True) for SimRalph-24
+--      shows NO RTY position and NO working orders on the account. Any degraded
+--      read, any RTY exposure, or any working order => ROLLBACK.
+--   Moving 23834 to Filled removes it from the API pending-order exposure gate
+--   (status IN Sent/Pending/PartiallyFilled/Unknown/Uncertain); that is only
+--   safe because the native ledger below proves its exposure was closed by
+--   execution 47377 and the broker read in (2) proves the account is flat now.
+--
+-- 47377 relabel pre_session_test -> orphan: consumers audited 2026-10-09.
+--   link_roundtrip_fills.py binds only classification='matched_order' (no leg
+--   fabrication); post_market_audit_pipeline.sh counts orphans per audit date
+--   and excludes bench accounts (SimRalph-24 is bench); copier/dark-seat
+--   monitors (copier_fill_classes master predicate) are <=168h windows and
+--   SimRalph-24 is not a copy master; the reconciler orphan page counts only the
+--   current pass; the executor never reads classification. No alert, recovery,
+--   flatten, or P&L path reads a historical 'orphan' row.
 \set ON_ERROR_STOP on
 BEGIN;
 SET LOCAL lock_timeout = '2s';
@@ -84,6 +105,41 @@ BEGIN
   SELECT count(*) INTO n FROM execution_intents WHERE native_order_id = '8e68a4f4dded4cf08aa2641e77abc9b3';
   IF n <> 0 THEN RAISE EXCEPTION '2069: 23834 native id already owned'; END IF;
 
+  -- 47377: the executor's reconcile flatten of the unbooked 23834 short.
+  SELECT count(*) INTO n FROM nt_executions
+   WHERE id = 47377 AND execution_id = 'nt:11:SimRalph-24:17f3fcd055f44cff837edd90e78d38e1'
+     AND order_id = '52008e18144c45788d84bdc74c137e5f' AND account = 'SimRalph-24'
+     AND instrument = 'RTY DEC26' AND side = 'Long' AND quantity = 1 AND price = 2866.8
+     AND nt_time = '2026-09-25 12:24:12.609419Z'
+     AND matched_order_id IS NULL AND matched_position_id IS NULL
+     AND classification = 'pre_session_test' AND reconciled_at IS NOT NULL;
+  IF n <> 1 THEN RAISE EXCEPTION '2069: execution 47377 preimage changed'; END IF;
+  SELECT count(*) INTO n FROM nt_executions WHERE order_id = '52008e18144c45788d84bdc74c137e5f';
+  IF n <> 1 THEN RAISE EXCEPTION '2069: 47377 native execution cardinality %', n; END IF;
+  SELECT count(*) INTO n FROM nt_order_events
+   WHERE order_id = '52008e18144c45788d84bdc74c137e5f' AND lower(order_state) IN ('filled', 'fill')
+     AND account = 'SimRalph-24' AND instrument = 'RTY DEC26' AND order_action = 'BuyToCover'
+     AND order_type = 'Market' AND quantity = 1 AND COALESCE(oco_id, '') = ''
+     AND nt_time = '2026-09-25 12:24:12.49569Z';
+  IF n <> 1 THEN RAISE EXCEPTION '2069: 47377 Filled lifecycle missing'; END IF;
+  SELECT count(*) INTO n FROM nt_order_events
+   WHERE order_id = '52008e18144c45788d84bdc74c137e5f'
+     AND (account <> 'SimRalph-24' OR instrument <> 'RTY DEC26' OR order_action <> 'BuyToCover'
+          OR order_type <> 'Market' OR quantity <> 1 OR COALESCE(oco_id, '') <> ''
+          OR lower(order_state) IN ('rejected', 'reject', 'partfilled', 'partfill', 'partiallyfilled')
+          OR (lower(order_state) IN ('filled', 'fill') AND nt_time <> '2026-09-25 12:24:12.49569Z'));
+  IF n <> 0 THEN RAISE EXCEPTION '2069: 47377 native lifecycle shape'; END IF;
+  -- Native RTY on SimRalph-24 after 21061 closed through NOW: exactly 47376
+  -- (Short 1) + 47377 (Long 1), net zero, no other RTY execution.
+  SELECT count(*) INTO n FROM nt_executions
+   WHERE lower(btrim(account)) = 'simralph-24'
+     AND upper(split_part(btrim(instrument), ' ', 1)) = 'RTY'
+     AND nt_time > '2026-09-25 12:22:45.625979Z' AND id NOT IN (47376, 47377);
+  IF n <> 0 THEN RAISE EXCEPTION '2069: other RTY executions after 21061 close: %', n; END IF;
+  SELECT COALESCE(SUM(CASE side WHEN 'Long' THEN quantity WHEN 'Short' THEN -quantity END), 99)
+    INTO n FROM nt_executions WHERE id IN (47376, 47377);
+  IF n <> 0 THEN RAISE EXCEPTION '2069: RTY native net after 21061 close is %', n; END IF;
+
   -- Ledger invariants retained: no open position for 321, prior trip 21061 untouched.
   SELECT count(*) INTO n FROM live_positions WHERE live_strategy_id = 321 AND closed_at IS NULL;
   IF n <> 0 THEN RAISE EXCEPTION '2069: open ledger position for 321'; END IF;
@@ -126,11 +182,19 @@ VALUES ('c90e3f69-604e-4610-b87d-ae970070f9a8', 'filled', 'operator_reconciled_2
         '["fill:nt:11:SimRalph-24:8e1e5c97d9c846aea3490eafedef9cd5"]',
         encode(sha256(convert_to('issue-2069:23834:fill:47376', 'UTF8')), 'hex'));
 
--- Post-image (must show exactly these two pairs changed).
+-- 47377: truthful label only (Ralph-seat flatten, not an NT connectivity test).
+-- reconciled_at and all links are left as-is; no position or P&L is booked.
+UPDATE nt_executions SET classification = 'orphan'
+ WHERE id = 47377 AND classification = 'pre_session_test'
+   AND matched_order_id IS NULL AND matched_position_id IS NULL;
+
+-- Post-image (must show exactly these two pairs + one label changed).
 SELECT lo.id, lo.status, lo.filled_quantity, lo.avg_fill_price, lo.filled_at,
        ei.finality_state, ei.finality_reason, ei.native_order_id
   FROM live_orders lo JOIN execution_intents ei ON ei.live_order_id = lo.id
  WHERE lo.id IN (20976, 23834) ORDER BY lo.id;
+SELECT id, classification, reconciled_at, matched_order_id, matched_position_id
+  FROM nt_executions WHERE id IN (47376, 47377) ORDER BY id;
 SELECT id, current_position, orphan_quarantined_at, orphan_recovery_suppressed, total_pnl
   FROM live_strategies WHERE id = 321;
 ROLLBACK;
