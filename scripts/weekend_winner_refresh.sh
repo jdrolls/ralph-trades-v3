@@ -50,6 +50,13 @@ HEARTBEAT_INTERVAL_SECONDS="${WEEKEND_REFRESH_HEARTBEAT_INTERVAL_SECONDS:-3600}"
 STALL_MINUTES="${WEEKEND_REFRESH_STALL_MINUTES:-45}"
 QUIESCE_ATTEMPTS="${WEEKEND_REFRESH_QUIESCE_ATTEMPTS:-30}"
 QUIESCE_SLEEP="${WEEKEND_REFRESH_QUIESCE_SLEEP:-2}"
+# Issue #1872: the discovery evidence refresh (#1952) holds both shared locks for
+# hours at a time and retries every 30 min on failure, so a non-blocking flock
+# skipped every daily sweep from 2026-10-03 onward without a word. Wait (bounded)
+# for the locks instead — 18h leaves room before the next 23:30 trigger — and page
+# when a skip leaves the last full-population sweep older than the stale threshold.
+LOCK_WAIT_SECONDS="${WEEKEND_REFRESH_LOCK_WAIT_SECONDS:-64800}"
+STALE_ALERT_HOURS="${WEEKEND_REFRESH_STALE_ALERT_HOURS:-48}"
 
 TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
 TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
@@ -68,7 +75,8 @@ for _setting in WEEKEND_REFRESH_HARD_FLOOR_DAYS:HARD_FLOOR_DAYS WEEKEND_REFRESH_
     WEEKEND_REFRESH_WATCHDOG_INTERVAL_SECONDS:WATCHDOG_INTERVAL_SECONDS \
     WEEKEND_REFRESH_HEARTBEAT_INTERVAL_SECONDS:HEARTBEAT_INTERVAL_SECONDS \
     WEEKEND_REFRESH_STALL_MINUTES:STALL_MINUTES \
-    WEEKEND_REFRESH_QUIESCE_ATTEMPTS:QUIESCE_ATTEMPTS WEEKEND_REFRESH_QUIESCE_SLEEP:QUIESCE_SLEEP; do
+    WEEKEND_REFRESH_QUIESCE_ATTEMPTS:QUIESCE_ATTEMPTS WEEKEND_REFRESH_QUIESCE_SLEEP:QUIESCE_SLEEP \
+    WEEKEND_REFRESH_LOCK_WAIT_SECONDS:LOCK_WAIT_SECONDS WEEKEND_REFRESH_STALE_ALERT_HOURS:STALE_ALERT_HOURS; do
     _env_name="${_setting%%:*}"
     _var_name="${_setting#*:}"
     # Leading zeros are rejected rather than accepted: bash arithmetic reads "08" as invalid
@@ -208,34 +216,60 @@ cleanup_and_restart_engine() {
     exit "$exit_code"
 }
 trap cleanup_and_restart_engine EXIT
-if [[ "$SKIP_IF_COMPLETED_WITHIN_HOURS" =~ ^[0-9]+$ ]] \
-    && (( 10#$SKIP_IF_COMPLETED_WITHIN_HOURS > 0 )) \
-    && [[ -e "$COMPLETION_MARKER" ]]; then
-    MARKER_MTIME="$(stat -c %Y "$COMPLETION_MARKER" 2>/dev/null || stat -f %m "$COMPLETION_MARKER" 2>/dev/null)"
-    if [[ "$MARKER_MTIME" =~ ^[0-9]+$ ]]; then
-        MARKER_AGE_SECONDS=$(( $(date +%s) - MARKER_MTIME ))
-        if (( MARKER_AGE_SECONDS < 10#$SKIP_IF_COMPLETED_WITHIN_HOURS * 3600 )); then
-            MARKER_AGE_HOURS="$(awk -v seconds="$MARKER_AGE_SECONDS" 'BEGIN { printf "%.1f", seconds / 3600 }')"
-            log "SKIPPED: full-population sweep completed ${MARKER_AGE_HOURS}h ago (within ${SKIP_IF_COMPLETED_WITHIN_HOURS}h catch-up window)"
-            exit 0
+# Checked before the locks and again after them (#1872): a catch-up run that waited
+# out the daily sweep must not start a second full-population pass behind it.
+skip_if_recently_completed() {
+    if [[ "$SKIP_IF_COMPLETED_WITHIN_HOURS" =~ ^[0-9]+$ ]] \
+        && (( 10#$SKIP_IF_COMPLETED_WITHIN_HOURS > 0 )) \
+        && [[ -e "$COMPLETION_MARKER" ]]; then
+        MARKER_MTIME="$(stat -c %Y "$COMPLETION_MARKER" 2>/dev/null || stat -f %m "$COMPLETION_MARKER" 2>/dev/null)"
+        if [[ "$MARKER_MTIME" =~ ^[0-9]+$ ]]; then
+            MARKER_AGE_SECONDS=$(( $(date +%s) - MARKER_MTIME ))
+            if (( MARKER_AGE_SECONDS < 10#$SKIP_IF_COMPLETED_WITHIN_HOURS * 3600 )); then
+                MARKER_AGE_HOURS="$(awk -v seconds="$MARKER_AGE_SECONDS" 'BEGIN { printf "%.1f", seconds / 3600 }')"
+                log "SKIPPED: full-population sweep completed ${MARKER_AGE_HOURS}h ago (within ${SKIP_IF_COMPLETED_WITHIN_HOURS}h catch-up window)"
+                exit 0
+            fi
         fi
     fi
-fi
+}
+skip_if_recently_completed
 trap 'log "Received SIGTERM"; exit 143' TERM
 trap 'log "Received SIGINT"; exit 130' INT
+
+# A skip is only harmless while the last completed sweep is still fresh; once it is
+# older than STALE_ALERT_HOURS (or there has never been one) the skip itself is the
+# failure and must page instead of exiting 0 into silence (#1872).
+skip_for_lock() {
+    local holder="$1" lock_path="$2" marker_mtime="" age_hours="never"
+    log "SKIPPED: ${holder} held $lock_path for ${LOCK_WAIT_SECONDS}s"
+    if [[ -e "$COMPLETION_MARKER" ]]; then
+        marker_mtime="$(stat -c %Y "$COMPLETION_MARKER" 2>/dev/null || stat -f %m "$COMPLETION_MARKER" 2>/dev/null)"
+    fi
+    if [[ "$marker_mtime" =~ ^[0-9]+$ ]]; then
+        if (( $(date +%s) - marker_mtime < STALE_ALERT_HOURS * 3600 )); then
+            exit 0
+        fi
+        age_hours="$(awk -v seconds="$(( $(date +%s) - marker_mtime ))" 'BEGIN { printf "%.1f", seconds / 3600 }')h"
+    fi
+    log "ERROR: winner refresh starved by ${holder}; last full-population sweep: ${age_hours} ago (threshold ${STALE_ALERT_HOURS}h)"
+    if send_telegram "❌ <b>Weekend Refresh STARVED</b>%0A$(html_escape "$holder") held <code>$(html_escape "$lock_path")</code> for ${LOCK_WAIT_SECONDS}s. Last full-population sweep: ${age_hours} ago (threshold ${STALE_ALERT_HOURS}h). Engine was not touched."; then
+        PREFLIGHT_FAILURE_REPORTED=true
+    fi
+    exit 75
+}
 
 # Hold both locks for the process lifetime. Pathnames are not cleanup targets;
 # closing these descriptors releases the kernel-owned locks.
 exec 8>"$WEEKEND_LOCK"
-if ! flock -n 8; then
-    log "SKIPPED: another weekend refresh holds $WEEKEND_LOCK"
-    exit 0
+if ! flock -w "$LOCK_WAIT_SECONDS" 8; then
+    skip_for_lock "another weekend/discovery refresh" "$WEEKEND_LOCK"
 fi
 exec 9>"$NIGHTLY_LOCK"
-if ! flock -n 9; then
-    log "SKIPPED: nightly batch holds $NIGHTLY_LOCK"
-    exit 0
+if ! flock -w "$LOCK_WAIT_SECONDS" 9; then
+    skip_for_lock "nightly batch" "$NIGHTLY_LOCK"
 fi
+skip_if_recently_completed
 
 # Exact --all population follows INCLUDE_ARCHIVED and includes winners whose instrument
 # is now inactive. Query failure and an empty cohort are fatal.
