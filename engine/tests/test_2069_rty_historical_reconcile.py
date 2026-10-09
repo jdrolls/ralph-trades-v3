@@ -461,3 +461,18 @@ def test_pg_in_session_classification_is_unchanged(pg):
     row = {**_exit_47377(), "nt_time": EXIT_FILL_TIME.replace(hour=15)}
     assert _classify(pg, row) == "possibly_external"
     assert _classify(pg, {**row, "order_id": None}) == "orphan"
+
+
+def test_pg_historical_lane_refuses_prod_shape_with_enabled_si_cotenant(pg):
+    # Production: SimRalph-24 also carries enabled strategy 1105 (SI.v.0). The
+    # #1646 seat-exclusivity guard is account-wide, so the automated linker
+    # must refuse 20976; it is resolved only by the attended #2069 repair.
+    with pg.cursor() as cur:
+        cur.execute("INSERT INTO live_strategies VALUES (1105, 24, TRUE, 'live')")
+    pg.commit()
+    _seed_rejected_20976(pg)
+    stats = _link(pg)
+    assert stats["examined"] == 1 and stats["refused"] == 1 and stats["linked"] == 0
+    assert _row(pg, REJ_ORDER)[:4] == (
+        "Uncertain", "settlement_expired_without_native_finality", None, "uncertain",
+    )
