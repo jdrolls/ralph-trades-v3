@@ -4,7 +4,9 @@
 The helper never reads, prints, serializes, or places private key bytes in an
 environment.  A host operator supplies an absolute public-key derivation
 command containing ``{key_file}``; only its one canonical public-key line is
-accepted and reported.
+accepted and reported.  The DoraX public key is an explicit required
+``--dorax-pubkey`` argument; it is not derived from any Buzz agent file or
+service (Buzz retired, #2121).
 """
 from __future__ import annotations
 
@@ -21,10 +23,6 @@ from typing import Sequence
 from incident_control_plane import ControlPlaneConfigurationError, load_control_plane_config
 
 _HEX = frozenset("0123456789abcdef")
-DORAX_SYSTEMD_UNIT = "buzz-agent-dorax.service"
-DORAX_AGENT_ENV_PATH = "/var/lib/buzz-agents/dorax/agent.env"
-DORAX_AGENT_PUBKEY_FIELD = "BUZZ_AGENT_PUBKEY"
-DORAX_ALLOWLIST_ARGV = ("--respond-to", "allowlist", "--respond-to-allowlist")
 
 
 def _pubkey(value: str) -> str:
@@ -71,33 +69,11 @@ def _write_config(path: str, values: dict[str, str]) -> None:
 
 
 def _public_report(config_path: str) -> int:
-    """Report public identities and the unverified real DoraX runtime contract only."""
+    """Report public identities only."""
     config = load_control_plane_config({"RALPH_INCIDENT_CONTROL_ENV": config_path})
     print(json.dumps({
-        "alert_author_pubkey": config.alert_author_pubkey,
         "dorax_pubkey": config.dorax_pubkey,
-        "dorax_runtime_contract_check": {
-            "expected_active_state": "active",
-            "expected_execstart_argv": [*DORAX_ALLOWLIST_ARGV, config.responder_pubkey],
-            "live_verified": False,
-            "mention_required": True,
-            "original_thread_binding": {
-                "check": "ralph_pure_contract",
-                "systemd_surface": None,
-            },
-            "public_key_source": {
-                "expected_value": config.dorax_pubkey,
-                "field": DORAX_AGENT_PUBKEY_FIELD,
-                "owner_only": True,
-                "path": DORAX_AGENT_ENV_PATH,
-            },
-            "systemd_show_command": [
-                "/usr/bin/systemctl", "show", DORAX_SYSTEMD_UNIT,
-                "--property=ActiveState", "--property=ExecStart", "--value",
-            ],
-            "systemd_unit": DORAX_SYSTEMD_UNIT,
-        },
-        "owner_pubkey": config.owner_pubkey,
+        "host_kill_switch": config.host_kill_switch,
         "responder_pubkey": config.responder_pubkey,
         "valid": True,
     }, sort_keys=True))
@@ -110,30 +86,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true", help="validate and report public identities only")
     parser.add_argument("--responder-key-file", help="absolute mode-0600 responder private-key file path")
     parser.add_argument("--derive-pubkey-command", help="absolute command, with optional {key_file}, that prints one pubkey")
-    parser.add_argument("--alert-author-pubkey")
-    parser.add_argument("--dorax-pubkey")
-    parser.add_argument("--owner-pubkey")
-    parser.add_argument("--host-kill-switch")
+    parser.add_argument("--dorax-pubkey", help="explicit 64-char lowercase hex DoraX public key")
+    parser.add_argument("--host-kill-switch", help="absolute path of the mode-0600 host pause file")
     args = parser.parse_args(argv)
     try:
         if args.check:
-            if any((args.responder_key_file, args.derive_pubkey_command, args.alert_author_pubkey, args.dorax_pubkey, args.owner_pubkey, args.host_kill_switch)):
+            if any((args.responder_key_file, args.derive_pubkey_command, args.dorax_pubkey, args.host_kill_switch)):
                 parser.error("--check accepts only --config")
             return _public_report(args.config)
-        if not all((args.responder_key_file, args.derive_pubkey_command, args.alert_author_pubkey, args.dorax_pubkey, args.owner_pubkey, args.host_kill_switch)):
-            parser.error("provisioning requires responder key derivation, alert-author/DoraX/owner public keys, and host kill switch")
-        responder = derive_public_key(args.derive_pubkey_command, args.responder_key_file)
-        alert_author = _pubkey(args.alert_author_pubkey)
+        if not all((args.responder_key_file, args.derive_pubkey_command, args.dorax_pubkey, args.host_kill_switch)):
+            parser.error("provisioning requires responder key derivation, --dorax-pubkey, and --host-kill-switch")
         dorax = _pubkey(args.dorax_pubkey)
-        owner = _pubkey(args.owner_pubkey)
-        if len({responder, alert_author, dorax, owner}) != 4:
-            raise ValueError("responder, alert author, DoraX, and owner public keys must be distinct")
+        responder = derive_public_key(args.derive_pubkey_command, args.responder_key_file)
+        if responder == dorax:
+            raise ValueError("responder and DoraX public keys must be distinct")
         if not os.path.isabs(args.host_kill_switch):
             raise ValueError("host kill switch path must be absolute")
         _write_config(args.config, {
-            "RALPH_ALERT_AUTHOR_PUBKEY": alert_author,
             "RALPH_DORAX_PUBKEY": dorax,
-            "RALPH_OWNER_PUBKEY": owner,
             "RALPH_RESPONDER_HOST_KILL_SWITCH": args.host_kill_switch,
             "RALPH_RESPONDER_PUBKEY": responder,
         })

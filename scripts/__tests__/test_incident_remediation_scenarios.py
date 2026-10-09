@@ -75,7 +75,7 @@ class LedgerOperationalAdapter:
 
 
 def adapters(store: RecordingStore, operational: Any) -> ScenarioAdapters:
-    return ScenarioAdapters(store, operational, operational, operational, operational, operational, operational, operational)
+    return ScenarioAdapters(store, operational, operational, operational, operational, operational, operational)
 
 
 def fires() -> list[AlertFire]:

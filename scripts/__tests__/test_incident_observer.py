@@ -79,7 +79,6 @@ class MemoryIncidentStore:
 def forbidden_adapters(store: MemoryIncidentStore) -> ScenarioAdapters:
     return ScenarioAdapters(
         incident_store=store,
-        buzz=ForbiddenOperationalAdapter("buzz"),
         ssh_services=ForbiddenOperationalAdapter("ssh_services"),
         broker=ForbiddenOperationalAdapter("broker"),
         windows=ForbiddenOperationalAdapter("windows"),

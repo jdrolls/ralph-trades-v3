@@ -2,27 +2,24 @@
 """Bounded monitoring-only responder, containment, and DoraX control-plane seam.
 
 This is intentionally a composition boundary, not an action adapter.  It
-keeps trusted intake, durable incident projection, deterministic containment,
-lease coordination, and optional DoraX failover on the existing incident
-contracts.  Every returned record states ``would_execute=False``.
+keeps durable incident projection, deterministic containment, lease
+coordination, and optional DoraX failover on the existing incident contracts.
+Every returned record states ``would_execute=False``.
+
+The single explicit pause source is the host-local kill-switch file named by
+``RALPH_RESPONDER_HOST_KILL_SWITCH``.  The former owner-signed Buzz pause and
+trusted Buzz intake were removed with the Buzz relay retirement (#2121).
 """
 from __future__ import annotations
 
 import json
 import os
 import stat
-from collections.abc import Callable, Mapping, Sequence
-from uuid import UUID
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from incident_buzz_consumer import (
-    BuzzConsumerConfig,
-    BuzzConsumerReport,
-    BuzzRelayUnavailableError,
-    _page,
-)
 from incident_containment_watchdog import WouldContainDecision, run as run_containment
 from incident_dorax_failover import (
     DORAX_OWNER_ID,
@@ -34,15 +31,17 @@ from incident_lease import IncidentLeaseCoordinator
 
 ACTIVATION_MODE = "monitoring_only"
 MAX_CONFIG_BYTES = 16_384
-MAX_PAUSE_EVENTS = 100
-_PAUSE = "RALPH_RESPONDER_PAUSE_V1"
-_RESUME = "RALPH_RESPONDER_RESUME_V1"
 _REQUIRED_CONFIG = frozenset({
     "RALPH_RESPONDER_PUBKEY",
-    "RALPH_ALERT_AUTHOR_PUBKEY",
     "RALPH_DORAX_PUBKEY",
-    "RALPH_OWNER_PUBKEY",
     "RALPH_RESPONDER_HOST_KILL_SWITCH",
+})
+# Keys that only bound the retired Buzz intake/owner-pause (#2121).  Existing
+# host config files still carry them, so they are accepted and ignored (never
+# required, never surfaced); any other unknown key is still rejected.
+_RETIRED_CONFIG = frozenset({
+    "RALPH_ALERT_AUTHOR_PUBKEY",
+    "RALPH_OWNER_PUBKEY",
 })
 _HEX = frozenset("0123456789abcdef")
 
@@ -58,30 +57,26 @@ class ControlPlaneStateError(RuntimeError):
 @dataclass(frozen=True)
 class ControlPlaneConfig:
     responder_pubkey: str
-    alert_author_pubkey: str
     dorax_pubkey: str
-    owner_pubkey: str
     host_kill_switch: str
 
 
 @dataclass(frozen=True)
 class PauseState:
-    owner_paused: bool
+    """Model-remediation pause derived solely from the host kill-switch file."""
+
     host_paused: bool
-    owner_state: str
     host_state: str
 
     @property
     def model_remediation_paused(self) -> bool:
-        return self.owner_paused or self.host_paused
+        return self.host_paused
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "host_paused": self.host_paused,
             "host_state": self.host_state,
             "model_remediation_paused": self.model_remediation_paused,
-            "owner_paused": self.owner_paused,
-            "owner_state": self.owner_state,
             "would_execute": False,
         }
 
@@ -89,7 +84,6 @@ class PauseState:
 @dataclass(frozen=True)
 class ControlPlaneEvidence:
     activation_mode: str
-    buzz: BuzzConsumerReport
     containment: tuple[WouldContainDecision, ...]
     pause: PauseState
     provider_available: bool | None
@@ -100,14 +94,6 @@ class ControlPlaneEvidence:
     def as_dict(self) -> dict[str, Any]:
         return {
             "activation_mode": self.activation_mode,
-            "buzz": {
-                "accepted_count": self.buzz.accepted_count,
-                "events_seen": self.buzz.events_seen,
-                "pages": self.buzz.pages,
-                "rejected_count": self.buzz.rejected_count,
-                "state": self.buzz.state,
-                "would_execute": False,
-            },
             "containment": {
                 "decisions": [decision.as_evidence() for decision in self.containment],
                 "projection": "deterministic_monitoring_only",
@@ -161,28 +147,30 @@ def load_control_plane_config(environ: Mapping[str, str] | None = None) -> Contr
     path = environment.get("RALPH_INCIDENT_CONTROL_ENV", "")
     raw = _read_private_file(path)
     values: dict[str, str] = {}
+    seen: set[str] = set()
     for line in raw.splitlines():
         if not line or line.startswith("#"):
             continue
         if "=" not in line:
             raise ControlPlaneConfigurationError("control-plane config is malformed")
         key, value = line.split("=", 1)
-        if key not in _REQUIRED_CONFIG or key in values or not value.strip():
+        if key in seen:
+            raise ControlPlaneConfigurationError("control-plane config is incomplete or over-permissive")
+        seen.add(key)
+        if key in _RETIRED_CONFIG:
+            continue
+        if key not in _REQUIRED_CONFIG or not value.strip():
             raise ControlPlaneConfigurationError("control-plane config is incomplete or over-permissive")
         values[key] = value.strip()
     if set(values) != _REQUIRED_CONFIG:
         raise ControlPlaneConfigurationError("control-plane config is incomplete or over-permissive")
     responder = values["RALPH_RESPONDER_PUBKEY"]
-    alert_author = values["RALPH_ALERT_AUTHOR_PUBKEY"]
     dorax = values["RALPH_DORAX_PUBKEY"]
-    owner = values["RALPH_OWNER_PUBKEY"]
-    if not all(_valid_pubkey(key) for key in (responder, alert_author, dorax, owner)):
+    if not all(_valid_pubkey(key) for key in (responder, dorax)):
         raise ControlPlaneConfigurationError("control-plane public key is invalid")
-    if len({responder, alert_author, dorax, owner}) != 4:
+    if responder == dorax:
         raise ControlPlaneConfigurationError("control-plane identities must be distinct")
-    return ControlPlaneConfig(
-        responder, alert_author, dorax, owner, values["RALPH_RESPONDER_HOST_KILL_SWITCH"],
-    )
+    return ControlPlaneConfig(responder, dorax, values["RALPH_RESPONDER_HOST_KILL_SWITCH"])
 
 
 def _host_pause(path: str) -> tuple[bool, str]:
@@ -198,63 +186,8 @@ def _host_pause(path: str) -> tuple[bool, str]:
     return True, "host_kill_switch_invalid"
 
 
-def _valid_channel(value: Any) -> bool:
-    if type(value) is not str:
-        return False
-    try:
-        return str(UUID(value)) == value
-    except ValueError:
-        return False
-
-
-def owner_pause_state(events: Sequence[Any] | None, owner_pubkey: str, channel: str) -> tuple[bool, str]:
-    """Select the latest exact owner kind-9 pause/resume command, fail closed."""
-    if (
-        not _valid_pubkey(owner_pubkey)
-        or not _valid_channel(channel)
-        or type(events) not in (tuple, list)
-        or len(events) > MAX_PAUSE_EVENTS
-    ):
-        return True, "owner_pause_state_unavailable"
-    selected: tuple[int, str, str] | None = None
-    for event in events:
-        if type(event) is not dict or frozenset(event) != {"id", "pubkey", "created_at", "kind", "tags", "content"}:
-            continue
-        event_id, author, created_at, kind, tags, content = (
-            event["id"], event["pubkey"], event["created_at"], event["kind"], event["tags"], event["content"]
-        )
-        if (
-            not _valid_pubkey(event_id) or author != owner_pubkey
-            or type(created_at) is not int or isinstance(created_at, bool)
-            or kind != 9
-            or type(tags) is not list or len(tags) != 1
-            or type(tags[0]) is not list or len(tags[0]) != 2
-            or tags[0][0] != "h" or tags[0][1] != channel
-            or content not in (_PAUSE, _RESUME)
-        ):
-            continue
-        candidate = (created_at, event_id, content)
-        if selected is None or candidate[:2] > selected[:2]:
-            selected = candidate
-    if selected is None:
-        return True, "owner_pause_state_missing"
-    return selected[2] == _PAUSE, "owner_paused" if selected[2] == _PAUSE else "owner_resumed"
-
-
-def read_owner_pause_state(config: BuzzConsumerConfig, owner_pubkey: str, *, now: Callable[[], float]) -> tuple[bool, str]:
-    """Read one bounded Buzz page; unavailable transport pauses model work only."""
-    if not _valid_channel(config.channel):
-        return True, "owner_pause_state_unavailable"
-    end = int(now())
-    try:
-        events = _page(config, since=end - 120, before=end + 1)
-    except Exception:
-        return True, "owner_pause_state_unavailable"
-    return owner_pause_state(events, owner_pubkey, config.channel)
-
-
 class MonitoringControlPlane:
-    """Runtime seam whose only side effects are existing intake and lease evidence."""
+    """Runtime seam whose only side effects are existing containment and lease evidence."""
 
     def __init__(self, connection_factory: Callable[[], Any], config: ControlPlaneConfig):
         self._connection_factory = connection_factory
@@ -281,53 +214,30 @@ class MonitoringControlPlane:
     def run(
         self,
         *,
-        buzz_config: BuzzConsumerConfig | None,
-        consume_buzz: Callable[[Callable[[], Any]], BuzzConsumerReport],
         run_responder: Callable[[Callable[[], Any], int, int], list[Any]],
         limit: int,
         ttl_seconds: int,
         provider_available: bool | None,
-        now: Callable[[], float],
     ) -> ControlPlaneEvidence:
-        """Keep intake/evidence/containment live even when paused or unavailable.
+        """Keep evidence/containment live even when paused or unavailable.
 
-        A ``None`` buzz_config means trusted Buzz intake is retired for this
-        host: the cycle skips intake, records the disabled state fail-closed,
-        and still runs containment and responder lease evidence.  A relay
-        transport failure degrades the cycle the same way instead of failing
-        the monitoring unit — an external feed outage must not turn a
-        monitoring-only responder into a per-cycle page storm (#1747).
+        The host kill-switch file is the sole pause source and fails closed:
+        missing, unsafe, oversize, or anything but exactly ``resume`` keeps
+        model remediation paused.  Containment and responder lease evidence
+        still run every cycle.
         """
-        if buzz_config is None:
-            # No channel exists to carry owner commands, so no resume command
-            # can be observed: keep the fail-closed paused evidence.
-            owner_paused, owner_state = True, "buzz_intake_disabled"
-            buzz = BuzzConsumerReport(state="disabled")
-        else:
-            if buzz_config.trusted_author != self._config.alert_author_pubkey:
-                raise ControlPlaneStateError("alert-author Buzz trust binding mismatch")
-            owner_paused, owner_state = read_owner_pause_state(buzz_config, self._config.owner_pubkey, now=now)
-            buzz = BuzzConsumerReport(state="ok")
         host_paused, host_state = _host_pause(self._config.host_kill_switch)
-        pause = PauseState(owner_paused, host_paused, owner_state, host_state)
+        pause = PauseState(host_paused, host_state)
         # Containment is deliberately evaluated before responder lease/evidence;
         # it never calls a provider, model, or action adapter.
         containment = tuple(run_containment(self._connection_factory, limit))
-        if buzz_config is not None:
-            try:
-                buzz = consume_buzz(self._connection_factory)
-            except BuzzRelayUnavailableError:
-                # Relay outage (or unusable page): degrade, keep the cycle's
-                # containment and responder work, and record it fail-closed.
-                # Durable-correlation transport errors still escape loudly.
-                buzz = BuzzConsumerReport(state="unavailable")
         cycles = tuple(run_responder(self._connection_factory, limit, ttl_seconds))
         provider_state = (
             "provider_available" if provider_available is True else
             "provider_unavailable" if provider_available is False else "provider_unknown"
         )
         return ControlPlaneEvidence(
-            ACTIVATION_MODE, buzz, containment, pause, provider_available,
+            ACTIVATION_MODE, containment, pause, provider_available,
             provider_state, cycles,
         )
 
