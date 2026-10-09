@@ -1003,7 +1003,8 @@ class LiveReplay:
             self.ex._resolve_exit_fill_price = lambda *a, **k: (float(fill["price"]), "broker")
             kind = "bracket" if fill["reason"] in ("SL", "TP") else "flatten"
             assert self.ex._close_position(s, float(fill["price"]), kind), "real _close_position refused"
-            task = getattr(s, "_exit_attestation_task", None)
+            entry = self.ex._exit_attestations().get(int(s.id))
+            task = entry[2] if entry else None
             if task is not None:
                 await task  # prod: resolves within the 1s tick loop; generate_signal defers meanwhile
             if fill["reason"] == "FLATTEN":

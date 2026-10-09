@@ -356,9 +356,10 @@ async def _close_via_real_path(monkeypatch, executions, *, stop="SL-1", tp="TP-1
     ex._resolve_exit_fill_price = lambda *a, **k: (20010.0, "broker")
     assert ex._close_position(s, 20010.0, "bracket") is True
     assert s.current_position == 0 and store.positions[501].closed_at == BOOKED
-    pending = s._exit_attestation_pending
+    pending = ex._exit_attestation_pending(s.id)
     deferred = await ex.generate_signal(s)          # attestation in flight → defer
-    await s._exit_attestation_task
+    await ex._exit_attestations()[s.id][2]
+    assert not ex._exit_attestation_pending(s.id)
     return s, pending, deferred
 
 
@@ -366,8 +367,7 @@ async def _close_via_real_path(monkeypatch, executions, *, stop="SL-1", tp="TP-1
 async def test_real_close_stamps_the_linked_bracket_fill_not_the_booking(monkeypatch):
     s, pending, deferred = await _close_via_real_path(
         monkeypatch, [_ex("E-1", OPENED, pid=501), _ex("SL-1", datetime(2026, 10, 6, 14, 11, 40))])
-    assert pending == 501 and deferred is None
-    assert s._exit_attestation_pending is None
+    assert pending is True and deferred is None
     assert s._last_exit_at == datetime(2026, 10, 6, 14, 11, 40)       # not BOOKED 14:12:01
     assert _ex_mod()._signal_scan_bar_after_exit(pd.Timestamp("2026-10-06 14:12"), s._last_exit_at,
                                                  scan_offset_minutes=0) is True
@@ -379,7 +379,7 @@ async def test_real_close_competing_linked_exits_leave_guard_unarmed(monkeypatch
     s, _pending, _deferred = await _close_via_real_path(monkeypatch, [
         _ex("E-1", OPENED, pid=501), _ex("FLAT-9", EXIT, pid=501), _ex("SL-1", datetime(2026, 10, 6, 14, 12, 0)),
     ])
-    assert s._last_exit_at is None and s._exit_attestation_pending is None
+    assert s._last_exit_at is None
     assert "exit_fill_time_unattested" in caplog.text
 
 
@@ -451,8 +451,66 @@ async def test_slow_hydration_never_stalls_the_event_loop(monkeypatch, caplog):
     assert "TimeoutError" in caplog.text
 
 
+async def _executor_with_open_seat(monkeypatch, executions):
+    store = _ledger(executions, closed=None)
+    store.booking_time = BOOKED
+    store.current_position = 1
+    H._configure_settings(monkeypatch, {})
+    clock = H.ReplayClock(pd.Timestamp(BOOKED))
+    H.install_clock(monkeypatch, clock)
+    broker = H.FakeNinjaTrader(tick_size=0.25, fill_model=H.declared_fill_model("NQ"), clock=clock)
+    df = H.synthetic_bars("2026-10-06 12:00", "2026-10-06 14:12", seed=3, start_price=20000.0, tick_size=0.25)
+    feed = H.FakeFeed({"NQ.v.0": df})
+    feed.visible_through = df.index[-1]
+    ex = H.build_executor(monkeypatch, store=store, feed=feed, broker=broker, recorder=H.LiveRecorder())
+    s = await H.load_seat(ex, monkeypatch, store)
+    for attr in ("_follower_divergence_streak", "_follower_divergence_streak_ts", "_copy_leg_halted",
+                 "_copy_leg_halt_last_divergence"):
+        setattr(ex, attr, getattr(ex, attr, {}) or {})
+    ex._ensure_strategy_subscriptions = lambda *a, **k: _noop()
+    ex._resolve_exit_fill_price = lambda *a, **k: (20010.0, "broker")
+    return ex, s, store
+
+
 @pytest.mark.asyncio
-async def test_reload_keeps_the_newer_in_memory_marker_and_pending_attestation(monkeypatch):
+async def test_sol_r4_attestation_finishing_inside_a_reload_cannot_strand_pending(monkeypatch):
+    """Sol #2176 r4: the task completes after load_strategies swapped the objects
+    but before the reload's carry-over runs. No stale marker may survive."""
+    fill = datetime(2026, 10, 6, 14, 11, 40)
+    ex, old, store = await _executor_with_open_seat(monkeypatch, [_ex("E-1", OPENED, pid=501), _ex("SL-1", fill)])
+    assert ex._close_position(old, 20010.0, "bracket") is True
+    task = ex._exit_attestations()[old.id][2]
+    real_load = ex.load_strategies
+
+    async def load_then_finish_attestation():
+        await real_load()
+        await task                 # completes exactly inside the reload window
+
+    ex.load_strategies = load_then_finish_attestation
+    await ex._reload_strategies()
+    new = ex.strategies[0]
+    assert new is not old and task.done()
+    assert ex._exit_attestation_pending(new.id) is False
+    assert new._last_exit_at == fill
+
+
+@pytest.mark.asyncio
+async def test_pending_marker_has_a_hard_expiry(monkeypatch, caplog):
+    import time
+
+    ex_mod = _ex_mod()
+    ex, s, _store = await _executor_with_open_seat(monkeypatch, [_ex("E-1", OPENED, pid=501)])
+    caplog.set_level(logging.WARNING, logger="src.live.executor")
+    ex._exit_attestations()[s.id] = (501, time.monotonic() - ex_mod.EXIT_ATTESTATION_MAX_PENDING_S - 1, None)
+    assert ex._exit_attestation_pending(s.id) is False
+    assert s.id not in ex._exit_attestations()
+    assert "exit_attestation_expired" in caplog.text
+    ex._exit_attestations()[s.id] = (501, time.monotonic(), None)
+    assert ex._exit_attestation_pending(s.id) is True
+
+
+@pytest.mark.asyncio
+async def test_reload_keeps_the_newer_in_memory_marker(monkeypatch):
     """Behavioural: a 60s reload rebuilds LiveStrategy objects from the DB."""
     store = _ledger([_ex("E-1", OPENED, pid=501), _ex("SL-1", EXIT)])
     H._configure_settings(monkeypatch, {})
@@ -462,18 +520,16 @@ async def test_reload_keeps_the_newer_in_memory_marker_and_pending_attestation(m
     ex = H.build_executor(monkeypatch, store=store, feed=H.FakeFeed({"NQ.v.0": pd.DataFrame()}), broker=broker,
                           recorder=H.LiveRecorder())
     old = await H.load_seat(ex, monkeypatch, store)
-    assert old._last_exit_at == EXIT                       # hydrated from the durable link
+    assert old._last_exit_at == EXIT
     newer = datetime(2026, 10, 6, 14, 29, 50)
-    old._last_exit_at = newer                              # a close attested after the hydration read
-    old._exit_attestation_pending = 777
+    old._last_exit_at = newer
     for attr in ("_follower_divergence_streak", "_follower_divergence_streak_ts", "_copy_leg_halted",
                  "_copy_leg_halt_last_divergence"):
         setattr(ex, attr, getattr(ex, attr, {}) or {})
     ex._ensure_strategy_subscriptions = lambda *a, **k: _noop()
     await ex._reload_strategies()
     new = ex.strategies[0]
-    assert new is not old
-    assert new._last_exit_at == newer and new._exit_attestation_pending == 777
+    assert new is not old and new._last_exit_at == newer
 
 
 async def _noop():

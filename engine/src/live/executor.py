@@ -1761,6 +1761,8 @@ def _exit_fill_qty(row):
 # trading pool, never the event loop), bounded by connect/statement timeouts and
 # an asyncio.wait_for on the caller side. Any failure fails OPEN (no guard).
 LAST_EXIT_HYDRATION_TIMEOUT_S = 3.0
+# Hard ceiling on the generate_signal deferral for one exit attestation.
+EXIT_ATTESTATION_MAX_PENDING_S = 5.0
 _LAST_EXIT_CONNECT_TIMEOUT_S = 2
 _LAST_EXIT_STATEMENT_TIMEOUT = "2s"
 _LAST_EXIT_LOCK_TIMEOUT = "500ms"
@@ -2228,9 +2230,6 @@ class LiveStrategy:
     # generate_signal enforces the same rule. Set by _close_position and
     # hydrated from live_positions.closed_at in load_strategies (restart-safe).
     _last_exit_at: Optional[datetime] = None
-    # #2173: id of the closed position whose exit attestation is in flight;
-    # generate_signal defers (watermark untouched) while set.
-    _exit_attestation_pending: Optional[int] = None
 
     # V4.1.16: Orphan-quarantine state. Set when a flatten fails after retries —
     # the broker still holds the position but Ralph cannot close it. Cleared
@@ -3894,33 +3893,61 @@ class StrategyExecutor:
                 return candidate
         return None
 
+    def _exit_attestations(self) -> dict:
+        """#2173: in-flight exit attestations keyed by SEAT id (never on the
+        replaceable LiveStrategy objects, so a reload cannot resurrect one):
+        ``{strategy_id: (position_id, monotonic_started, task)}``."""
+        table = self.__dict__.get("_exit_attestation_table")
+        if table is None:
+            table = self._exit_attestation_table = {}
+        return table
+
+    def _exit_attestation_pending(self, strategy_id: int) -> bool:
+        """True while this seat's attestation is in flight and within its bound.
+
+        Hard expiry: an entry older than ``EXIT_ATTESTATION_MAX_PENDING_S`` is
+        dropped and logged (fail-open), so no path can defer entries forever.
+        """
+        table = self._exit_attestations()
+        entry = table.get(int(strategy_id))
+        if entry is None:
+            return False
+        position_id, started, _task = entry
+        if _time_mod.monotonic() - started > EXIT_ATTESTATION_MAX_PENDING_S:
+            table.pop(int(strategy_id), None)
+            log.warning(
+                "exit_attestation_expired: strategy_id=%s position_id=%s — pending marker "
+                "cleared; exit-bar guard unarmed (fail-open, #2173)", strategy_id, position_id,
+            )
+            return False
+        return True
+
     def _schedule_exit_attestation(self, strategy, position_id: int) -> None:
         """#2173: resolve the just-closed position's exit time off the event loop.
 
-        Sets ``_exit_attestation_pending`` so ``generate_signal`` defers (without
-        advancing its watermark) until the attestation lands or gives up, at
-        most ``LAST_EXIT_HYDRATION_TIMEOUT_S``. Never raises into the close path;
-        with no running loop the guard simply stays unarmed (fail-open).
+        While the seat's entry is in ``_exit_attestations`` ``generate_signal``
+        defers (watermark untouched) — bounded by the wait_for timeout and the
+        hard expiry. Never raises into the close path; with no running loop the
+        guard simply stays unarmed (fail-open).
         """
+        sid = int(getattr(strategy, "id", 0))
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             log.info(
                 "exit_fill_time_unattested: strategy_id=%s position_id=%s source=close "
-                "reason=no_event_loop — guard unarmed (fail-open, #2173)",
-                getattr(strategy, "id", "?"), position_id,
+                "reason=no_event_loop — guard unarmed (fail-open, #2173)", sid, position_id,
             )
             return
         try:
-            strategy._exit_attestation_pending = position_id
-            strategy._exit_attestation_task = loop.create_task(
-                self._attest_exit(int(strategy.id), position_id,
-                                  getattr(strategy, "broker_account_name", "") or "")
+            task = loop.create_task(
+                self._attest_exit(sid, position_id, getattr(strategy, "broker_account_name", "") or "")
             )
+            self._exit_attestations()[sid] = (position_id, _time_mod.monotonic(), task)
         except Exception as exc:  # noqa: BLE001
-            strategy._exit_attestation_pending = None
+            self._exit_attestations().pop(sid, None)
             log.warning("exit_attestation_schedule_failed: strategy_id=%s error=%s",
-                        getattr(strategy, "id", "?"), type(exc).__name__)
+                        sid, type(exc).__name__)
 
     async def _attest_exit(self, strategy_id: int, position_id: int, account: str) -> None:
         factory = getattr(self, "_last_exit_session_factory", None)
@@ -3940,10 +3967,14 @@ class StrategyExecutor:
                 "guard unarmed (fail-open, #2173)", strategy_id, position_id, type(exc).__name__,
             )
         finally:
-            # A reload may have replaced the LiveStrategy object meanwhile.
-            current = self._strategy_by_id(strategy_id)
-            if current is not None and getattr(current, "_exit_attestation_pending", None) == position_id:
-                if attested is not None and getattr(current, "current_position", 0) == 0:
+            table = self._exit_attestations()
+            entry = table.get(strategy_id)
+            if entry is not None and entry[0] == position_id:
+                table.pop(strategy_id, None)
+                # Resolve the CURRENT object by seat id (a reload may have
+                # replaced it); _reload_strategies carries _last_exit_at forward.
+                current = self._strategy_by_id(strategy_id)
+                if attested is not None and current is not None and getattr(current, "current_position", 0) == 0:
                     current._last_exit_at = attested
                 elif attested is None:
                     log.info(
@@ -3951,7 +3982,6 @@ class StrategyExecutor:
                         "no unique durably linked exit order; guard unarmed (fail-open, #2173)",
                         strategy_id, position_id,
                     )
-                current._exit_attestation_pending = None
 
     async def _hydrate_last_exits(self) -> None:
         """#2173: hydrate ``_last_exit_at`` with the ATTESTED exit fill time.
@@ -5122,8 +5152,6 @@ class StrategyExecutor:
             new_exit = getattr(new_strat, "_last_exit_at", None)
             if old_exit is not None and (new_exit is None or old_exit > new_exit):
                 new_strat._last_exit_at = old_exit
-            if old_strat is not None and getattr(old_strat, "_exit_attestation_pending", None) is not None:
-                new_strat._exit_attestation_pending = old_strat._exit_attestation_pending
 
         # Restore failure tracking
         for sid, count in saved_failures.items():
@@ -6093,7 +6121,7 @@ class StrategyExecutor:
         # the event loop. Defer (do NOT advance the watermark) so the next tick
         # evaluates the same unseen bars against the attested exit bar — a delay
         # of at most LAST_EXIT_HYDRATION_TIMEOUT_S, never a skipped or early bar.
-        if getattr(strategy, "_exit_attestation_pending", None) is not None:
+        if self._exit_attestation_pending(strategy.id):
             self._log_entry_gate_blocked(strategy, "exit_attestation_pending")
             return None
 
