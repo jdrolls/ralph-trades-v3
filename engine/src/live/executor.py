@@ -15852,7 +15852,7 @@ class StrategyExecutor:
             log.warning("dll_mark_nt_read_failed: error_type=%s error=%s", type(e).__name__, e)
             return {}
 
-    def _apply_dll_nt_worse_marks(self, stale_marks: list, now_utc: datetime, max_age_s: float) -> None:
+    def _apply_dll_nt_worse_marks(self, stale_marks: list, now_utc: datetime, max_age_s: float) -> dict:
         """Lower each stale position's contribution to the NT mark when worse.
 
         ``stale_marks`` holds ``(strategy, pos, ibkr_pnl)`` for stale DLL-seat
@@ -15860,14 +15860,16 @@ class StrategyExecutor:
         real traded-contract fill, the frame NT quotes live in). The NT quote
         must be fresh and for the position's exact contract; long exits at the
         bid, short at the ask. ``min`` only — NT never improves P&L. Never raises.
+        Returns ``{position_id: nt_pnl}`` for every position it lowered.
         """
+        applied: dict = {}
         if not stale_marks:
-            return
+            return applied
         from src.live.stale_tick_detector import canonical_nt_contract
 
         marks = self._dll_nt_marks(now_utc, max_age_s)
         if not marks:
-            return
+            return applied
         for strategy, pos, ibkr_pnl in stale_marks:
             try:
                 quote = marks.get(canonical_nt_contract(getattr(pos, "contract_symbol", None)))
@@ -15881,6 +15883,7 @@ class StrategyExecutor:
                 if not math.isfinite(nt_pnl) or nt_pnl >= ibkr_pnl:
                     continue
                 strategy.unrealized_pnl += nt_pnl - ibkr_pnl
+                applied[pos.id] = nt_pnl
                 ledger = self._dll_attr("_dll_nt_worse_last_log", dict)
                 now_m = _time_mod.monotonic()
                 if now_m - ledger.get(pos.id, float("-inf")) < _DLL_MARK_STALE_LOG_INTERVAL_S:
@@ -15895,6 +15898,34 @@ class StrategyExecutor:
             except Exception as e:  # noqa: BLE001
                 log.warning(
                     "dll_mark_nt_apply_failed: position_id=%s error_type=%s",
+                    getattr(pos, "id", None), type(e).__name__,
+                )
+        return applied
+
+    def _apply_dll_mark_ratchet(self, entries: list, nt_applied: dict) -> None:
+        """#2151: the effective stale mark never improves without fresh evidence.
+
+        ``entries`` holds ``(strategy, pos, value)`` for every DLL-seat position
+        that is stale this tick, or still holds a ratchet and saw no fresh bar.
+        Its contribution becomes ``min(this tick's value [after worse-of NT],
+        the last effective stale value)`` — an NT quote that expires, a frozen
+        IBKR bar that recomputes the same close, or an empty feed falling back
+        to the persisted IBKR-only mark cannot lift it. Only a FRESH IBKR bar
+        (cleared in the price loop) or the position closing (pruned) resets it.
+        In-memory only. Never raises.
+        """
+        ratchet = self._dll_attr("_dll_mark_effective", dict)
+        for strategy, pos, value in entries:
+            try:
+                current = nt_applied.get(pos.id, value)
+                prior = ratchet.get(pos.id)
+                if prior is not None and prior < current:
+                    strategy.unrealized_pnl += prior - current
+                    current = prior
+                ratchet[pos.id] = current
+            except Exception as e:  # noqa: BLE001
+                log.warning(
+                    "dll_mark_ratchet_failed: position_id=%s error_type=%s",
                     getattr(pos, "id", None), type(e).__name__,
                 )
 
@@ -21900,6 +21931,7 @@ class StrategyExecutor:
         _open_now = {p.id for p in open_positions or []}
         for _name in (
             "_dll_mark_stale_positions", "_dll_mark_stale_last_log", "_dll_nt_worse_last_log",
+            "_dll_mark_effective",
         ):
             _m = self.__dict__.get(_name)
             if _m:
@@ -21914,6 +21946,8 @@ class StrategyExecutor:
         _mark_now_utc = _dll_mark_now_utc()
         _mark_max_age_s = _dll_mark_max_age_s()
         _stale_nt_candidates: list[tuple] = []
+        _ratchet_entries: list[tuple] = []
+        _ratchet = self._dll_attr("_dll_mark_effective", dict)
 
         pending_marks: list[tuple] = []
         for pos in open_positions:
@@ -21934,6 +21968,7 @@ class StrategyExecutor:
             # #2151: staleness is judged only for DLL seats and only while the
             # product trades. A check failure keeps the unchanged IBKR mark.
             _mark_stale = False
+            _mark_fresh = False
             entry_v0 = getattr(pos, "entry_v0_mark", None)
             try:
                 _nt_frame_ok = entry_v0 is not None and float(entry_v0) > 0
@@ -21954,7 +21989,12 @@ class StrategyExecutor:
                     if _mark_stale:
                         self._note_dll_mark_stale(strategy, pos, _mark_age)
                     elif _mark_age is not None and _mark_age <= _mark_max_age_s:
+                        _mark_fresh = True
+                        _ratchet.pop(pos.id, None)  # fresh evidence resets the ratchet
                         self._note_dll_mark_fresh(strategy, pos, _mark_age)
+            # Ratchet while stale, and keep holding an existing ratchet until a
+            # fresh bar (market closed / check failure are not fresh evidence).
+            _hold_ratchet = _mark_stale or (pos.id in _ratchet and not _mark_fresh)
 
             if bars.empty:
                 # #2151: no bar is not "no loss". Carry the last persisted mark
@@ -21969,6 +22009,8 @@ class StrategyExecutor:
                 strategy.unrealized_pnl += _carried
                 if _mark_stale and _nt_frame_ok:
                     _stale_nt_candidates.append((strategy, pos, _carried))
+                if _hold_ratchet:
+                    _ratchet_entries.append((strategy, pos, _carried))
                 continue
 
             # #2142: this IBKR .v.0 bar close is the canonical DLL decision
@@ -22005,6 +22047,8 @@ class StrategyExecutor:
             strategy.unrealized_pnl += rounded_pnl  # V4.1.14: accumulate for risk check
             if _mark_stale and _nt_frame_ok:
                 _stale_nt_candidates.append((strategy, pos, rounded_pnl))
+            if _hold_ratchet:
+                _ratchet_entries.append((strategy, pos, rounded_pnl))
 
             # #472: tripwire — a material-basis (.v.0-offset, e.g. gold) position
             # that survived a session boundary breaks the #461 constant-basis
@@ -22062,10 +22106,13 @@ class StrategyExecutor:
 
         # #2151: worse-of NT for stale marks. In-memory only (the persisted mark
         # stays the IBKR bar close); non-blocking, never raises.
+        _nt_applied: dict = {}
         if _stale_nt_candidates:
-            self._apply_dll_nt_worse_marks(
+            _nt_applied = self._apply_dll_nt_worse_marks(
                 _stale_nt_candidates, _mark_now_utc, _mark_max_age_s,
             )
+        if _ratchet_entries:
+            self._apply_dll_mark_ratchet(_ratchet_entries, _nt_applied)
 
         if pending_marks:
             try:

@@ -488,3 +488,110 @@ def test_gate_wired_at_every_latch_entry_site_and_no_exit_path():
         ex_mod.StrategyExecutor._update_position_prices,
     ):
         assert "_dll_mark_stale_blocks_entry" not in inspect.getsource(exit_fn)
+
+
+# ---- effective-mark ratchet (Sol review round 1) ----
+
+def _expire_nt(ex):
+    ex.nt_rows = []
+    ex._dll_nt_mark_rows = []  # cached rows gone too: the NT quote has expired
+    ex._dll_nt_mark_submitted_at = None
+
+
+def test_ratchet_nt_worse_then_expiry_with_empty_bars_stays_worse(monkeypatch):
+    """Sol probe: NT-worse -600, then IBKR bars go empty (persisted IBKR-only
+    mark -300) and the NT quote expires — must NOT improve to -300."""
+    s = _ng()
+    pos = _pos()
+    ex = _executor([s], [pos], _bars(STALE_TS, 3.250),
+                   nt_rows=[_nt_row(bid=3.240)], monkeypatch=monkeypatch)
+    _capture_fires(monkeypatch)
+    _tick_with_nt(ex)
+    assert math.isclose(s.unrealized_pnl, -600.0)
+    pos.unrealized_pnl = -300.0  # persisted mark stays the IBKR close
+    ex.md_feed.df = pd.DataFrame()
+    _expire_nt(ex)
+    _tick_with_nt(ex)
+    assert math.isclose(s.unrealized_pnl, -600.0)
+    assert ex._dll_mark_stale_blocks_entry(s, "signal") is True
+
+
+def test_ratchet_nt_worse_then_expiry_with_stale_bar_stays_worse(monkeypatch):
+    s = _ng()
+    ex = _executor([s], [_pos()], _bars(STALE_TS, 3.250),
+                   nt_rows=[_nt_row(bid=3.240)], monkeypatch=monkeypatch)
+    _capture_fires(monkeypatch)
+    _tick_with_nt(ex)
+    assert math.isclose(s.unrealized_pnl, -600.0)
+    _expire_nt(ex)
+    _tick_with_nt(ex)  # same frozen IBKR bar recomputes -300; NT gone
+    assert math.isclose(s.unrealized_pnl, -600.0)
+
+
+def test_ratchet_held_when_market_closes_without_fresh_bar(monkeypatch):
+    s = _ng()
+    ex = _executor([s], [_pos()], _bars(STALE_TS, 3.250),
+                   nt_rows=[_nt_row(bid=3.240)], monkeypatch=monkeypatch)
+    _capture_fires(monkeypatch)
+    _tick_with_nt(ex)
+    _expire_nt(ex)
+    ex.market_open = False  # a closure is not fresh price evidence
+    _tick(ex)
+    assert math.isclose(s.unrealized_pnl, -600.0)
+
+
+def test_ratchet_fresh_bar_recovers_to_ibkr_value(monkeypatch):
+    s = _ng()
+    ex = _executor([s], [_pos()], _bars(STALE_TS, 3.250),
+                   nt_rows=[_nt_row(bid=3.240)], monkeypatch=monkeypatch)
+    _capture_fires(monkeypatch)
+    _tick_with_nt(ex)
+    assert math.isclose(s.unrealized_pnl, -600.0)
+    ex.md_feed.df = _bars(FRESH_TS, 3.270)
+    _tick(ex)
+    assert math.isclose(s.unrealized_pnl, -100.0)  # (3.270-3.280)*1e4
+    assert 1 not in ex.__dict__.get("_dll_mark_effective", {})
+    # A later stale episode starts from the fresh value, not the old ratchet.
+    ex.md_feed.df = _bars(STALE_TS, 3.270)
+    _expire_nt(ex)
+    _tick(ex)
+    assert math.isclose(s.unrealized_pnl, -100.0)
+
+
+def test_ratchet_can_still_worsen(monkeypatch):
+    s = _ng()
+    ex = _executor([s], [_pos()], _bars(STALE_TS, 3.250),
+                   nt_rows=[_nt_row(bid=3.240)], monkeypatch=monkeypatch)
+    _capture_fires(monkeypatch)
+    _tick_with_nt(ex)
+    ex.nt_rows = [_nt_row(bid=3.200)]
+    ex._dll_nt_mark_submitted_at = None
+    _tick_with_nt(ex)
+    assert math.isclose(s.unrealized_pnl, -1000.0)
+
+
+def test_ratchet_cleared_when_position_closes(monkeypatch):
+    s = _ng()
+    positions = [_pos()]
+    ex = _executor([s], positions, _bars(STALE_TS, 3.250),
+                   nt_rows=[_nt_row(bid=3.240)], monkeypatch=monkeypatch)
+    ex._select_open_positions = lambda: list(positions)
+    _capture_fires(monkeypatch)
+    _tick_with_nt(ex)
+    assert 1 in ex._dll_mark_effective
+    positions.clear()
+    _tick(ex)
+    assert ex._dll_mark_effective == {}
+    assert s.unrealized_pnl == 0.0
+
+
+def test_ratchet_not_applied_to_non_dll_seat(monkeypatch):
+    s = _ng(daily_loss_limit=None)
+    pos = _pos(upnl=-250.0)
+    ex = _executor([s], [pos], _bars(STALE_TS, 3.250), monkeypatch=monkeypatch)
+    _capture_fires(monkeypatch)
+    _tick(ex)
+    ex.md_feed.df = pd.DataFrame()
+    _tick(ex)
+    assert math.isclose(s.unrealized_pnl, -250.0)  # plain carry-forward
+    assert not ex.__dict__.get("_dll_mark_effective")
