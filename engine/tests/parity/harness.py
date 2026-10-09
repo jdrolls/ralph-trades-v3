@@ -524,27 +524,49 @@ class FakeDB:
             return SimpleNamespace(fetchone=lambda: (self.store.realized_today,))
         if sql.startswith("SET LOCAL statement_timeout"):
             return SimpleNamespace(rowcount=0)
+        st = self.store
+        # --- #2173 attestation (hydration + post-close) -------------------------
         if "SELECT DISTINCT ON (live_strategy_id)" in sql and "FROM live_positions" in sql:
-            st = self.store
             if st.hydration_delay_s:
                 _time_mod.sleep(st.hydration_delay_s)
             if st.hydration_error is not None:
                 raise st.hydration_error
-            rows = []
-            if st.last_closed_at is not None and st.last_closed_at >= params["since"]:
-                rows = [_Row(live_strategy_id=st.seat_id, id=st.last_position_id,
-                             opened_at=st.last_opened_at, closed_at=st.last_closed_at,
-                             stop_order_id=st.last_stop_order_id, take_profit_order_id=st.last_tp_order_id)]
-            return SimpleNamespace(fetchall=lambda: rows)
+            closed = [p for p in st.positions.values()
+                      if p.closed_at is not None and p.closed_at >= params["since"]
+                      and p.live_strategy_id in params["ids"]]
+            latest = sorted(closed, key=lambda p: p.closed_at)[-1:] if closed else []
+            return SimpleNamespace(fetchall=lambda: latest)
+        if "FROM live_positions WHERE id = :pid AND closed_at IS NOT NULL" in sql:
+            pos = st.positions.get(params["pid"])
+            row = pos if pos is not None and pos.closed_at is not None else None
+            return SimpleNamespace(fetchone=lambda: row)
         if "FROM nt_executions" in sql:
             rows = [
-                _Row(order_id=e["order_id"], matched_position_id=e.get("matched_position_id"), nt_time=e["nt_time"])
-                for e in self.store.executions
+                _Row(order_id=e["order_id"], matched_position_id=e.get("matched_position_id"),
+                     matched_order_id=e.get("matched_order_id"), nt_time=e["nt_time"])
+                for e in st.executions
                 if e["account"].strip().lower() == params["account"]
                 and params["start_t"] <= e["nt_time"] <= params["end_t"]
                 and (e.get("matched_position_id") == params["pid"] or e["order_id"] in params["bracket_ids"])
             ]
             return SimpleNamespace(fetchall=lambda: rows)
+        # --- _close_position (real) ---------------------------------------------
+        if "FROM live_positions" in sql and "closed_at IS NULL" in sql and "ORDER BY opened_at DESC" in sql:
+            open_rows = [p for p in st.positions.values()
+                         if p.live_strategy_id == params["sid"] and p.closed_at is None]
+            row = sorted(open_rows, key=lambda p: p.opened_at)[-1] if open_rows else None
+            return SimpleNamespace(fetchone=lambda: row)
+        if sql.startswith("UPDATE live_positions SET closed_at = NOW()"):
+            pos = st.positions.get(params["id"])
+            if pos is None or pos.closed_at is not None:
+                return SimpleNamespace(rowcount=0)
+            pos.closed_at = st.booking_time  # NOW(): the booking instant, never the fill
+            pos.realized_pnl = params["rpnl"]
+            return SimpleNamespace(rowcount=1)
+        if sql.startswith("UPDATE live_strategies SET current_position = 0"):
+            return SimpleNamespace(rowcount=1)
+        if sql.startswith("SELECT 1 FROM live_positions AS lp JOIN live_strategies"):
+            return SimpleNamespace(fetchone=lambda: (1,))
         if sql.startswith("UPDATE live_strategies SET daily_pnl"):
             return SimpleNamespace(rowcount=1)
         raise AssertionError(f"parity FakeDB: unexpected statement: {sql[:200]}")
@@ -571,14 +593,11 @@ class SeatStore:
     last_signal_time: Optional[datetime] = None
     last_trade_date: Optional[date] = None
     realized_today: float = 0.0
-    # Latest closed live_positions row + its closing nt_executions fill (#2173).
-    last_closed_at: Optional[datetime] = None      # booking instant (never the exit time)
-    last_opened_at: Optional[datetime] = None
-    last_position_id: int = 0
-    last_stop_order_id: Optional[str] = None
-    last_tp_order_id: Optional[str] = None
-    # nt_executions rows: {account, order_id, matched_position_id, nt_time}
+    # Durable ledger (#2173): live_positions rows by id + nt_executions rows
+    # ({account, order_id, matched_position_id, matched_order_id, nt_time}).
+    positions: dict = field(default_factory=dict)
     executions: list = field(default_factory=list)
+    booking_time: Optional[datetime] = None
     hydration_error: Optional[Exception] = None    # adverse: ledger read fails
     hydration_delay_s: float = 0.0                 # adverse: slow ledger read
 
@@ -695,6 +714,10 @@ def build_executor(monkeypatch, *, store: SeatStore, feed: FakeFeed, broker: Fak
     ex._notify_exit_attribution_collision = _noop_async
     # #1901 part C frozen-contract persistence is an append-only DB write; not under test.
     ex._schedule_execution_contract_recording = lambda: None
+    # Best-effort post-close side effects of _close_position (DB/alert paths).
+    ex._stamp_position_close_reason = lambda *a, **k: None
+    ex._schedule_post_close_follower_check = lambda *a, **k: None
+    ex._mark_position_suspect = lambda *a, **k: None
 
     @contextlib.contextmanager
     def _ledger_session():
@@ -893,7 +916,7 @@ class LiveReplay:
     async def step(self, label: pd.Timestamp) -> TickOutcome:
         bar = self.df.loc[label]
         for fill in self.broker.process_bar(label, bar):
-            self._book(fill, label)
+            await self._book(fill, label)
         self.feed.visible_through = label
         if label in getattr(self, "restart_after_fills", ()):
             # Restart between the bar's fills being booked and its close decision.
@@ -918,7 +941,7 @@ class LiveReplay:
         self.ticks.append((label, outcome))
         return outcome
 
-    def _book(self, fill: dict, label: pd.Timestamp) -> None:
+    async def _book(self, fill: dict, label: pd.Timestamp) -> None:
         s = self.strategy
         if fill["kind"] == "entry":
             order = next(o for o in self.broker.orders if o.seq == fill["seq"])
@@ -928,6 +951,20 @@ class LiveReplay:
             # The reconciler books the fill and releases the unconfirmed-entry gate.
             self.ex._pending_orders = [p for p in self.ex._pending_orders if p.get("strategy") is not s]
             s.orphan_quarantined_at = None
+            seq = fill["seq"]
+            pid = 10_000 + seq
+            self.store.positions[pid] = _Row(
+                id=pid, live_strategy_id=s.id, quantity=fill["side"] * fill["qty"],
+                avg_entry_price=fill["price"], opened_at=label.to_pydatetime() + timedelta(seconds=1),
+                closed_at=None, entry_v0_mark=None,
+                stop_order_id=f"SL-{seq}" if order.sl_ticks else None,
+                take_profit_order_id=f"TP-{seq}" if order.tp_ticks else None,
+            )
+            # NT feed + reconciler: the entry execution, linked to the position and
+            # to its dispatched live_orders row (matched_order_id).
+            self.store.executions.append({
+                "account": s.broker_account_name, "order_id": f"E-{seq}", "matched_position_id": pid,
+                "matched_order_id": seq, "nt_time": label.to_pydatetime() + timedelta(seconds=1)})
             self._open = ParityTrade(
                 entry_bar=label, side="Long" if fill["side"] > 0 else "Short",
                 exit_bar=None, exit_reason=None, entry_price=fill["price"], exit_price=None,
@@ -944,36 +981,31 @@ class LiveReplay:
                 self.broker.position = None
                 self.broker.events.append({"kind": "sl_overlap_flatten", "at": label, "seq": order.seq})
                 store_save(self.store, s)
-                self._book({"kind": "exit", "bar": label, "price": fill["price"],
+                await self._book({"kind": "exit", "bar": label, "price": fill["price"],
                             "reason": "SL_OVERLAP_FLATTEN", "side": fill["side"], "qty": fill["qty"],
                             "seq": order.seq}, label)
                 return
         else:
-            pnl = (fill["price"] - self._open.entry_price) * fill["side"] * fill["qty"] * s.point_value
-            s.current_position = 0
-            # _close_position's in-memory transition (#2173): the exit-bar guard
-            # is keyed on the ATTESTED exit fill time. Bracket (TP/SL) exits are
-            # attested by their nt_executions fill (modeled mid-bar); verified
-            # session / overlap flattens carry no attested time → unarmed.
-            booked = self.clock.aware().replace(tzinfo=None) + pd.Timedelta(seconds=59)
-            fill_at = (label + pd.Timedelta(seconds=30)).to_pydatetime()
-            attested = fill["reason"] in ("SL", "TP")
-            s._last_exit_at = fill_at if attested else None
+            # NT feed: the exit execution (mid-bar). Bracket legs carry the
+            # position's recorded stop/target order id; a verified flatten /
+            # overlap flatten is a separate order with no durable link.
             seq = fill["seq"]
-            st = self.store
-            st.last_position_id = 10_000 + seq
-            st.last_opened_at = self._open.entry_bar.to_pydatetime()
-            st.last_closed_at = booked
-            st.last_stop_order_id, st.last_tp_order_id = f"SL-{seq}", f"TP-{seq}"
-            acct = s.broker_account_name
-            st.executions.append({"account": acct, "order_id": f"E-{seq}", "matched_position_id": st.last_position_id,
-                                  "nt_time": self._open.entry_bar.to_pydatetime() + timedelta(seconds=1)})
+            pid = 10_000 + seq
+            fill_at = (label + pd.Timedelta(seconds=30)).to_pydatetime()
             exit_oid = {"SL": f"SL-{seq}", "TP": f"TP-{seq}"}.get(fill["reason"], f"FLAT-{seq}")
-            # Verified flattens are not linked to the position in nt_executions.
-            st.executions.append({"account": acct, "order_id": exit_oid,
-                                  "matched_position_id": None, "nt_time": fill_at})
-            s.daily_pnl += pnl
-            s.total_pnl += pnl
+            self.store.executions.append({"account": s.broker_account_name, "order_id": exit_oid,
+                                          "matched_position_id": None, "nt_time": fill_at})
+            # Booking lands just after the bar boundary (the Sol #2176 r1 shape).
+            self.store.booking_time = self.clock.aware().replace(tzinfo=None) + timedelta(seconds=59)
+            # The REAL close path: durable ledger close + #2173 exit attestation.
+            # Only the DB-bound broker price heuristic is stubbed (the replay's
+            # fill price is the declared-model price).
+            self.ex._resolve_exit_fill_price = lambda *a, **k: (float(fill["price"]), "broker")
+            kind = "bracket" if fill["reason"] in ("SL", "TP") else "flatten"
+            assert self.ex._close_position(s, float(fill["price"]), kind), "real _close_position refused"
+            task = getattr(s, "_exit_attestation_task", None)
+            if task is not None:
+                await task  # prod: resolves within the 1s tick loop; generate_signal defers meanwhile
             if fill["reason"] == "FLATTEN":
                 s._last_entry_bar_time = None  # run(): "V4.1.12: Reset dedup on flatten"
             self._open.exit_bar = label

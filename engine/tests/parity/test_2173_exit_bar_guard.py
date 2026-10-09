@@ -6,7 +6,6 @@ after an exit become trades, and ``_signal_scan_bar_after_exit`` must agree.
 """
 from __future__ import annotations
 
-import inspect
 import logging
 from datetime import datetime
 from types import SimpleNamespace
@@ -236,25 +235,6 @@ def test_sol_probe_booking_after_the_boundary_does_not_suppress_the_next_bar():
     assert f(sig, booked, scan_offset_minutes=0) is False       # what a booking-time key would do
 
 
-def test_in_memory_attestation_requires_the_positions_own_bracket_order():
-    """The booking path stamps a fill time only for executions of this position's bracket."""
-    ex_mod = _ex_mod()
-    t = datetime(2026, 10, 6, 14, 9, 40)
-    rows = [SimpleNamespace(price=100.0, quantity=1, nt_time=t, order_id="SL-1")]
-    ev = ex_mod._exit_fill_evidence(rows)
-    assert ex_mod._durable_exit_fill_time(ev, ("SL-1", "TP-1")) == t
-    # accepted by price heuristics but not this position's bracket order → unattested
-    assert ex_mod._durable_exit_fill_time(ev, ("SL-2", "TP-2")) is None
-    assert ex_mod._durable_exit_fill_time(ev, (None, None)) is None            # brackets never captured
-    mixed = ex_mod._exit_fill_evidence(rows + [SimpleNamespace(price=1, quantity=1, nt_time=t, order_id="X")])
-    assert ex_mod._durable_exit_fill_time(mixed, ("SL-1", "TP-1")) is None     # two orders
-    blank = ex_mod._exit_fill_evidence([SimpleNamespace(price=1, quantity=1, nt_time=t, order_id="")])
-    assert ex_mod._durable_exit_fill_time(blank, ("SL-1", "")) is None
-    src = inspect.getsource(ex_mod.StrategyExecutor._close_position)
-    assert "fill_time_sink=exit_fill_times" in src and "_durable_exit_fill_time(" in src
-    assert "stop_order_id, take_profit_order_id" in src
-
-
 def test_attested_time_comes_from_the_composed_exit_rows():
     ex_mod = _ex_mod()
     rows = [SimpleNamespace(price=100.0, quantity=1, nt_time=datetime(2026, 10, 6, 14, 11, 40)),
@@ -269,15 +249,19 @@ EXIT = datetime(2026, 10, 6, 14, 9, 40)
 BOOKED = datetime(2026, 10, 6, 14, 12, 1)
 
 
-def _ledger(executions, **kw):
-    base = dict(last_opened_at=OPENED, last_closed_at=BOOKED, last_position_id=501,
-                last_stop_order_id="SL-1", last_tp_order_id="TP-1", executions=executions)
-    base.update(kw)
-    return _store(**base)
+def _ledger(executions, *, opened=OPENED, closed=BOOKED, stop="SL-1", tp="TP-1", **kw):
+    store = _store(executions=list(executions), **kw)
+    store.positions[501] = H._Row(id=501, live_strategy_id=2173, quantity=1, avg_entry_price=20000.0,
+                                  opened_at=opened, closed_at=closed, entry_v0_mark=None,
+                                  stop_order_id=stop, take_profit_order_id=tp)
+    return store
 
 
-def _ex(order_id, ts, *, account=ACCT, pid=None):
-    return {"account": account, "order_id": order_id, "matched_position_id": pid, "nt_time": ts}
+def _ex(order_id, ts, *, account=ACCT, pid=None, moid=None):
+    if order_id.startswith("E-") and moid is None:
+        moid = 77  # entry fills are reconciler-linked to their dispatched live_orders row
+    return {"account": account, "order_id": order_id, "matched_position_id": pid,
+            "matched_order_id": moid, "nt_time": ts}
 
 
 @pytest.mark.asyncio
@@ -325,15 +309,92 @@ async def test_ambiguous_links_fail_open(monkeypatch, caplog):
     assert both._last_exit_at is None
     three = await _loaded(monkeypatch, _ledger(
         [_ex("E-1", OPENED, pid=501), _ex("F-1", EXIT, pid=501), _ex("F-2", datetime(2026, 10, 6, 14, 11), pid=501)],
-        last_stop_order_id=None, last_tp_order_id=None))
+        stop=None, tp=None))
     assert three._last_exit_at is None
     assert "exit_fill_time_unattested" in caplog.text
 
 
 @pytest.mark.asyncio
+async def test_sol_r3_competing_linked_flatten_and_bracket_fail_open(monkeypatch):
+    """Sol #2176 r3: linked flatten 14:09:40 + bracket execution 14:12:20 → ambiguous."""
+    s = await _loaded(monkeypatch, _ledger([
+        _ex("E-1", OPENED, pid=501), _ex("FLAT-9", EXIT, pid=501), _ex("SL-1", datetime(2026, 10, 6, 14, 12, 20)),
+    ]))
+    assert s._last_exit_at is None
+    # The kernel's 14:10 signal (exit bar 14:09) must therefore not be suppressed.
+    assert _ex_mod()._signal_scan_bar_after_exit(pd.Timestamp("2026-10-06 14:10"), s._last_exit_at,
+                                                 scan_offset_minutes=0) is True
+
+
+@pytest.mark.asyncio
+async def test_one_exit_order_in_two_separate_bursts_is_ambiguous(monkeypatch):
+    s = await _loaded(monkeypatch, _ledger([
+        _ex("E-1", OPENED, pid=501), _ex("SL-1", EXIT), _ex("SL-1", datetime(2026, 10, 6, 14, 12, 20)),
+    ]))
+    assert s._last_exit_at is None
+
+
+# ---------------------------------------------------------------------------
+# Booking path: the REAL _close_position + off-loop attestation
+# ---------------------------------------------------------------------------
+
+
+async def _close_via_real_path(monkeypatch, executions, *, stop="SL-1", tp="TP-1"):
+    store = _ledger(executions, stop=stop, tp=tp, closed=None)
+    store.booking_time = BOOKED
+    store.current_position = 1
+    H._configure_settings(monkeypatch, {})
+    clock = H.ReplayClock(pd.Timestamp(BOOKED))
+    H.install_clock(monkeypatch, clock)
+    broker = H.FakeNinjaTrader(tick_size=0.25, fill_model=H.declared_fill_model("NQ"), clock=clock)
+    df = H.synthetic_bars("2026-10-06 12:00", "2026-10-06 14:12", seed=3, start_price=20000.0, tick_size=0.25)
+    feed = H.FakeFeed({"NQ.v.0": df})
+    feed.visible_through = df.index[-1]
+    ex = H.build_executor(monkeypatch, store=store, feed=feed, broker=broker, recorder=H.LiveRecorder())
+    s = await H.load_seat(ex, monkeypatch, store)
+    assert s.current_position == 1
+    ex._resolve_exit_fill_price = lambda *a, **k: (20010.0, "broker")
+    assert ex._close_position(s, 20010.0, "bracket") is True
+    assert s.current_position == 0 and store.positions[501].closed_at == BOOKED
+    pending = s._exit_attestation_pending
+    deferred = await ex.generate_signal(s)          # attestation in flight → defer
+    await s._exit_attestation_task
+    return s, pending, deferred
+
+
+@pytest.mark.asyncio
+async def test_real_close_stamps_the_linked_bracket_fill_not_the_booking(monkeypatch):
+    s, pending, deferred = await _close_via_real_path(
+        monkeypatch, [_ex("E-1", OPENED, pid=501), _ex("SL-1", datetime(2026, 10, 6, 14, 11, 40))])
+    assert pending == 501 and deferred is None
+    assert s._exit_attestation_pending is None
+    assert s._last_exit_at == datetime(2026, 10, 6, 14, 11, 40)       # not BOOKED 14:12:01
+    assert _ex_mod()._signal_scan_bar_after_exit(pd.Timestamp("2026-10-06 14:12"), s._last_exit_at,
+                                                 scan_offset_minutes=0) is True
+
+
+@pytest.mark.asyncio
+async def test_real_close_competing_linked_exits_leave_guard_unarmed(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="src.live.executor")
+    s, _pending, _deferred = await _close_via_real_path(monkeypatch, [
+        _ex("E-1", OPENED, pid=501), _ex("FLAT-9", EXIT, pid=501), _ex("SL-1", datetime(2026, 10, 6, 14, 12, 0)),
+    ])
+    assert s._last_exit_at is None and s._exit_attestation_pending is None
+    assert "exit_fill_time_unattested" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_real_close_unrelated_fill_never_arms(monkeypatch):
+    s, _p, _d = await _close_via_real_path(monkeypatch, [
+        _ex("E-1", OPENED, pid=501), _ex("X-99", datetime(2026, 10, 6, 14, 11, 50)),
+    ])
+    assert s._last_exit_at is None
+
+
+@pytest.mark.asyncio
 async def test_reconciler_linked_exit_without_brackets(monkeypatch):
     s = await _loaded(monkeypatch, _ledger(
-        [_ex("E-1", OPENED, pid=501), _ex("F-1", EXIT, pid=501)], last_stop_order_id=None, last_tp_order_id=None))
+        [_ex("E-1", OPENED, pid=501), _ex("F-1", EXIT, pid=501)], stop=None, tp=None))
     assert s._last_exit_at == EXIT
 
 
@@ -347,8 +408,8 @@ async def test_restart_with_only_closed_at_fails_open(monkeypatch):
 @pytest.mark.asyncio
 async def test_restart_ignores_exits_older_than_the_signal_horizon(monkeypatch):
     old_exit = datetime(2026, 10, 3, 13, 59)
-    s = await _loaded(monkeypatch, _ledger([_ex("SL-1", old_exit)], last_opened_at=datetime(2026, 10, 3, 13, 50),
-                                           last_closed_at=datetime(2026, 10, 3, 14, 0)))
+    s = await _loaded(monkeypatch, _ledger([_ex("SL-1", old_exit)], opened=datetime(2026, 10, 3, 13, 50),
+                                           closed=datetime(2026, 10, 3, 14, 0)))
     assert s._last_exit_at is None
 
 
@@ -390,15 +451,30 @@ async def test_slow_hydration_never_stalls_the_event_loop(monkeypatch, caplog):
     assert "TimeoutError" in caplog.text
 
 
-def test_reload_and_load_maintain_the_marker():
-    ex_mod = _ex_mod()
-    reload_src = inspect.getsource(ex_mod.StrategyExecutor._reload_strategies)
-    assert "_last_exit_at" in reload_src
-    load_src = inspect.getsource(ex_mod.StrategyExecutor.load_strategies)
-    assert "await self._hydrate_last_exits()" in load_src
-    hyd = inspect.getsource(ex_mod.StrategyExecutor._hydrate_last_exits)
-    assert "run_in_executor" in hyd and "wait_for" in hyd and "except Exception" in hyd
-    q = inspect.getsource(ex_mod._query_attested_exit_fill_times)
-    assert "nt_executions" in q and "matched_position_id = :pid" in q and "bracket_ids" in q
-    nt_query = q.split("FROM nt_executions")[1].split(".fetchall()")[0]
-    assert "side" not in nt_query and "quantity" not in nt_query   # no heuristic ownership
+@pytest.mark.asyncio
+async def test_reload_keeps_the_newer_in_memory_marker_and_pending_attestation(monkeypatch):
+    """Behavioural: a 60s reload rebuilds LiveStrategy objects from the DB."""
+    store = _ledger([_ex("E-1", OPENED, pid=501), _ex("SL-1", EXIT)])
+    H._configure_settings(monkeypatch, {})
+    clock = H.ReplayClock(pd.Timestamp("2026-10-06 14:30:02"))
+    H.install_clock(monkeypatch, clock)
+    broker = H.FakeNinjaTrader(tick_size=0.25, fill_model=H.declared_fill_model("NQ"), clock=clock)
+    ex = H.build_executor(monkeypatch, store=store, feed=H.FakeFeed({"NQ.v.0": pd.DataFrame()}), broker=broker,
+                          recorder=H.LiveRecorder())
+    old = await H.load_seat(ex, monkeypatch, store)
+    assert old._last_exit_at == EXIT                       # hydrated from the durable link
+    newer = datetime(2026, 10, 6, 14, 29, 50)
+    old._last_exit_at = newer                              # a close attested after the hydration read
+    old._exit_attestation_pending = 777
+    for attr in ("_follower_divergence_streak", "_follower_divergence_streak_ts", "_copy_leg_halted",
+                 "_copy_leg_halt_last_divergence"):
+        setattr(ex, attr, getattr(ex, attr, {}) or {})
+    ex._ensure_strategy_subscriptions = lambda *a, **k: _noop()
+    await ex._reload_strategies()
+    new = ex.strategies[0]
+    assert new is not old
+    assert new._last_exit_at == newer and new._exit_attestation_pending == 777
+
+
+async def _noop():
+    return None

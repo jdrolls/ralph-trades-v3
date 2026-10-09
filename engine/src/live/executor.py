@@ -1809,20 +1809,49 @@ def _last_exit_session_factory():
     return _session()
 
 
-def _query_attested_exit_fill_times(seats, now_utc: datetime, session_factory=None) -> dict:
-    """#2173: ``{strategy_id: naive-UTC exit fill time}`` for each seat's latest
-    closed position in the last day — ONLY when the exit execution is durably
-    linked to that exact position.
+def _position_exit_time(db, account: str, pos) -> Optional[datetime]:
+    """#2173: durably linked exit time of ONE closed ``live_positions`` row.
 
-    Accepted links (Sol #2176 r2), always scoped to the seat's own account and the
-    position's own lifetime ``[opened_at - grace, closed_at + 30s]``:
-      * an ``nt_executions`` row whose ``order_id`` is the position's recorded
-        ``stop_order_id`` / ``take_profit_order_id``; or
-      * a row whose ``matched_position_id`` is this position (the reconciler link).
-    Among the linked rows, the entry leg is the earliest linked order; the exit
-    must be exactly one OTHER order (or exactly one bracket order). No side,
-    quantity or time-proximity ownership inference. No link, or more than one
-    candidate order → omitted (fail-open). ``closed_at`` only bounds the lifetime.
+    Reads every ``nt_executions`` row durably linked to the position — its
+    recorded ``stop_order_id`` / ``take_profit_order_id`` or
+    ``matched_position_id = pos.id`` — scoped to the seat's account and the
+    position lifetime ``[opened_at - grace, closed_at + 30s]``. No side,
+    quantity or time-proximity ownership inference. ``_linked_exit_time``
+    decides. ``closed_at`` only bounds the lifetime, never the exit time.
+    """
+    from sqlalchemy import text
+
+    if not account or pos is None or pos.opened_at is None or pos.closed_at is None:
+        return None
+    brackets = [str(b).strip() for b in (pos.stop_order_id, pos.take_profit_order_id)
+                if b is not None and str(b).strip()]
+    rows = db.execute(
+        text("""
+            SELECT order_id, matched_position_id, matched_order_id, nt_time
+            FROM nt_executions
+            WHERE LOWER(BTRIM(account)) = LOWER(:account)
+              AND nt_time >= :start_t
+              AND nt_time <= :end_t
+              AND (matched_position_id = :pid OR order_id = ANY(:bracket_ids))
+        """),
+        {
+            "account": account.strip().lower(),
+            "start_t": pos.opened_at - timedelta(seconds=_EXIT_FILL_ANCHOR_GRACE_S),
+            "end_t": pos.closed_at + timedelta(seconds=30),
+            "pid": int(pos.id),
+            "bracket_ids": brackets,
+        },
+    ).fetchall()
+    return _linked_exit_time(rows, int(pos.id), brackets)
+
+
+_POSITION_COLUMNS = "id, live_strategy_id, opened_at, closed_at, stop_order_id, take_profit_order_id"
+
+
+def _query_attested_exit_fill_times(seats, now_utc: datetime, session_factory=None) -> dict:
+    """#2173 restart/reload: ``{strategy_id: exit time}`` for each seat's latest
+    closed position in the last day, only when durably attested (see
+    ``_position_exit_time``). Unattested seats are omitted (fail-open) and logged.
     Raises on DB errors; the async caller owns the fail-open handling.
     """
     from sqlalchemy import text
@@ -1834,10 +1863,8 @@ def _query_attested_exit_fill_times(seats, now_utc: datetime, session_factory=No
     out: dict = {}
     with factory() as db:
         positions = db.execute(
-            text("""
-                SELECT DISTINCT ON (live_strategy_id)
-                       live_strategy_id, id, opened_at, closed_at,
-                       stop_order_id, take_profit_order_id
+            text(f"""
+                SELECT DISTINCT ON (live_strategy_id) {_POSITION_COLUMNS}
                 FROM live_positions
                 WHERE live_strategy_id = ANY(:ids)
                   AND closed_at IS NOT NULL
@@ -1849,32 +1876,13 @@ def _query_attested_exit_fill_times(seats, now_utc: datetime, session_factory=No
         by_id = {int(r.live_strategy_id): r for r in positions}
         for sid, acct, _base in seats:
             pos = by_id.get(int(sid))
-            if pos is None or not acct or pos.opened_at is None or pos.closed_at is None:
+            if pos is None:
                 continue
-            brackets = [str(b).strip() for b in (pos.stop_order_id, pos.take_profit_order_id)
-                        if b is not None and str(b).strip()]
-            rows = db.execute(
-                text("""
-                    SELECT order_id, matched_position_id, nt_time
-                    FROM nt_executions
-                    WHERE LOWER(BTRIM(account)) = LOWER(:account)
-                      AND nt_time >= :start_t
-                      AND nt_time <= :end_t
-                      AND (matched_position_id = :pid OR order_id = ANY(:bracket_ids))
-                """),
-                {
-                    "account": acct.strip().lower(),
-                    "start_t": pos.opened_at - timedelta(seconds=_EXIT_FILL_ANCHOR_GRACE_S),
-                    "end_t": pos.closed_at + timedelta(seconds=30),
-                    "pid": int(pos.id),
-                    "bracket_ids": brackets,
-                },
-            ).fetchall()
-            attested = _linked_exit_time(rows, int(pos.id), brackets)
+            attested = _position_exit_time(db, acct, pos)
             if attested is None:
                 log.info(
                     "exit_fill_time_unattested: strategy_id=%s position_id=%s source=hydration — "
-                    "no unique durably linked exit execution; guard unarmed (fail-open, #2173)",
+                    "no unique durably linked exit order; guard unarmed (fail-open, #2173)",
                     sid, pos.id,
                 )
                 continue
@@ -1882,8 +1890,31 @@ def _query_attested_exit_fill_times(seats, now_utc: datetime, session_factory=No
     return out
 
 
+def _query_position_exit_time(position_id: int, account: str, session_factory=None) -> Optional[datetime]:
+    """#2173 booking path: attested exit time of the position just closed."""
+    from sqlalchemy import text
+
+    factory = session_factory or _last_exit_session_factory
+    with factory() as db:
+        pos = db.execute(
+            text(f"SELECT {_POSITION_COLUMNS} FROM live_positions WHERE id = :pid AND closed_at IS NOT NULL"),
+            {"pid": int(position_id)},
+        ).fetchone()
+        return _position_exit_time(db, account, pos)
+
+
 def _linked_exit_time(rows, position_id: int, bracket_ids) -> Optional[datetime]:
-    """Pure core of the durable-link rule (see ``_query_attested_exit_fill_times``)."""
+    """Pure core of the durable-link rule (Sol #2176 r2/r3).
+
+    Linked rows are grouped by native ``order_id``. The ENTRY leg is the linked
+    order whose executions carry ``matched_order_id`` (the reconciler's link to
+    the dispatched entry ``live_orders`` row); at most one such order is
+    allowed. Every other linked order — recorded bracket legs, flatten/close
+    orders, reconciler-linked non-entry orders — is an exit candidate. Armed
+    only when exactly ONE exit candidate exists and its executions form ONE
+    cluster; anything else (none, two exit orders, two entry orders, a linked
+    row without an order id or timestamp) is ambiguous → None (fail-open).
+    """
     brackets = {str(b).strip() for b in (bracket_ids or ()) if b is not None and str(b).strip()}
     by_order: dict = {}
     for r in rows:
@@ -1892,18 +1923,21 @@ def _linked_exit_time(rows, position_id: int, bracket_ids) -> Optional[datetime]
         if not linked:
             continue
         if not oid or getattr(r, "nt_time", None) is None:
-            return None  # an unidentifiable linked execution makes the set ambiguous
-        by_order.setdefault(oid, []).append(r)
-    bracket_orders = [oid for oid in by_order if oid in brackets]
-    if bracket_orders:
-        if len(bracket_orders) != 1:
             return None
-        return _attested_exit_fill_time(by_order[bracket_orders[0]])
-    if len(by_order) != 2:
-        return None  # need exactly the entry order + one exit order
-    first = min(by_order, key=lambda o: min(pd.Timestamp(r.nt_time) for r in by_order[o]))
-    exit_oid = next(o for o in by_order if o != first)
-    return _attested_exit_fill_time(by_order[exit_oid])
+        by_order.setdefault(oid, []).append(r)
+    entry_orders = [
+        oid for oid, group in by_order.items()
+        if oid not in brackets and any(getattr(r, "matched_order_id", None) is not None for r in group)
+    ]
+    if len(entry_orders) > 1:
+        return None
+    exit_orders = [oid for oid in by_order if oid not in entry_orders]
+    if len(exit_orders) != 1:
+        return None
+    group = sorted(by_order[exit_orders[0]], key=lambda r: pd.Timestamp(r.nt_time), reverse=True)
+    if len(_cluster_exit_fills(group, _EXIT_FILL_CLUSTER_SECS)) != len(group):
+        return None  # one order filling in separate bursts is not one exit
+    return _attested_exit_fill_time(group)
 
 
 def _attested_exit_fill_time(rows) -> Optional[datetime]:
@@ -1921,31 +1955,6 @@ def _attested_exit_fill_time(rows) -> Optional[datetime]:
         return latest.to_pydatetime()
     except Exception:  # noqa: BLE001 — attestation is optional evidence
         return None
-
-
-def _exit_fill_evidence(rows) -> dict:
-    """#2173: the accepted exit rows' native order ids and latest execution time."""
-    order_ids = {str(getattr(r, "order_id", "") or "").strip() for r in rows}
-    return {"time": _attested_exit_fill_time(rows), "order_ids": order_ids}
-
-
-def _durable_exit_fill_time(evidence, bracket_order_ids) -> Optional[datetime]:
-    """#2173: attest an exit time ONLY through a durable link to this position.
-
-    ``evidence`` is ``_exit_fill_evidence`` of the executions accepted for this
-    position's exit; ``bracket_order_ids`` are the position row's own recorded
-    ``stop_order_id`` / ``take_profit_order_id``. Attested iff every accepted row
-    belongs to exactly ONE of those recorded bracket orders. Anything else —
-    no recorded brackets, a flatten/unlinked order, an empty order id, rows from
-    two orders — is unattested (the guard stays unarmed, fail-open).
-    """
-    if not evidence or evidence.get("time") is None:
-        return None
-    brackets = {str(b).strip() for b in (bracket_order_ids or ()) if b is not None and str(b).strip()}
-    order_ids = evidence.get("order_ids") or set()
-    if not brackets or len(order_ids) != 1 or "" in order_ids:
-        return None
-    return evidence["time"] if next(iter(order_ids)) in brackets else None
 
 
 def _assemble_exit_fill_price(rows, leg_size):
@@ -2219,6 +2228,9 @@ class LiveStrategy:
     # generate_signal enforces the same rule. Set by _close_position and
     # hydrated from live_positions.closed_at in load_strategies (restart-safe).
     _last_exit_at: Optional[datetime] = None
+    # #2173: id of the closed position whose exit attestation is in flight;
+    # generate_signal defers (watermark untouched) while set.
+    _exit_attestation_pending: Optional[int] = None
 
     # V4.1.16: Orphan-quarantine state. Set when a flatten fails after retries —
     # the broker still holds the position but Ralph cannot close it. Cleared
@@ -3876,6 +3888,71 @@ class StrategyExecutor:
             except Exception as e:  # noqa: BLE001 — page failure must not break load/reload
                 log.warning("exit_attribution_collision_page_failed: %s", str(e))
 
+    def _strategy_by_id(self, strategy_id: int):
+        for candidate in getattr(self, "strategies", []) or []:
+            if int(candidate.id) == int(strategy_id):
+                return candidate
+        return None
+
+    def _schedule_exit_attestation(self, strategy, position_id: int) -> None:
+        """#2173: resolve the just-closed position's exit time off the event loop.
+
+        Sets ``_exit_attestation_pending`` so ``generate_signal`` defers (without
+        advancing its watermark) until the attestation lands or gives up, at
+        most ``LAST_EXIT_HYDRATION_TIMEOUT_S``. Never raises into the close path;
+        with no running loop the guard simply stays unarmed (fail-open).
+        """
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            log.info(
+                "exit_fill_time_unattested: strategy_id=%s position_id=%s source=close "
+                "reason=no_event_loop — guard unarmed (fail-open, #2173)",
+                getattr(strategy, "id", "?"), position_id,
+            )
+            return
+        try:
+            strategy._exit_attestation_pending = position_id
+            strategy._exit_attestation_task = loop.create_task(
+                self._attest_exit(int(strategy.id), position_id,
+                                  getattr(strategy, "broker_account_name", "") or "")
+            )
+        except Exception as exc:  # noqa: BLE001
+            strategy._exit_attestation_pending = None
+            log.warning("exit_attestation_schedule_failed: strategy_id=%s error=%s",
+                        getattr(strategy, "id", "?"), type(exc).__name__)
+
+    async def _attest_exit(self, strategy_id: int, position_id: int, account: str) -> None:
+        factory = getattr(self, "_last_exit_session_factory", None)
+        attested = None
+        try:
+            loop = asyncio.get_running_loop()
+            attested = await asyncio.wait_for(
+                loop.run_in_executor(
+                    _last_exit_pool(),
+                    lambda: _query_position_exit_time(position_id, account, factory),
+                ),
+                timeout=LAST_EXIT_HYDRATION_TIMEOUT_S,
+            )
+        except Exception as exc:  # noqa: BLE001 — incl. TimeoutError
+            log.warning(
+                "exit_attestation_failed: strategy_id=%s position_id=%s error_type=%s — "
+                "guard unarmed (fail-open, #2173)", strategy_id, position_id, type(exc).__name__,
+            )
+        finally:
+            # A reload may have replaced the LiveStrategy object meanwhile.
+            current = self._strategy_by_id(strategy_id)
+            if current is not None and getattr(current, "_exit_attestation_pending", None) == position_id:
+                if attested is not None and getattr(current, "current_position", 0) == 0:
+                    current._last_exit_at = attested
+                elif attested is None:
+                    log.info(
+                        "exit_fill_time_unattested: strategy_id=%s position_id=%s source=close — "
+                        "no unique durably linked exit order; guard unarmed (fail-open, #2173)",
+                        strategy_id, position_id,
+                    )
+                current._exit_attestation_pending = None
+
     async def _hydrate_last_exits(self) -> None:
         """#2173: hydrate ``_last_exit_at`` with the ATTESTED exit fill time.
 
@@ -5045,6 +5122,8 @@ class StrategyExecutor:
             new_exit = getattr(new_strat, "_last_exit_at", None)
             if old_exit is not None and (new_exit is None or old_exit > new_exit):
                 new_strat._last_exit_at = old_exit
+            if old_strat is not None and getattr(old_strat, "_exit_attestation_pending", None) is not None:
+                new_strat._exit_attestation_pending = old_strat._exit_attestation_pending
 
         # Restore failure tracking
         for sid, count in saved_failures.items():
@@ -6008,6 +6087,14 @@ class StrategyExecutor:
             pending.get("strategy") is strategy
             for pending in getattr(self, "_pending_orders", [])
         ):
+            return None
+
+        # #2173: the last exit's attested fill time is still being resolved off
+        # the event loop. Defer (do NOT advance the watermark) so the next tick
+        # evaluates the same unseen bars against the attested exit bar — a delay
+        # of at most LAST_EXIT_HYDRATION_TIMEOUT_S, never a skipped or early bar.
+        if getattr(strategy, "_exit_attestation_pending", None) is not None:
+            self._log_entry_gate_blocked(strategy, "exit_attestation_pending")
             return None
 
         # V4.1.7: Warmup position suppression — if signal replay determined
@@ -25459,7 +25546,6 @@ class StrategyExecutor:
         self, account: str, base_symbol: str, position_qty: int, not_before=None,
         max_lookback_seconds: Optional[int] = 180, expected_entry_price=None,
         expected_strategy_id: Optional[int] = None,
-        fill_time_sink: Optional[list] = None,
     ) -> float:
         """Return the broker's REAL exit fill price from nt_executions for a
         just-closed position, or 0.0 if none found. Mirrors the #409
@@ -25857,10 +25943,7 @@ class StrategyExecutor:
                                 )
                     if not matches_originating_entry:
                         return 0.0
-                price = _assemble_exit_fill_price(cluster, abs(int(position_qty)))
-                if price > 0 and fill_time_sink is not None:
-                    fill_time_sink.append(_exit_fill_evidence(cluster))
-                return price
+                return _assemble_exit_fill_price(cluster, abs(int(position_qty)))
 
             # #584: tighten the generous candidacy window to the just-happened exit
             # burst (#508 acceptance-proximity gate) so a same-account neighbor's
@@ -25868,11 +25951,7 @@ class StrategyExecutor:
             # quantity-weighted average across the composing fills (unambiguous-set
             # rule), or 0.0 to DEFER to the caller's passed price.
             rows = _cluster_exit_fills(rows, _EXIT_FILL_CLUSTER_SECS)
-            price = _assemble_exit_fill_price(rows, abs(int(position_qty)))
-            if price > 0 and fill_time_sink is not None:
-                # #2173: the same accepted row set attests the exit fill time.
-                fill_time_sink.append(_exit_fill_evidence(rows))
-            return price
+            return _assemble_exit_fill_price(rows, abs(int(position_qty)))
         except Exception as e:  # noqa: BLE001 - must never break close handling
             log.debug(
                 "broker_exit_fill_price_lookup_error: account=%s instr=%s error=%s",
@@ -26174,7 +26253,7 @@ class StrategyExecutor:
 
     def _resolve_exit_fill_price(
         self, strategy: "LiveStrategy", passed_exit_price: float, position_qty: int,
-        opened_at=None, entry_price=None, fill_time_sink: Optional[list] = None,
+        opened_at=None, entry_price=None,
     ) -> tuple[float, str]:
         """Issue #473: resolve the realized/exit price to BOOK, preferring the real
         traded-contract exit fill (``nt_executions.price``) over the passed ``.v.0``
@@ -26214,7 +26293,6 @@ class StrategyExecutor:
             )
             broker = self._lookup_broker_exit_fill_price(
                 strategy.broker_account_name, base_symbol, position_qty, not_before=anchor,
-                fill_time_sink=fill_time_sink,
             )
         except Exception as e:  # noqa: BLE001 — exit-fill lookup must never break the close path
             log.warning(
@@ -26436,8 +26514,7 @@ class StrategyExecutor:
         with get_db() as db:
             pos = db.execute(
                 text("""
-                    SELECT id, quantity, avg_entry_price, opened_at, entry_v0_mark,
-                           stop_order_id, take_profit_order_id
+                    SELECT id, quantity, avg_entry_price, opened_at, entry_v0_mark
                     FROM live_positions
                     WHERE live_strategy_id = :sid AND closed_at IS NULL
                     ORDER BY opened_at DESC LIMIT 1
@@ -26458,9 +26535,6 @@ class StrategyExecutor:
         # the lookup to this position's real entry-fill time (#577) so a fast
         # round-trip can still match its exit fill when the fill beat the DB row
         # write, while preserving the #473 prior-trip exclusion.
-        # #2173: attested exit FILL time (broker execution timestamp of the
-        # exact fills that compose the booked exit). Empty → unattested.
-        exit_fill_times: list = []
         if verified_exit_fill_price is not None:
             exit_price, exit_source = verified_exit_fill_price, "broker"
         else:
@@ -26468,7 +26542,6 @@ class StrategyExecutor:
                 strategy, exit_price, quantity,
                 opened_at=getattr(pos, "opened_at", None),
                 entry_price=entry_price,
-                fill_time_sink=exit_fill_times,
             )
         try:
             exit_price = float(exit_price)
@@ -26782,30 +26855,14 @@ class StrategyExecutor:
         strategy.daily_pnl = next_daily_pnl
         strategy.total_pnl = next_total_pnl
         strategy.current_position = 0
-        # #2173: key the exit-bar guard on the ATTESTED exit fill time only.
-        # Booking time / closed_at are always >= the fill and would over-suppress
-        # (a 14:11 fill booked at 14:12:01 must still allow a 14:12 signal), so an
-        # unattested exit fails open: the marker is cleared, never guessed.
-        _attested_exit = next(
-            (
-                t for t in (
-                    _durable_exit_fill_time(
-                        ev,
-                        (getattr(pos, "stop_order_id", None), getattr(pos, "take_profit_order_id", None)),
-                    )
-                    for ev in exit_fill_times
-                )
-                if t is not None
-            ),
-            None,
-        )
-        strategy._last_exit_at = _attested_exit
-        if _attested_exit is None:
-            log.info(
-                "exit_fill_time_unattested: strategy_id=%d exit_source=%s — exit-bar "
-                "re-entry guard not armed for this exit (fail-open, #2173)",
-                strategy.id, exit_source,
-            )
+        # #2173: the exit-bar guard is keyed ONLY on an exit execution durably
+        # linked to this exact position (never booking time / closed_at, which are
+        # >= the fill and over-suppress). Attestation reads nt_executions off the
+        # event loop; until it resolves (<= LAST_EXIT_HYDRATION_TIMEOUT_S)
+        # generate_signal DEFERS evaluation without advancing its watermark, so no
+        # bar is skipped or taken early. Unattested → guard unarmed (fail-open).
+        strategy._last_exit_at = None
+        self._schedule_exit_attestation(strategy, int(pos.id))
         if clear_close_intent:
             strategy.orphan_quarantined_at = None
             strategy.orphan_recovery_suppressed = False
