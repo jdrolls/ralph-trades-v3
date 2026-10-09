@@ -1,0 +1,25 @@
+# NT tick-heartbeat coverage-parity guard (#2156 item 9). Runs on ralph-live, where
+# the money-path DB is local. Read-only against the DB; the only write is the
+# per-day dedup state under ~/.local/state/ralph/. Pages WARNING through the notify
+# chokepoint when an enabled root's executor-resolved NT contract is missing,
+# roll-mismatched, or frozen in nt_latest_tick_heartbeats.
+[Unit]
+Description=Ralph NT tick-heartbeat coverage-parity guard (#2156, read-only)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3/engine
+# Gotcha #107: the owning unit declares DB locality; never infer it from hostname.
+Environment=RALPH_DB_LOCAL=1
+# No leading dash: a missing .env must fail the unit, not start it without
+# DATABASE_URL or Telegram credentials.
+EnvironmentFile=%h/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/nt-heartbeat-coverage-wrapper.sh
+# Two small SELECTs; the wrapper's own timeout is 120s. This is only the backstop.
+TimeoutStartSec=300
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

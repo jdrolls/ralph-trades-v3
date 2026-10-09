@@ -202,3 +202,26 @@ read the compiled DLL or the running process, which is what A2/A3 above are for.
 
 Reach for the parity check to learn *that* something drifted; reach for this one to learn *which
 deploy step* was missed. Both are read-only.
+
+## Heartbeat coverage guard — `nt_heartbeat_coverage.py` (#2156)
+
+`ralph-nt-heartbeat-coverage.timer` runs on ralph-live Mon–Fri at 10:30 UTC (before the
+earliest 11:00 UTC entry) and 16:00 UTC. For every root of an enabled `live_strategies` row
+it resolves the executor's NT contract through `_instrument_for_nt`, then checks
+`nt_latest_tick_heartbeats`. It pages one WARNING per root and class per UTC day:
+
+| Class | Meaning | Remedy |
+|---|---|---|
+| `frozen` | the resolved contract's row exists but `last_tick_utc` is older than 5 min (`--stale-minutes`) | disconnect and reconnect IBKR in NinjaTrader; if still frozen, restart NT |
+| `roll_mismatch` | rows exist only for other months of the root; the AddOn and executor disagree on the roll | check the heartbeat exporter's front-contract resolution (#2154) and hook the executor's contract |
+| `missing_root` | no row for the root at all | the heartbeat exporter is not subscribed to the root; see the Heartbeat exporter section above |
+| `clock_skew` | the resolved contract's only rows have `last_tick_utc` more than 2 min in the future, so liveness is unknown | check the nt-windows clock/NTP sync; future rows never count as fresh |
+| `unmapped` | an enabled row maps to no traded instrument (blank `instrument_id`, or a fractional `contract_size` the executor rounds to zero micros) and no other row covers its root | fix or disable the `live_strategies` row; the executor skips it too |
+
+`contract_size` follows the executor's `float(contract_size or 1.0)`, so `NULL` and `0` both mean one full-size contract.
+Every enabled root appears in the output: mapped roots get a contract class, and the rest are reported `unmapped`.
+
+Roots whose market is closed now, or was closed within the staleness window, are skipped
+(`cme_globex_open` plus the CBOT grain segments). Exit codes: 0 ok, 1 findings, 2 the check
+could not evaluate (the wrapper pages that too; it also treats an exit 0/1 without the matching `SUMMARY:` line as a failure). The only DB write is the `alert_fires` audit row the `notify()` chokepoint appends (#1310); the checker's own reads run in a READ ONLY transaction. Read-only dry run on ralph-live:
+`../engine/.venv/bin/python3 nt_heartbeat_coverage.py --dry-run --state-file /tmp/cov.json`.
