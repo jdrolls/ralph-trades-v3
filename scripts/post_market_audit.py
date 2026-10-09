@@ -40,6 +40,7 @@ from src.database.connection import SyncSessionLocal
 from src.live.canary_signal_evidence import PROCESS_COMMIT as AUDIT_SOURCE_COMMIT
 from src.tradovate.instrument_identity import canonical_ibkr_instrument_id
 import execution_fidelity_evidence as fidelity_evidence
+import execution_fill_drift as fill_drift
 from src.live.signal_evidence import (
     build_source_window_receipt,
     build_strategy_snapshot,
@@ -891,6 +892,39 @@ def _signal_is_live_entryable(signal_time, session, base_tf: str) -> bool:
     return bool(session.can_enter(eval_ts.to_pydatetime()))
 
 
+def reference_entry_prices(entries, frame_1m: pd.DataFrame, entry_offset_bars: int) -> list[dict]:
+    """#1901 D: backtester reference entry price for each signal entry.
+
+    Mirrors ``vectorized.py``: a signal labelled at 1m index ``i`` enters at
+    ``opens[i + entry_offset_bars]`` (before modeled slippage). A signal with no
+    executable bar, or whose label is absent from the frame, gets ``None`` —
+    unavailable, never a guessed price.
+    """
+    out = []
+    index = frame_1m.index if frame_1m is not None else pd.Index([])
+    opens = frame_1m["Open"] if frame_1m is not None and "Open" in frame_1m else None
+    for entry in entries or []:
+        ref_price = ref_time = None
+        try:
+            loc = index.get_loc(entry["time"])
+        except (KeyError, TypeError, ValueError):
+            loc = None
+        if isinstance(loc, (int,)) and opens is not None:
+            target = loc + int(entry_offset_bars)
+            if 0 <= target < len(index):
+                value = opens.iloc[target]
+                if value is not None and not pd.isna(value):
+                    ref_price = float(value)
+                    ref_time = index[target]
+        out.append({
+            "time": entry["time"],
+            "action": entry["action"],
+            "reference_price": ref_price,
+            "reference_time": ref_time,
+        })
+    return out
+
+
 def generate_signals_for_strategy(
     strategy_type_id,
     instrument_id,
@@ -901,10 +935,16 @@ def generate_signals_for_strategy(
     trading_days: str | None = None,
     raw_frame: pd.DataFrame | None = None,
     source_is_fresh_attested: bool = False,
+    reference_out: dict | None = None,
 ):
     """Run strategy.generate_signals() on combined data, return live-entryable session entries.
 
     Lazy-imports src.strategies — only runs when --run-backtests is passed.
+
+    #1901 D: when ``reference_out`` is a dict it receives
+    ``{"entry_offset_bars", "entries"}`` where ``entries`` carry the backtester's
+    reference entry price/time for each returned entry. The returned entry dicts
+    themselves are unchanged (they feed persisted evidence bundles).
     """
     from src.strategies import get_strategy  # lazy import for performance
     from src.backtest.signal_align import align_signals_to_1m
@@ -960,7 +1000,7 @@ def generate_signals_for_strategy(
     except Exception as e:
         return None, f"Signal generation failed: {e}"
 
-    signals, _entry_offset_bars = align_signals_to_1m(
+    signals, entry_offset_bars = align_signals_to_1m(
         signals, df_1m.index, base_timeframe=base_tf
     )
 
@@ -1014,6 +1054,10 @@ def generate_signals_for_strategy(
             entries.append({"time": ts, "action": "Buy"})
         elif row.get("entry_short", False):
             entries.append({"time": ts, "action": "Sell"})
+
+    if reference_out is not None:
+        reference_out["entry_offset_bars"] = entry_offset_bars
+        reference_out["entries"] = reference_entry_prices(entries, df_1m, entry_offset_bars)
 
     # V4.1.36: degraded mode still returns entries so signal comparison can run.
     if freshness_status == "DEGRADED":
@@ -6227,6 +6271,10 @@ def detect_price_frame_divergence(
 # exact-link path cannot select it (#2092).
 COPY_TRADE_UNRECONCILED_SOURCE_CLASSIFICATION = "unreconciled_close"
 
+# #1901 D: kind for a copy-trade group with no finding. Only produced with
+# ``include_clean=True``; never a Category and never reaches the roster.
+COPY_TRADE_CLEAN_KIND = "A_COPY_TRADE_MATCH"
+
 
 def _copy_trade_source_fill_classification(fill: dict) -> bool:
     classification = str(fill.get("classification") or "").lower()
@@ -6271,8 +6319,14 @@ def build_copy_trade_parity_records(
     window_padding_secs: int = COPY_TRADE_WINDOW_PADDING_SECS,
     extended_window_padding_secs: int = COPY_TRADE_EXTENDED_WINDOW_PADDING_SECS,
     pnl_tolerance: float = COPY_TRADE_PNL_TOLERANCE_DOLLARS,
+    include_clean: bool = False,
 ) -> list[dict]:
     """Compare source live_positions P&L against actual source/mirror NT executions.
+
+    ``include_clean`` (#1901 D) additionally returns groups with no finding as
+    ``COPY_TRADE_CLEAN_KIND`` so the fill-drift report can reuse this leg
+    assignment for every follower; callers that classify findings must filter
+    that kind out. Default False is byte-identical.
 
     ``source_positions`` rows must include source/mirror account names plus the
     source live_position window. ``mirror_fills`` are raw nt_executions rows with
@@ -7459,6 +7513,9 @@ def build_copy_trade_parity_records(
         elif has_variance:
             group["kind"] = "B_COPY_TRADE_VARIANCE"
             records.append(group)
+        elif include_clean:
+            group["kind"] = COPY_TRADE_CLEAN_KIND
+            records.append(group)
     return records
 
 
@@ -7475,7 +7532,7 @@ def build_copy_trade_parity_findings(
     ]
 
 
-def load_copy_trade_parity_records(db, target_date: date) -> list[dict]:
+def load_copy_trade_parity_records(db, target_date: date, *, include_clean: bool = False) -> list[dict]:
     """Read source live_positions + nt_executions and compute copy-trade parity records."""
     mt_start = MT.localize(datetime.combine(target_date, dtime.min))
     mt_end = MT.localize(datetime.combine(target_date + timedelta(days=1), dtime.min))
@@ -7579,7 +7636,7 @@ def load_copy_trade_parity_records(db, target_date: date) -> list[dict]:
     fill_start = start_dt - timedelta(seconds=COPY_TRADE_EXTENDED_WINDOW_PADDING_SECS)
     fill_end = end_dt + timedelta(seconds=COPY_TRADE_EXTENDED_WINDOW_PADDING_SECS)
     fill_stmt = text("""
-        SELECT account, instrument, side, quantity, price, nt_time, classification, matched_position_id, order_id
+        SELECT account, instrument, side, quantity, price, nt_time, classification, matched_position_id, order_id, id
         FROM nt_executions
         WHERE classification = 'mirror'
           AND account IN :accounts
@@ -7603,6 +7660,7 @@ def load_copy_trade_parity_records(db, target_date: date) -> list[dict]:
             "classification": r[6],
             "matched_position_id": r[7],
             "order_id": r[8],
+            "id": r[9],
         }
         for r in fill_rows
     ]
@@ -7734,6 +7792,7 @@ def load_copy_trade_parity_records(db, target_date: date) -> list[dict]:
     return build_copy_trade_parity_records(
         source_positions, mirror_fills, source_fills, mirror_rejections,
         copied_filled_orders=copied_filled_orders,
+        include_clean=include_clean,
     )
 
 
@@ -10525,6 +10584,560 @@ def emit_execution_fidelity_evidence_bundles(
     return persisted
 
 
+def _drift_follower_status(position: Mapping) -> tuple[str, str | None]:
+    """Follower-leg attestation from the existing copy-trade parity assignment."""
+    if position.get("possible_cross_follower_fills"):
+        return "ambiguous", "possible cross-follower fills for the missing residual"
+    if position.get("unrecorded_filled_entry_order") is not None:
+        return "unresolved", "entry execution row missing (copied-order telemetry only)"
+    if position.get("price_frame_divergence"):
+        return "unresolved", "source/mirror price-frame divergence"
+    if position.get("missing_or_bad_mirror_fills"):
+        warnings = "; ".join(str(w) for w in position.get("warnings") or [])
+        return "unresolved", "missing or incomplete mirror fills" + (f": {warnings}" if warnings else "")
+    return "resolved", None
+
+
+def build_drift_follower_legs(copy_trade_all_records: list[dict]) -> dict[int, list[dict]]:
+    """Map source position_id -> follower legs, reusing copy-trade parity leg selection.
+
+    The G/B split in ``build_copy_trade_parity_records`` can repeat a position in
+    two records; each (position, mirror account) leg is emitted once.
+    """
+    legs: dict[int, list[dict]] = defaultdict(list)
+    seen: set[tuple[int, str]] = set()
+    for record in copy_trade_all_records or []:
+        account = str(record.get("mirror_account") or "")
+        for position in record.get("positions") or []:
+            try:
+                position_id = int(position.get("position_id"))
+            except (TypeError, ValueError):
+                continue
+            if (position_id, account) in seen:
+                continue
+            seen.add((position_id, account))
+            status, reason = _drift_follower_status(position)
+            legs[position_id].append({
+                "account": account,
+                "status": status,
+                "reason": reason,
+                "fills": list(position.get("fills") or []),
+            })
+    return legs
+
+
+def _split_legs_by_side(fills: list[dict], quantity) -> tuple[list[dict], list[dict]]:
+    """Entry fills share the position's side; opposite-side fills are the exit leg."""
+    entry_side = "long" if float(quantity or 0) > 0 else "short"
+    entry, exit_ = [], []
+    for fill in fills or []:
+        side = str(fill.get("side") or "").strip().lower()
+        if side == entry_side:
+            entry.append(fill)
+        elif side in {"long", "short"}:
+            exit_.append(fill)
+    return entry, exit_
+
+
+_NT_ORDER_TERMINAL_STATES = frozenset({"filled", "fill", "cancelled", "canceled", "rejected", "reject", "expired"})
+
+
+def _nt_contract(value) -> str:
+    return " ".join(str(value or "").upper().split())
+
+
+# Original submit or broker-confirmed resting states (prod nt_order_events vocabulary).
+_NT_ORDER_ATTESTING_STATES = frozenset({"initialized", "submitted", "accepted", "working"})
+
+# Strategy-parameter key fragments that would mean the stop/target is moved
+# after placement (trailing stop, breakeven move, executor-side amendment).
+# Audit 2026-10-09 (#1901 D): NO such mechanism exists — engine/src/live has no
+# trailing/breakeven bracket management, no strategy declares one, and the NT
+# addon never amends brackets. This list fails closed if one is ever added:
+# such seats report ``unavailable: managed_bracket`` because the exporter's
+# (order_id, state) dedup (RalphFillsExporter.cs, #752) drops repeated
+# Working re-emits, so a moved price history can never be attested.
+MANAGED_BRACKET_PARAM_FRAGMENTS = (
+    "trail", "breakeven", "break_even", "move_stop", "stop_move", "ratchet", "amend_bracket",
+)
+
+
+def strategy_manages_bracket(parameters) -> tuple[bool, str | None]:
+    """True when the seat's parameters declare a post-placement bracket modifier."""
+    if parameters in (None, ""):
+        return False, None
+    if isinstance(parameters, str):
+        try:
+            parameters = json.loads(parameters)
+        except (TypeError, ValueError):
+            return True, "strategy parameters unparseable; bracket management cannot be ruled out"
+    if not isinstance(parameters, Mapping):
+        return True, "strategy parameters malformed; bracket management cannot be ruled out"
+    for key, value in parameters.items():
+        name = str(key).lower()
+        if any(fragment in name for fragment in MANAGED_BRACKET_PARAM_FRAGMENTS):
+            if value in (None, False, 0, 0.0, "", "false", "False", "off", "none"):
+                continue
+            return True, f"strategy parameter {key}={value!r} modifies the bracket after placement"
+    return False, None
+
+
+def _nt_state(event: Mapping) -> str:
+    return str(event.get("order_state") or "").strip().lower()
+
+
+def _is_change_state(state: str) -> bool:
+    return any(token in state for token in ("change", "amend", "replace", "modif"))
+
+
+def _bracket_price(event: Mapping, field: str) -> float | None:
+    try:
+        price = float(event.get(field))
+    except (TypeError, ValueError):
+        return None
+    # NT reports 0.0 for the unused price field; a non-positive price is never operative.
+    return price if math.isfinite(price) and price > 0 else None
+
+
+def _bracket_event_sort_key(event: Mapping) -> tuple:
+    state = _nt_state(event)
+    return (
+        _ts_naive(event.get("nt_time")),
+        1 if state in _NT_ORDER_TERMINAL_STATES else 0,
+        state,
+        str(event.get("stop_price")),
+        str(event.get("limit_price")),
+    )
+
+
+def intended_exit_from_brackets(position: Mapping, exit_fills: list[dict],
+                                bracket_events_by_order: Mapping[str, list[dict]],
+                                *, window_start=None) -> dict:
+    """Intended exit price from the position's own bracket order, scoped to its lifetime.
+
+    NinjaTrader order ids are recycled, so the bare id is not an identity. An
+    event is admitted only when ALL hold (#1901 review, PR #2172):
+
+    * same account as the master exit fills (and the position's effective
+      account when known) — nt_order_events has no connection/session column,
+      so account + contract + lifetime is the strongest scope available;
+    * same traded contract as the exit fills, when the event carries one;
+    * inside the position's own lifetime: at/after ``window_start`` (the entry
+      order submit, else ``opened_at``) and at/before the last exit fill.
+
+    Attested-only rule (Sol review r3): the intended price counts only when
+    (a) the lifetime carries exactly one price, present on an original-submit
+    or broker-confirmed accepted/working event, with NO change/amend/replace
+    event of any kind (pending or confirmed); (b) the seat declares no bracket
+    modifier (else ``unavailable: managed_bracket``); (c) no same-timestamp
+    events disagree on price. That single price applies to every partial fill
+    of the exit. More than one lifetime, or any other gap, is ``unresolved``:
+    excluded from drift, counted in coverage. Never the nearest/latest event.
+    """
+    def _result(status, price, kind, reason, **extra):
+        return {"status": status, "price": price, "kind": kind, "reason": reason, **extra}
+
+    if not exit_fills:
+        return _result("unavailable", None, None, "no master exit fill")
+    stop_id = str(position.get("stop_order_id") or "").strip()
+    target_id = str(position.get("take_profit_order_id") or "").strip()
+    order_ids = {str(f.get("order_id") or "").strip() for f in exit_fills}
+    if "" in order_ids or len(order_ids) != 1:
+        return _result("unavailable", None, "other",
+                       "exit fills span multiple or unidentified orders; no single intended exit price")
+    order_id = next(iter(order_ids))
+    if order_id == stop_id:
+        kind, field = "stop", "stop_price"
+    elif order_id == target_id:
+        kind, field = "target", "limit_price"
+    else:
+        return _result("unavailable", None, "other",
+                       "non-bracket exit (not the position's stop/target order); "
+                       "no intended exit price recorded")
+
+    fill_accounts = {str(f.get("account") or "").strip() for f in exit_fills}
+    position_account = str(position.get("effective_account") or "").strip()
+    if "" in fill_accounts or len(fill_accounts) != 1:
+        return _result("unresolved", None, kind, "exit fills do not identify a single source account")
+    account = next(iter(fill_accounts))
+    if position_account and position_account != account:
+        return _result("unresolved", None, kind,
+                       f"exit fill account {account} differs from position account {position_account}")
+    contracts = {_nt_contract(f.get("instrument")) for f in exit_fills} - {""}
+    if len(contracts) > 1:
+        return _result("unresolved", None, kind, "exit fills span more than one contract")
+    contract = next(iter(contracts), None)
+
+    managed, managed_reason = strategy_manages_bracket(position.get("strategy_parameters"))
+    if managed:
+        return _result("unavailable", None, kind, f"managed_bracket: {managed_reason}")
+
+    last_exit = max(_ts_naive(f.get("nt_time")) for f in exit_fills)
+    start = window_start if window_start is not None else position.get("opened_at")
+    if start is None:
+        return _result("unresolved", None, kind, "order lifetime start unknown (no submit or open time)")
+    start = _ts_naive(start)
+
+    scoped = []
+    for event in bracket_events_by_order.get(order_id, []):
+        if str(event.get("account") or "").strip() != account:
+            continue
+        event_contract = _nt_contract(event.get("instrument"))
+        if contract and event_contract and event_contract != contract:
+            continue
+        event_ts = _ts_naive(event.get("nt_time"))
+        if event_ts < start or event_ts > last_exit:
+            continue
+        scoped.append(event)
+    # Deterministic order: input order never decides anything. Within one
+    # timestamp a terminal state sorts last, then by state name and price.
+    scoped.sort(key=_bracket_event_sort_key)
+
+    lifetimes = 0
+    open_lifetime = False
+    for event in scoped:
+        if not open_lifetime:
+            lifetimes += 1
+            open_lifetime = True
+        if _nt_state(event) in _NT_ORDER_TERMINAL_STATES:
+            open_lifetime = False
+    if lifetimes > 1:
+        return _result("unresolved", None, kind,
+                       f"{lifetimes} order lifetimes for recycled order id {order_id} on {account} "
+                       "within the position window; intended exit is ambiguous")
+    if not scoped:
+        return _result("unavailable", None, kind,
+                       f"no {account} nt_order_events for the {kind} order within the position lifetime")
+
+    # (a) any change/amend/replace — pending OR confirmed — makes the operative
+    # price unattestable: the exporter dedups (order_id, state), so post-change
+    # Working/Accepted re-emits never arrive.
+    changes = sorted({_nt_state(e) for e in scoped if _is_change_state(_nt_state(e))})
+    if changes:
+        return _result("unresolved", None, kind,
+                       f"order amended ({', '.join(changes)}); exporter dedup makes the operative "
+                       "price unattestable")
+
+    priced = [(e, _bracket_price(e, field)) for e in scoped]
+    priced = [(e, p) for e, p in priced if p is not None]
+    # (c) same-timestamp events disagreeing on price are a conflict, whatever their order.
+    by_time: dict = defaultdict(set)
+    for event, price in priced:
+        by_time[_ts_naive(event.get("nt_time"))].add(price)
+    if any(len(prices) > 1 for prices in by_time.values()):
+        return _result("unresolved", None, kind,
+                       f"conflicting {field} values at the same timestamp")
+    distinct = {price for _, price in priced}
+    if len(distinct) > 1:
+        return _result("unresolved", None, kind,
+                       f"{len(distinct)} distinct {field} values in one order lifetime without a "
+                       "recorded change; not attestable")
+    attested = [p for e, p in priced if _nt_state(e) in _NT_ORDER_ATTESTING_STATES]
+    if not attested:
+        return _result("unresolved", None, kind,
+                       f"no original-submit or broker-confirmed accepted/working {field}")
+    # Exactly one price for the whole lifetime: every partial fill uses it.
+    return _result("resolved", attested[0], kind, None, order_id=order_id, account=account,
+                   basis="single attested price for the order lifetime (submit/confirmed state)")
+
+
+def load_execution_drift_trades(db, target_date: date, strategy_ids, bench_strategy_ids,
+                                copy_trade_all_records: list[dict]) -> list[dict]:
+    """Read-only: normalized trades for ``execution_fill_drift`` (#1901 D).
+
+    Every link is a durable identifier: nt_executions.matched_position_id /
+    matched_order_id, live_orders.decision_fingerprint, and the position's own
+    stop/target order ids. Follower legs reuse the copy-trade parity assignment.
+    """
+    start_dt, end_dt = (value.replace(tzinfo=None) for value in _mt_business_day_utc_range(target_date))
+    sids = sorted({int(sid) for sid in strategy_ids})
+    if not sids:
+        return []
+    position_rows = db.execute(text("""
+        SELECT lp.id, lp.live_strategy_id, lp.quantity, lp.opened_at, lp.closed_at,
+               lp.realized_pnl,
+               COALESCE(NULLIF(BTRIM(lp.contract_symbol), ''), w.instrument_id) AS instrument,
+               lp.stop_order_id, lp.take_profit_order_id,
+               COALESCE(NULLIF(BTRIM(lp.effective_account), ''),
+                        sa.broker_account_name, sa.name) AS effective_account,
+               w.parameters::text AS strategy_parameters
+        FROM live_positions lp
+        LEFT JOIN live_strategies ls ON lp.live_strategy_id = ls.id
+        LEFT JOIN winners w ON ls.winner_id = w.id
+        LEFT JOIN sim_accounts sa ON ls.sim_account_id = sa.id
+        WHERE lp.opened_at >= :start AND lp.opened_at < :end_dt
+          AND lp.live_strategy_id IN :sids
+        ORDER BY lp.live_strategy_id, lp.opened_at, lp.id
+    """).bindparams(bindparam("sids", expanding=True)),
+        {"start": start_dt, "end_dt": end_dt, "sids": sids}).fetchall()
+    positions = [
+        {"position_id": int(r[0]), "strategy_id": int(r[1]), "quantity": r[2],
+         "opened_at": r[3], "closed_at": r[4], "realized_pnl": r[5], "instrument": r[6],
+         "stop_order_id": r[7], "take_profit_order_id": r[8], "effective_account": r[9],
+         "strategy_parameters": r[10] if len(r) > 10 else None}
+        for r in position_rows
+    ]
+    if not positions:
+        return []
+    position_ids = [p["position_id"] for p in positions]
+    fill_rows = db.execute(text("""
+        SELECT id, execution_id, native_execution_id, account, instrument, side, quantity,
+               price, nt_time, matched_order_id, order_id, classification, matched_position_id
+        FROM nt_executions
+        WHERE matched_position_id IN :position_ids
+          AND COALESCE(classification, '') <> 'mirror'
+        ORDER BY nt_time, id
+    """).bindparams(bindparam("position_ids", expanding=True)),
+        {"position_ids": position_ids}).fetchall()
+    fills_by_position: dict[int, list[dict]] = defaultdict(list)
+    for r in fill_rows:
+        fills_by_position[int(r[12])].append({
+            "id": r[0], "execution_id": r[1], "native_execution_id": r[2], "account": r[3],
+            "instrument": r[4], "side": r[5], "quantity": r[6], "price": r[7], "nt_time": r[8],
+            "matched_order_id": r[9], "order_id": r[10], "classification": r[11],
+        })
+    order_ids = sorted({
+        int(f["matched_order_id"]) for fills in fills_by_position.values() for f in fills
+        if f.get("matched_order_id") is not None
+    })
+    orders_by_id: dict[int, dict] = {}
+    if order_ids:
+        order_rows = db.execute(text("""
+            SELECT id, created_at, decision_fingerprint, action, order_type, quantity,
+                   live_strategy_id
+            FROM live_orders WHERE id IN :order_ids
+        """).bindparams(bindparam("order_ids", expanding=True)), {"order_ids": order_ids}).fetchall()
+        for r in order_rows:
+            orders_by_id[int(r[0])] = {
+                "id": int(r[0]), "created_at": r[1],
+                "decision_fingerprint": str(r[2]).strip() if r[2] else None,
+                "action": r[3], "order_type": r[4], "quantity": r[5],
+                "live_strategy_id": int(r[6]) if r[6] is not None else None,
+            }
+    fingerprints = sorted({
+        o["decision_fingerprint"] for o in orders_by_id.values() if o["decision_fingerprint"]
+    })
+    # Receipts are scoped by (strategy, fingerprint), never the bare fingerprint.
+    decisions_by_strategy_fingerprint: dict[tuple[int, str], list[dict]] = defaultdict(list)
+    if fingerprints:
+        decision_rows = db.execute(text("""
+            SELECT decision_fingerprint, candidate_time, action, live_strategy_id
+            FROM live_signal_decisions WHERE decision_fingerprint IN :fps
+            ORDER BY id
+        """).bindparams(bindparam("fps", expanding=True)), {"fps": fingerprints}).fetchall()
+        for r in decision_rows:
+            if r[3] is None:
+                continue
+            decisions_by_strategy_fingerprint[(int(r[3]), str(r[0]).strip())].append(
+                {"candidate_time": r[1], "action": r[2]}
+            )
+    bracket_ids = sorted({
+        str(value).strip() for p in positions
+        for value in (p["stop_order_id"], p["take_profit_order_id"])
+        if value and str(value).strip()
+    })
+    bracket_accounts = sorted({
+        str(f.get("account")).strip() for fills in fills_by_position.values() for f in fills
+        if f.get("account") and str(f.get("account")).strip()
+    } | {
+        str(p["effective_account"]).strip() for p in positions
+        if p.get("effective_account") and str(p["effective_account"]).strip()
+    })
+    bracket_events: dict[str, list[dict]] = defaultdict(list)
+    if bracket_ids and bracket_accounts:
+        # NT order ids recycle: account/contract/lifetime scoping is enforced
+        # per position in intended_exit_from_brackets; the account filter here
+        # only bounds the read.
+        event_rows = db.execute(text("""
+            SELECT order_id, stop_price, limit_price, nt_time, order_state, account, instrument
+            FROM nt_order_events
+            WHERE order_id IN :ids AND account IN :accounts
+        """).bindparams(
+            bindparam("ids", expanding=True), bindparam("accounts", expanding=True)
+        ), {"ids": bracket_ids, "accounts": bracket_accounts}).fetchall()
+        for r in event_rows:
+            bracket_events[str(r[0]).strip()].append({
+                "stop_price": r[1], "limit_price": r[2], "nt_time": r[3], "order_state": r[4],
+                "account": r[5], "instrument": r[6],
+            })
+
+    follower_legs = build_drift_follower_legs(copy_trade_all_records)
+    bench = {int(sid) for sid in bench_strategy_ids or set()}
+    trades = []
+    for position in positions:
+        qty = float(position["quantity"] or 0)
+        entry_fills, exit_fills = _split_legs_by_side(
+            fills_by_position.get(position["position_id"], []), qty
+        )
+        followers = []
+        for leg in follower_legs.get(position["position_id"], []):
+            f_entry, f_exit = _split_legs_by_side(leg["fills"], qty)
+            followers.append({"account": leg["account"], "status": leg["status"],
+                              "reason": leg["reason"], "entry_fills": f_entry,
+                              "exit_fills": f_exit})
+        sid = position["strategy_id"]
+        # Entry-side ids are scoped to this position's strategy: an order or
+        # receipt belonging to another strategy is never borrowed.
+        linked_order_ids = {
+            int(f["matched_order_id"]) for f in entry_fills
+            if f.get("matched_order_id") not in (None, "")
+        }
+        foreign = sorted(
+            oid for oid in linked_order_ids
+            if oid in orders_by_id and orders_by_id[oid].get("live_strategy_id") != sid
+        )
+        strategy_orders = {
+            oid: order for oid, order in orders_by_id.items()
+            if order.get("live_strategy_id") == sid
+        }
+        strategy_decisions = {
+            fp: rows for (row_sid, fp), rows in decisions_by_strategy_fingerprint.items()
+            if row_sid == sid
+        }
+        chain = fill_drift.resolve_entry_chain(entry_fills, strategy_orders, strategy_decisions)
+        if foreign:
+            chain = {**chain, "status": "unresolved",
+                     "reason": f"matched live_orders {foreign} belong to another strategy"}
+        trades.append({
+            "strategy_id": sid,
+            "position_id": position["position_id"],
+            "side": "long" if qty > 0 else "short" if qty < 0 else "",
+            "quantity": abs(qty),
+            "instrument_root": _copy_trade_instrument_root(position["instrument"]),
+            "realized_pnl": position["realized_pnl"],
+            "is_bench": sid in bench,
+            "entry_chain": chain,
+            "master_entry_fills": entry_fills,
+            "master_exit_fills": exit_fills,
+            "intended_exit": intended_exit_from_brackets(
+                position, exit_fills, bracket_events,
+                window_start=chain.get("submit_time") or position.get("opened_at"),
+            ),
+            "followers": followers,
+        })
+    return trades
+
+
+def build_drift_reference_by_strategy(strategy_ids, *, run_backtests: bool, bt_entry_map: Mapping,
+                                      reference_entries_by_sid: Mapping,
+                                      source_degradation_by_strategy: Mapping) -> dict[int, dict]:
+    """Reference signals per strategy: the audit's post-filter BT entries + reference price."""
+    out: dict[int, dict] = {}
+    for sid in sorted({int(s) for s in strategy_ids}):
+        if not run_backtests:
+            out[sid] = {"status": "unavailable",
+                        "reason": "backtests not run (--run-backtests absent)", "entries": []}
+            continue
+        if sid in (source_degradation_by_strategy or {}):
+            out[sid] = {"status": "unavailable",
+                        "reason": f"exact live-bar source degraded: {source_degradation_by_strategy[sid]}",
+                        "entries": []}
+            continue
+        if sid not in (bt_entry_map or {}):
+            out[sid] = {"status": "unavailable",
+                        "reason": "no backtest signal entries for strategy", "entries": []}
+            continue
+        prices = {
+            (_ts_naive(item["time"]), item["action"]): item
+            for item in reference_entries_by_sid.get(sid) or []
+        }
+        entries = []
+        for entry in bt_entry_map[sid] or []:
+            priced = prices.get((_ts_naive(entry["time"]), entry["action"])) or {}
+            entries.append({
+                "time": entry["time"], "action": entry["action"],
+                "reference_price": priced.get("reference_price"),
+                "reference_time": priced.get("reference_time"),
+            })
+        out[sid] = {"status": "available", "reason": None, "entries": entries}
+    return out
+
+
+def write_execution_drift_jsonl(report: Mapping, target_date) -> str | None:
+    """Append one structured line per run (summary + per-trade rows). Loud on failure."""
+    log_dir = os.path.expanduser("~/live/ralph-trades-v3/logs")
+    path = os.path.join(log_dir, "execution_drift.jsonl")
+    payload = {
+        "audit_date": target_date.isoformat(),
+        "completed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        **fill_drift.execution_drift_summary_payload(report),
+        "trades": report.get("trades") or [],
+    }
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, separators=(",", ":"), default=str) + "\n")
+    except OSError as exc:
+        print(f"execution_drift_jsonl: write failed at {path}: {exc}", file=sys.stderr)
+        return None
+    return path
+
+
+def run_execution_drift_section(*, target_date, strats, bench_strategy_ids, copy_trade_all_records,
+                                run_backtests: bool, bt_entry_map, reference_entries_by_sid,
+                                source_degradation_by_strategy, write_jsonl: bool = True) -> dict | None:
+    """Print the #1901 D section and its structured summary line; never raises.
+
+    ``AUDIT_EXECUTION_DRIFT_SUMMARY=`` is a new, additive marker: no wrapper
+    parses it, and AUDIT_VERDICT / AUDIT_CAT_F_COUNT are untouched.
+    """
+    try:
+        strategy_ids = [int(s[0]) for s in strats]
+        db = SyncSessionLocal()
+        try:
+            trades = load_execution_drift_trades(
+                db, target_date, strategy_ids, bench_strategy_ids, copy_trade_all_records
+            )
+        finally:
+            db.close()
+        reference = build_drift_reference_by_strategy(
+            strategy_ids, run_backtests=run_backtests, bt_entry_map=bt_entry_map,
+            reference_entries_by_sid=reference_entries_by_sid,
+            source_degradation_by_strategy=source_degradation_by_strategy,
+        )
+        report = fill_drift.build_execution_drift_report(trades, reference, strategy_ids)
+        # Render and serialize fully BEFORE printing, so a render failure can
+        # never leave a half-printed section or skip the unavailable marker.
+        lines = list(fill_drift.render_execution_drift_lines(report))
+        overall = report["overall"]
+        summary_line = "AUDIT_EXECUTION_DRIFT_SUMMARY=" + json.dumps({
+            "status": "available",
+            "decision_parity": overall["decision_parity"]["status"],
+            "coverage": overall["coverage"],
+            "tolerance_calibration": report["tolerance_calibration"]["status"],
+        }, separators=(",", ":"), sort_keys=True, default=str)
+    except Exception as exc:  # noqa: BLE001 — observational section must not abort the audit
+        _print_execution_drift_unavailable(exc)
+        return None
+    try:
+        for line in lines:
+            print(line)
+        print(summary_line)
+    except Exception as exc:  # noqa: BLE001 — never block AUDIT_VERDICT
+        _print_execution_drift_unavailable(exc)
+        return None
+    if write_jsonl:
+        try:
+            path = write_execution_drift_jsonl(report, target_date)
+        except Exception as exc:  # noqa: BLE001 — sidecar is observational only
+            print(f"execution_drift_jsonl: {_format_reader_error('write failed', exc)}", file=sys.stderr)
+            path = None
+        print(f"  ✓ Execution-drift record appended to {path}" if path
+              else "  ⚠ Execution-drift JSONL write FAILED — see stderr")
+    return report
+
+
+def _print_execution_drift_unavailable(exc: BaseException) -> None:
+    """Loud, single-line failure + explicit 'coverage unavailable' marker; never raises."""
+    try:
+        print(f"\n⚠ execution drift section unavailable: {_format_reader_error('error', exc)}")
+        print("  EXECUTION DRIFT COVERAGE: unavailable (section failed; no drift or "
+              "coverage numbers were produced for this run)")
+        print("AUDIT_EXECUTION_DRIFT_SUMMARY=" + json.dumps({"status": "unavailable"}))
+    except Exception:  # noqa: BLE001 — stdout itself failing must not escape either
+        pass
+
+
 def main() -> int:
     """Return exit code (0 = clean, non-zero = HARD-alert dispatch failure
     or other downstream silent-failure path the cron wrapper MUST see).
@@ -10683,9 +11296,17 @@ def main() -> int:
 
     db_copy = SyncSessionLocal()
     try:
-        copy_trade_records = load_copy_trade_parity_records(db_copy, target_date)
+        # #1901 D: load clean groups too so the fill-drift report reuses this
+        # exact follower-leg assignment; findings lanes see only non-clean kinds.
+        copy_trade_all_records = load_copy_trade_parity_records(
+            db_copy, target_date, include_clean=True
+        )
     finally:
         db_copy.close()
+    copy_trade_records = [
+        record for record in copy_trade_all_records
+        if record.get("kind") != COPY_TRADE_CLEAN_KIND
+    ]
 
     single_frame_assessment = {
         "cohorts": [], "outlier_count": 0, "outlier_cohort_count": 0,
@@ -10876,6 +11497,9 @@ def main() -> int:
         )
 
     source_as_of_utc = datetime.now(timezone.utc)
+    # #1901 D: backtester reference entry prices per strategy (keyed later by
+    # exact (time, action) against the post-filter bt_entry_map entries).
+    reference_entries_by_sid: dict[int, list[dict]] = {}
     cached_source_key = None
     cached_source_value = None
     source_cache_hits = 0
@@ -10928,6 +11552,7 @@ def main() -> int:
                         source_db.close()
                 cached_source_key = source_key
                 cached_source_value = (raw_frame, source_metadata, source_error)
+            reference_out: dict = {}
             if source_error:
                 entries, error = None, f"BT_DATA_DEGRADED: {source_error}"
             else:
@@ -10944,7 +11569,9 @@ def main() -> int:
                         source_is_fresh_attested=has_live_attested_fallback(
                             source_metadata
                         ),
+                        reference_out=reference_out,
                     )
+                    reference_entries_by_sid[int(sid)] = reference_out.get("entries") or []
                 except Exception as e:
                     error = str(e)[:160]
                     entries = None
@@ -11498,6 +12125,20 @@ def main() -> int:
             "\n  ℹ Daily signal-parity summary skipped — bench-only or empty "
             "non-bench roster (no fidelity-checked strategies today)."
         )
+
+    # #1901 D — fill drift / latency / coverage denominators. Observational
+    # only: read-only DB access, never changes categories, AUDIT_CAT_F_COUNT or
+    # the AUDIT_VERDICT line, and a failure here never aborts the audit.
+    run_execution_drift_section(
+        target_date=target_date,
+        strats=strats,
+        bench_strategy_ids=bench_strategy_ids,
+        copy_trade_all_records=copy_trade_all_records,
+        run_backtests=args.run_backtests,
+        bt_entry_map=bt_entry_map,
+        reference_entries_by_sid=reference_entries_by_sid,
+        source_degradation_by_strategy=source_degradation_by_strategy,
+    )
 
     # #2103 — bench and disabled-all-session rows (e.g. classifier BT>live
     # I_SUPPRESSION_DIVERGENCE on a seat that never ran) are observations,
