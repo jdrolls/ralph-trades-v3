@@ -8,12 +8,15 @@ Before the fix:
     reversed quantity into ``current_position`` (runtime +1 vs open ledger -1)
     with no quarantine.
 
-After: a broker position that contradicts the seat's ledger quantity (opposite
-sign, or larger magnitude than the booked row) is routed into the SAME
-containment the flat-first OCO path uses (``_quarantine_orphan(...,
-suppress_recovery=True)`` + the reconcile-mismatch page). Nothing is adopted or
-booked. Healthy shapes (in-sync, same-sign smaller, pending entry, shared
-account+instrument seats whose net cannot be attributed) keep their behaviour.
+After: a broker position that contradicts the seat's DURABLE open ledger
+quantity (opposite sign, or larger magnitude than the booked row) on >= 2
+consecutive observations is contained: runtime quarantine + recovery
+suppression applied synchronously, the durable gate persisted off-loop through
+the bounded, retrying ``_reassert_orphan_gate``, plus the recovery-suppressed
+and reconcile-mismatch pages. A first observation (or an unreadable ledger) is
+held: nothing adopted or booked. Healthy shapes (in-sync, same-sign <= ledger
+including a lagged snapshot after a partial exit, shared account+instrument
+seats whose net cannot be attributed) keep their behaviour.
 
 Hermetic: the real ``StrategyExecutor`` methods run against stubbed broker/DB seams.
 """
@@ -60,8 +63,11 @@ def _restore_import_stubs_after_module():
 from src.live import executor as ex_mod  # noqa: E402
 from src.live.executor import StrategyExecutor  # noqa: E402
 
+import threading  # noqa: E402
+import time  # noqa: E402
+
 ACCOUNT = "SimCT-2186"
-_REAL_SLEEP = asyncio.sleep
+SID = 2186
 
 
 class _Result:
@@ -77,14 +83,27 @@ class _Result:
 
 
 class _DB:
-    """Records every statement; models the durable seat gate columns."""
+    """Records every statement; models the open ledger and the durable seat gate.
 
-    def __init__(self, ledger_rows=()):
-        self.ledger_rows = list(ledger_rows)
+    ``latency`` is injected into every statement (a blocking ``time.sleep``, as a
+    slow Postgres would block a synchronous driver call). ``fail_gate_write``
+    makes the durable gate UPDATE raise.
+    """
+
+    def __init__(self, ledger_qty=None, latency=0.0, fail_gate_write=False):
+        self.ledger_rows = [] if ledger_qty is None else [
+            {"id": 1, "live_strategy_id": SID, "quantity": ledger_qty}
+        ]
+        self.latency = latency
+        self.fail_gate_write = fail_gate_write
         self.executions: list[tuple[str, dict]] = []
+        self.threads: set[str] = set()
+        self.bounded_calls: list[dict] = []
         self.seat = {"orphan_quarantined_at": None, "orphan_recovery_suppressed": False}
 
-    def __call__(self):
+    def __call__(self, **kwargs):
+        if kwargs:
+            self.bounded_calls.append(kwargs)
         return self
 
     def __enter__(self):
@@ -97,15 +116,25 @@ class _DB:
         sql = " ".join(str(statement).split())
         params = dict(params or {})
         self.executions.append((sql, params))
+        if "live_strategy_id = ANY(:strategy_ids)" not in sql:
+            # The pre-existing flat-seat ledger sweep is not #2186 containment work.
+            self.threads.add(threading.current_thread().name)
+        if self.latency:
+            time.sleep(self.latency)
         if "live_strategy_id = ANY(:strategy_ids)" in sql:
             return _Result(rows=[SimpleNamespace(**r) for r in self.ledger_rows
                                  if r["live_strategy_id"] in set(params["strategy_ids"])])
+        if "SELECT quantity FROM live_positions" in sql:
+            return _Result(rows=[SimpleNamespace(quantity=r["quantity"]) for r in self.ledger_rows
+                                 if r["live_strategy_id"] == params["sid"]])
         if "UPDATE live_strategies" in sql and "orphan_quarantined_at = COALESCE" in sql:
+            if self.fail_gate_write:
+                raise RuntimeError("statement timeout")
             # Monotonic gate write: never weakens an existing quarantine.
             self.seat["orphan_quarantined_at"] = self.seat["orphan_quarantined_at"] or params["ts"]
             self.seat["orphan_recovery_suppressed"] = (
                 self.seat["orphan_recovery_suppressed"]
-                or bool(params.get("recovery_suppressed", True))
+                or bool(params.get("suppressed", params.get("recovery_suppressed", True)))
             )
             return _Result(rowcount=1)
         return _Result()
@@ -113,24 +142,23 @@ class _DB:
     def gate_writes(self):
         return [s for s, _ in self.executions if "orphan_quarantined_at = COALESCE" in s]
 
-
-class _Pos(SimpleNamespace):
-    pass
+    def ledger_reads(self):
+        return [s for s, _ in self.executions if "SELECT quantity FROM live_positions" in s]
 
 
 def _pos(net, instrument="NQ DEC26", account=ACCOUNT):
-    return _Pos(instrument=instrument, net_pos=net, avg_price=20000.0, account_name=account)
+    return SimpleNamespace(instrument=instrument, net_pos=net, avg_price=20000.0, account_name=account)
 
 
 class _Trader:
+    """Serves scripted snapshots; the last one repeats."""
+
     def __init__(self, *reads):
         self.reads = [list(r) for r in reads]
         self.flattens: list = []
-        self.calls = 0
 
     async def get_positions(self, account_name=None, raise_on_degraded=False):
         assert raise_on_degraded
-        self.calls += 1
         return self.reads.pop(0) if len(self.reads) > 1 else list(self.reads[0])
 
     async def flatten_position(self, *a, **k):  # pragma: no cover - must never run
@@ -138,12 +166,12 @@ class _Trader:
         raise AssertionError("containment must never send an automatic close")
 
 
-def _strategy(sid=2186, position=-1, account=ACCOUNT, instrument="NQ.v.0", **kw):
+def _strategy(sid=SID, position=-1, account=ACCOUNT, instrument="NQ.v.0"):
     return SimpleNamespace(
         id=sid, current_position=position, broker_account_name=account,
         live_instrument_id=instrument, instrument_id=instrument,
         follower_accounts=[], orphan_quarantined_at=None,
-        orphan_recovery_suppressed=False, parameters={}, **kw,
+        orphan_recovery_suppressed=False, parameters={},
     )
 
 
@@ -179,18 +207,21 @@ def _executor(strategies, trader, db, monkeypatch):
         return None
 
     ex._update_position_prices = _no_update
+
+    async def _no_defer(*_a, **_k):
+        return False, None
+
+    ex._defer_flat_confirmation_when_market_closed = _no_defer
+    ex.md_feed = SimpleNamespace(get_bars=lambda *a, **k: __import__("pandas").DataFrame())
+    ex._compute_bracket_exit_price = lambda s, close: (close, "test")
     monkeypatch.setattr(ex_mod, "get_db", db)
-
-    async def _fast_sleep(_s):
-        return None
-
-    monkeypatch.setattr(ex_mod.asyncio, "sleep", _fast_sleep)
+    monkeypatch.setattr(ex_mod, "get_db_bounded", db)
     return ex
 
 
 async def _drain():
-    for _ in range(3):
-        await _REAL_SLEEP(0)
+    for _ in range(5):
+        await asyncio.sleep(0)
 
 
 def _assert_contained(ex, strategy, db, ledger_qty):
@@ -201,10 +232,18 @@ def _assert_contained(ex, strategy, db, ledger_qty):
     assert strategy.orphan_recovery_suppressed is True
     assert db.seat["orphan_quarantined_at"] is not None and db.seat["orphan_recovery_suppressed"] is True
     assert db.gate_writes(), "durable gate write must use the monotonic COALESCE form"
+    assert all(c.get("statement_timeout") and c.get("lock_timeout") for c in db.bounded_calls), \
+        "every containment DB call must be bounded"
+    assert "MainThread" not in db.threads, "containment DB work must run off the event loop"
     assert ex.suppressed_pages and ex.suppressed_pages[0][0] == strategy.id
     assert ex.recoveries == [], "recovery must stay suppressed"
     assert ex.closes == [], "nothing may be booked from the unresolved state"
     assert ex.ct_trader.flattens == []
+
+
+def _assert_untouched(ex, strategy, db):
+    assert strategy.orphan_quarantined_at is None and not strategy.orphan_recovery_suppressed
+    assert db.gate_writes() == [] and ex.suppressed_pages == []
 
 
 # ---------------------------------------------------------------------------
@@ -216,7 +255,7 @@ def _assert_contained(ex, strategy, db, ledger_qty):
     (-1, 1, True), (1, -1, True), (2, -3, True),   # reversal
     (1, 2, True), (-1, -3, True),                   # over-size same side
     (1, 1, False), (-2, -2, False),                 # in sync
-    (2, 1, False), (-3, -1, False),                 # same side, smaller (legacy adopt)
+    (2, 1, False), (-3, -1, False),                 # same side, smaller (partial exit / lag)
     (0, 1, False), (1, 0, False), (0, 0, False),    # handled by orphan / flat paths
 ])
 def test_contradiction_classifier(ledger, broker, expected):
@@ -229,10 +268,15 @@ def test_contradiction_classifier(ledger, broker, expected):
 
 
 @pytest.mark.asyncio
-async def test_reconcile_reversal_is_quarantined_not_adopted(monkeypatch):
+async def test_reconcile_reversal_is_held_then_quarantined_not_adopted(monkeypatch):
     s = _strategy(position=-1)
-    db = _DB()
+    db = _DB(ledger_qty=-1)
     ex = _executor([s], _Trader([_pos(+1)]), db, monkeypatch)
+    await ex._reconcile_positions()
+    await _drain()
+    # First observation: held (not adopted), not yet contained.
+    assert s.current_position == -1 and ex.saved == []
+    _assert_untouched(ex, s, db)
     await ex._reconcile_positions()
     await _drain()
     _assert_contained(ex, s, db, -1)
@@ -240,13 +284,57 @@ async def test_reconcile_reversal_is_quarantined_not_adopted(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_reconcile_oversize_same_sign_is_quarantined_not_adopted(monkeypatch):
+async def test_reconcile_oversize_same_sign_vs_durable_ledger_is_quarantined(monkeypatch):
     s = _strategy(position=1)
-    db = _DB()
+    db = _DB(ledger_qty=1)
     ex = _executor([s], _Trader([_pos(+2)]), db, monkeypatch)
-    await ex._reconcile_positions()
-    await _drain()
+    for _ in range(2):
+        await ex._reconcile_positions()
+        await _drain()
     _assert_contained(ex, s, db, 1)
+
+
+@pytest.mark.asyncio
+async def test_sol_repro_runtime_reduced_below_ledger_then_lagged_snapshot_is_not_a_contradiction(monkeypatch):
+    """Sol r1 HIGH-1: durable ledger=2, a reconcile already reduced runtime to 1
+    (partial exit), then a LAGGED broker snapshot still shows 2. Against the
+    durable ledger this is same-side and <= ledger: never quarantined, on any
+    number of observations (merge-base behaviour: adopt the broker size)."""
+    s = _strategy(position=1)
+    db = _DB(ledger_qty=2)
+    ex = _executor([s], _Trader([_pos(+2)]), db, monkeypatch)
+    for _ in range(3):
+        await ex._reconcile_positions()
+        await _drain()
+    _assert_untouched(ex, s, db)
+    assert s.current_position == 2 and (s.id, 2) in ex.saved
+
+
+@pytest.mark.asyncio
+async def test_sol_repro_on_the_fill_poll_is_not_a_contradiction(monkeypatch):
+    s = _strategy(position=1)
+    db = _DB(ledger_qty=2)
+    ex = _executor([s], _Trader([_pos(+2)]), db, monkeypatch)
+    for _ in range(3):
+        await ex._check_fills_crosstrade()
+        await _drain()
+    _assert_untouched(ex, s, db)
+    assert ex.closes == [] and s.current_position == 1
+
+
+@pytest.mark.asyncio
+async def test_single_lagged_contradictory_snapshot_never_quarantines(monkeypatch):
+    """Debounce: a contradiction must persist across >= 2 CONSECUTIVE
+    observations. One stray snapshot between consistent ones is held (nothing
+    adopted or booked) and then forgotten."""
+    s = _strategy(position=-1)
+    db = _DB(ledger_qty=-1)
+    ex = _executor([s], _Trader([_pos(+1)], [_pos(-1)], [_pos(+1)], [_pos(-1)]), db, monkeypatch)
+    for _ in range(4):
+        await ex._check_fills_crosstrade()
+        await _drain()
+    _assert_untouched(ex, s, db)
+    assert s.current_position == -1 and ex.closes == []
 
 
 @pytest.mark.asyncio
@@ -254,82 +342,105 @@ async def test_reconcile_ledger_restored_flat_seat_reversal_is_contained(monkeyp
     """Runtime flat but an open ledger row (-1) exists: the restore path makes
     db_pos=-1, and a reversed broker +1 must still be contained."""
     s = _strategy(position=0)
-    db = _DB(ledger_rows=[{"id": 1, "live_strategy_id": s.id, "quantity": -1}])
+    db = _DB(ledger_qty=-1)
     ex = _executor([s], _Trader([_pos(+1)]), db, monkeypatch)
-    await ex._reconcile_positions()
-    await _drain()
+    for _ in range(2):
+        await ex._reconcile_positions()
+        await _drain()
     _assert_contained(ex, s, db, -1)
 
 
 @pytest.mark.asyncio
-async def test_reconcile_flat_retracted_reversal_is_contained(monkeypatch):
-    """First read flat, confirm read shows the reversal: still not adopted."""
+async def test_reconcile_flat_retracted_reversal_is_never_adopted(monkeypatch):
+    """First read flat, confirm read shows the reversal: held, then contained."""
     s = _strategy(position=-1)
-    db = _DB()
+    db = _DB(ledger_qty=-1)
     ex = _executor([s], _Trader([], [_pos(+1)]), db, monkeypatch)
     await ex._reconcile_positions()
     await _drain()
+    assert s.current_position == -1 and ex.saved == []
+    await ex._reconcile_positions()
+    await _drain()
     _assert_contained(ex, s, db, -1)
 
 
 @pytest.mark.asyncio
-async def test_reconcile_in_sync_is_untouched(monkeypatch):
+async def test_reconcile_in_sync_is_untouched_and_reads_no_ledger(monkeypatch):
     s = _strategy(position=-1)
-    db = _DB()
+    db = _DB(ledger_qty=-1)
     ex = _executor([s], _Trader([_pos(-1)]), db, monkeypatch)
     await ex._reconcile_positions()
     await _drain()
-    assert s.current_position == -1 and s.orphan_quarantined_at is None
-    assert db.gate_writes() == [] and ex.pages == [] and ex.saved == []
+    assert s.current_position == -1
+    _assert_untouched(ex, s, db)
+    assert ex.pages == [] and ex.saved == [] and db.ledger_reads() == []
 
 
 @pytest.mark.asyncio
 async def test_reconcile_same_sign_smaller_keeps_legacy_adoption(monkeypatch):
-    """A same-side broker position SMALLER than the ledger (e.g. a partial
-    bracket exit) is not a #2186 contradiction: legacy behaviour is unchanged."""
+    """A same-side broker position SMALLER than the ledger (a partial bracket
+    exit) is not a #2186 contradiction: legacy behaviour is unchanged."""
     s = _strategy(position=2)
-    db = _DB()
+    db = _DB(ledger_qty=2)
     ex = _executor([s], _Trader([_pos(+1)]), db, monkeypatch)
     await ex._reconcile_positions()
     await _drain()
     assert s.current_position == 1 and (s.id, 1) in ex.saved
-    assert s.orphan_quarantined_at is None and db.gate_writes() == []
+    _assert_untouched(ex, s, db)
 
 
 @pytest.mark.asyncio
 async def test_reconcile_shared_account_instrument_seats_are_not_attributed(monkeypatch):
     """Two seats on the same account+instrument: the broker net is a SUM, so a
-    per-seat contradiction cannot be attributed. No quarantine from #2186;
-    the pre-existing behaviour for that (#708/#906-guarded) shape is unchanged."""
+    per-seat contradiction cannot be attributed. No #2186 quarantine."""
     a = _strategy(sid=1, position=1)
     b = _strategy(sid=2, position=-2)
-    db = _DB()
+    db = _DB(ledger_qty=1)
     ex = _executor([a, b], _Trader([_pos(-1)]), db, monkeypatch)
-    await ex._reconcile_positions()
-    await _drain()
+    for _ in range(2):
+        await ex._reconcile_positions()
+        await _drain()
     assert a.orphan_quarantined_at is None and b.orphan_quarantined_at is None
     assert db.gate_writes() == []
+
+
+@pytest.mark.asyncio
+async def test_ledger_read_failure_holds_without_adopting_or_quarantining(monkeypatch):
+    s = _strategy(position=-1)
+    db = _DB(ledger_qty=-1)
+    ex = _executor([s], _Trader([_pos(+1)]), db, monkeypatch)
+
+    def _boom(_sid):
+        return "error", None
+
+    ex._read_open_ledger_quantity_bounded = _boom
+    for _ in range(3):
+        await ex._reconcile_positions()
+        await _drain()
+    assert s.current_position == -1 and ex.saved == []
+    _assert_untouched(ex, s, db)
 
 
 @pytest.mark.asyncio
 async def test_restart_hydration_keeps_quarantine_and_never_adopts(monkeypatch):
     """Containment persisted the gate (not the broker quantity). A restarted
     executor hydrates the quarantined seat at its ledger quantity; the next
-    reconcile still refuses adoption and does not start auto-recovery."""
+    reconciles still refuse adoption and do not start auto-recovery."""
     s = _strategy(position=-1)
-    db = _DB()
+    db = _DB(ledger_qty=-1)
     ex = _executor([s], _Trader([_pos(+1)]), db, monkeypatch)
-    await ex._reconcile_positions()
-    await _drain()
+    for _ in range(2):
+        await ex._reconcile_positions()
+        await _drain()
     assert db.seat["orphan_quarantined_at"] is not None and ex.saved == []
 
-    # Restart: the in-memory object is rebuilt from durable state only.
     hydrated = _strategy(position=-1)          # current_position was never overwritten
     hydrated.orphan_quarantined_at = db.seat["orphan_quarantined_at"]
     hydrated.orphan_recovery_suppressed = db.seat["orphan_recovery_suppressed"]
     ex2 = _executor([hydrated], _Trader([_pos(+1)]), db, monkeypatch)
-    await ex2._reconcile_positions()
-    await _drain()
+    for _ in range(2):
+        await ex2._reconcile_positions()
+        await _drain()
     assert hydrated.current_position == -1 and ex2.saved == []
     assert hydrated.orphan_quarantined_at == db.seat["orphan_quarantined_at"]
     assert hydrated.orphan_recovery_suppressed is True
@@ -344,10 +455,11 @@ async def test_restart_hydration_keeps_quarantine_and_never_adopts(monkeypatch):
 @pytest.mark.asyncio
 async def test_check_fills_reversal_is_not_still_open_and_is_contained(monkeypatch):
     s = _strategy(position=-1)
-    db = _DB()
+    db = _DB(ledger_qty=-1)
     ex = _executor([s], _Trader([_pos(+1)]), db, monkeypatch)
-    await ex._check_fills_crosstrade()
-    await _drain()
+    for _ in range(2):
+        await ex._check_fills_crosstrade()
+        await _drain()
     _assert_contained(ex, s, db, -1)
     assert [p[:4] for p in ex.pages] == [(s.id, "NQ.v.0", -1, 1)]
     # The 5 s poll must not re-page every tick (shared 300 s mismatch dedup).
@@ -357,21 +469,107 @@ async def test_check_fills_reversal_is_not_still_open_and_is_contained(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_already_contained_seat_issues_no_repeated_reads_or_writes(monkeypatch):
+    s = _strategy(position=-1)
+    db = _DB(ledger_qty=-1)
+    ex = _executor([s], _Trader([_pos(+1)]), db, monkeypatch)
+    for _ in range(2):
+        await ex._check_fills_crosstrade()
+        await _drain()
+    _assert_contained(ex, s, db, -1)
+    writes, reads, statements = len(db.gate_writes()), len(db.ledger_reads()), len(db.executions)
+    for _ in range(5):
+        await ex._check_fills_crosstrade()
+        await _drain()
+    await ex._reconcile_positions()
+    await _drain()
+    assert len(db.gate_writes()) == writes, "no repeated suppression write on a contained seat"
+    assert len(db.ledger_reads()) == reads
+    assert len(ex.suppressed_pages) == 1
+
+
+@pytest.mark.asyncio
 async def test_check_fills_oversize_same_sign_is_contained(monkeypatch):
     s = _strategy(position=1)
-    db = _DB()
+    db = _DB(ledger_qty=1)
     ex = _executor([s], _Trader([_pos(+2)]), db, monkeypatch)
-    await ex._check_fills_crosstrade()
-    await _drain()
+    for _ in range(2):
+        await ex._check_fills_crosstrade()
+        await _drain()
     _assert_contained(ex, s, db, 1)
 
 
 @pytest.mark.asyncio
 async def test_check_fills_healthy_open_position_is_untouched(monkeypatch):
     s = _strategy(position=-1)
-    db = _DB()
+    db = _DB(ledger_qty=-1)
     ex = _executor([s], _Trader([_pos(-1)]), db, monkeypatch)
-    await ex._check_fills_crosstrade()
+    for _ in range(3):
+        await ex._check_fills_crosstrade()
+        await _drain()
+    assert s.current_position == -1
+    _assert_untouched(ex, s, db)
+    assert ex.pages == [] and ex.closes == [] and db.executions == []
+
+
+# ---------------------------------------------------------------------------
+# Sol r1 HIGH-2: the event loop is never blocked by containment DB work
+# ---------------------------------------------------------------------------
+
+
+async def _max_loop_stall(coro_factory, period=0.005):
+    stalls: list[float] = []
+    done = asyncio.Event()
+
+    async def _ticker():
+        last = time.perf_counter()
+        while not done.is_set():
+            await asyncio.sleep(period)
+            now = time.perf_counter()
+            stalls.append(now - last - period)
+            last = now
+
+    ticker = asyncio.create_task(_ticker())
+    try:
+        await coro_factory()
+    finally:
+        done.set()
+        await ticker
+    return max(stalls) if stalls else 0.0
+
+
+@pytest.mark.asyncio
+async def test_300ms_db_latency_does_not_block_the_event_loop(monkeypatch):
+    s = _strategy(position=-1)
+    db = _DB(ledger_qty=-1, latency=0.3)
+    ex = _executor([s], _Trader([_pos(+1)]), db, monkeypatch)
+
+    async def _two_polls():
+        for _ in range(2):
+            await ex._check_fills_crosstrade()
+
+    stall = await _max_loop_stall(_two_polls)
     await _drain()
-    assert s.current_position == -1 and s.orphan_quarantined_at is None
-    assert db.gate_writes() == [] and ex.pages == [] and ex.closes == []
+    _assert_contained(ex, s, db, -1)
+    assert db.ledger_reads() and db.gate_writes()
+    assert stall < 0.1, f"event loop stalled {stall:.3f}s behind containment DB work"
+
+
+@pytest.mark.asyncio
+async def test_persist_failure_keeps_runtime_containment_and_queues_retry(monkeypatch):
+    s = _strategy(position=-1)
+    db = _DB(ledger_qty=-1, fail_gate_write=True)
+    ex = _executor([s], _Trader([_pos(+1)]), db, monkeypatch)
+    for _ in range(2):
+        await ex._check_fills_crosstrade()
+        await _drain()
+    # Runtime containment stands: no entry can be dispatched for the seat.
+    assert s.orphan_quarantined_at is not None and s.orphan_recovery_suppressed is True
+    assert s.current_position == -1 and ex.closes == [] and ex.recoveries == []
+    assert db.seat["orphan_quarantined_at"] is None
+    assert s.id in getattr(ex, "_orphan_gate_repersist", {}), "durable gate queued for retry"
+    # The existing sweep retry persists it once the DB recovers.
+    db.fail_gate_write = False
+    await ex._retry_orphan_gate_repersists()
+    assert db.seat["orphan_quarantined_at"] is not None and db.seat["orphan_recovery_suppressed"] is True
+    assert s.id not in getattr(ex, "_orphan_gate_repersist", {})
