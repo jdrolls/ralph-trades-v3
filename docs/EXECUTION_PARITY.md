@@ -313,22 +313,23 @@ Sol review probes replayed against a copy of the repo:
 - round 1: October added to the gold month table; `no_new_entries_minutes` 5→30; a walrus in a `_send_order_now` log argument; the order-format default flipped;
 - round 2: `_transient_retry_price_guard_ok` changed from SL/2 to SL×2; `quantity / 0` in a `_send_order_now` log argument; a property read in a log argument;
 - round 3: `_sl_reject_emergency_flatten` returning immediately; the faithful bypass flipped to `if False:`; the DLL condition removed from `RiskManager.can_trade`;
-- round 4: `CrossTradeClient.get_positions` returning `[]`; `_strict_read_rows` returning `[]`; `orderQty=99` injected in `TradovateClient.post`; `_record_order` returning `None`. Plus an unmapped or waived helper change caught by the backstop alone.
+- round 4: `CrossTradeClient.get_positions` returning `[]`; `_strict_read_rows` returning `[]`; `orderQty=99` injected in `TradovateClient.post`; `_record_order` returning `None`. Plus an unmapped or waived helper change caught by the backstop alone;
+- round 5: `Settings.ralph_live_backtest_faithful` annotation changed from `bool` to `str`. Under that annotation the input `"false"` is truthy, so faithful mode would turn on.
 
 ### Normalization
 
-Before hashing, the guard:
+The guard drops only:
 
-- drops comments and whitespace (the source is parsed with `ast`);
-- drops docstrings and type annotations;
-- hashes only the `default` of a pydantic `Field(...)`, so description edits are cosmetic.
+- comments and whitespace (the source is parsed with `ast`);
+- the docstring of a module, class or function (the first string statement of its body). A bare string anywhere else is kept.
 
 **Everything else is hashed as written:**
 
+- **Annotations,** on parameters, return types, and annotated assignments and fields. They are runtime-significant: pydantic coerces settings by them. A constant, class default or settings symbol is hashed as its **whole statement**: target, annotation, value and every `Field(...)` argument, including the description.
 - **Logging calls.** Their arguments can run code: a property, `__getitem__`, or an operator that raises (`quantity / 0`). Purity cannot be proven soundly, so a reworded log message trips the guard.
 - **String literals, including embedded SQL.** Normalizing inside a literal can make distinct values collide (`'a b'` and `'a  b'`). SQL comment and whitespace edits therefore trip the guard.
 
-Both kinds of edit need `record --acknowledge-nonsemantic "<reason>"`.
+An edit to any of these, even a pure wording change, needs a bump or `record --acknowledge-nonsemantic "<reason>"`.
 
 The hash is serialized version-stably, so it does not differ between Python 3.11 and 3.13.
 
