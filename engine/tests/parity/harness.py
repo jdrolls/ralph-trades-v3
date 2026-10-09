@@ -524,12 +524,24 @@ class FakeDB:
             return SimpleNamespace(fetchone=lambda: (self.store.realized_today,))
         if sql.startswith("SET LOCAL statement_timeout"):
             return SimpleNamespace(rowcount=0)
-        if "MAX(closed_at) AS last_closed_at" in sql:
-            if self.store.hydration_error is not None:
-                raise self.store.hydration_error
+        if "SELECT DISTINCT ON (live_strategy_id)" in sql and "FROM live_positions" in sql:
+            st = self.store
+            if st.hydration_delay_s:
+                _time_mod.sleep(st.hydration_delay_s)
+            if st.hydration_error is not None:
+                raise st.hydration_error
             rows = []
-            if self.store.last_closed_at is not None and self.store.last_closed_at >= params["since"]:
-                rows = [_Row(live_strategy_id=self.store.seat_id, last_closed_at=self.store.last_closed_at)]
+            if st.last_closed_at is not None and st.last_closed_at >= params["since"]:
+                rows = [_Row(live_strategy_id=st.seat_id, quantity=st.last_position_qty,
+                             opened_at=st.last_opened_at, closed_at=st.last_closed_at)]
+            return SimpleNamespace(fetchall=lambda: rows)
+        if "FROM nt_executions" in sql:
+            st = self.store
+            rows = []
+            if (st.last_exit_fill_at is not None and params["start_t"] <= st.last_exit_fill_at <= params["end_t"]
+                    and params["side"] == ("Short" if st.last_position_qty > 0 else "Long")):
+                rows = [_Row(price=st.last_exit_fill_price, quantity=abs(st.last_position_qty),
+                             nt_time=st.last_exit_fill_at, instrument=params["instr_like"].rstrip("%") + " 12-26")]
             return SimpleNamespace(fetchall=lambda: rows)
         if sql.startswith("UPDATE live_strategies SET daily_pnl"):
             return SimpleNamespace(rowcount=1)
@@ -557,8 +569,14 @@ class SeatStore:
     last_signal_time: Optional[datetime] = None
     last_trade_date: Optional[date] = None
     realized_today: float = 0.0
-    last_closed_at: Optional[datetime] = None      # live_positions MAX(closed_at)
+    # Latest closed live_positions row + its closing nt_executions fill (#2173).
+    last_closed_at: Optional[datetime] = None      # booking instant (never the exit time)
+    last_opened_at: Optional[datetime] = None
+    last_position_qty: int = 0
+    last_exit_fill_at: Optional[datetime] = None   # NT execution time of the exit fill
+    last_exit_fill_price: float = 0.0
     hydration_error: Optional[Exception] = None    # adverse: ledger read fails
+    hydration_delay_s: float = 0.0                 # adverse: slow ledger read
 
     def row(self) -> _Row:
         cfg = instrument_config(self.instrument_id.split(".")[0])
@@ -673,6 +691,12 @@ def build_executor(monkeypatch, *, store: SeatStore, feed: FakeFeed, broker: Fak
     ex._notify_exit_attribution_collision = _noop_async
     # #1901 part C frozen-contract persistence is an append-only DB write; not under test.
     ex._schedule_execution_contract_recording = lambda: None
+
+    @contextlib.contextmanager
+    def _ledger_session():
+        yield FakeDB(store)
+
+    ex._last_exit_session_factory = _ledger_session
     return ex
 
 
@@ -923,10 +947,19 @@ class LiveReplay:
         else:
             pnl = (fill["price"] - self._open.entry_price) * fill["side"] * fill["qty"] * s.point_value
             s.current_position = 0
-            # _close_position's in-memory transition (#2173): booking instant.
-            booked = self.clock.aware().replace(tzinfo=None)
-            s._last_exit_at = booked
-            self.store.last_closed_at = booked
+            # _close_position's in-memory transition (#2173): the exit-bar guard
+            # is keyed on the ATTESTED exit fill time. Bracket (TP/SL) exits are
+            # attested by their nt_executions fill (modeled mid-bar); verified
+            # session / overlap flattens carry no attested time → unarmed.
+            booked = self.clock.aware().replace(tzinfo=None) + pd.Timedelta(seconds=59)
+            fill_at = (label + pd.Timedelta(seconds=30)).to_pydatetime()
+            attested = fill["reason"] in ("SL", "TP")
+            s._last_exit_at = fill_at if attested else None
+            self.store.last_closed_at = booked.to_pydatetime()
+            self.store.last_opened_at = self._open.entry_bar.to_pydatetime()
+            self.store.last_position_qty = (1 if self._open.side == "Long" else -1) * int(self._open.quantity or 1)
+            self.store.last_exit_fill_at = fill_at if attested else None
+            self.store.last_exit_fill_price = float(fill["price"])
             s.daily_pnl += pnl
             s.total_pnl += pnl
             if fill["reason"] == "FLATTEN":

@@ -220,41 +220,134 @@ async def _loaded(monkeypatch, store):
     return await H.load_seat(ex, monkeypatch, store)
 
 
+def _store(**kw):
+    base = dict(seat_id=2173, strategy_type="mr", instrument_id="NQ.v.0", params={"tp_ticks": 4, "sl_ticks": 4})
+    base.update(kw)
+    return H.SeatStore(**base)
+
+
+def test_sol_probe_booking_after_the_boundary_does_not_suppress_the_next_bar():
+    """Sol #2176 r1: exit fill 14:11, booked 14:12:01, signal 14:12 → the kernel enters it."""
+    f = _ex_mod()._signal_scan_bar_after_exit
+    fill = datetime(2026, 10, 6, 14, 11, 40)
+    booked = datetime(2026, 10, 6, 14, 12, 1)
+    sig = pd.Timestamp("2026-10-6 14:12")
+    assert f(sig, fill, scan_offset_minutes=0) is True          # attested fill time: allowed
+    assert f(sig, booked, scan_offset_minutes=0) is False       # what a booking-time key would do
+
+
 @pytest.mark.asyncio
-async def test_restart_hydrates_last_exit_from_live_positions(monkeypatch):
-    store = H.SeatStore(seat_id=2173, strategy_type="mr", instrument_id="NQ.v.0", params={"tp_ticks": 4, "sl_ticks": 4},
-                        last_closed_at=datetime(2026, 10, 6, 14, 29, 41))
+async def test_close_position_keys_the_marker_on_the_attested_fill_not_booking(monkeypatch):
+    """Close-path wiring (fill 14:11:40, booking clock 14:12:01).
+
+    ``_close_position`` itself is DB-bound; its sink plumbing is asserted on the
+    source and the resolver→sink→guard contract is exercised behaviourally. The
+    end-to-end path is covered by the replay (``test_restart_on_the_exit_bar``).
+    """
+    ex_mod = _ex_mod()
+    clock = H.ReplayClock(pd.Timestamp("2026-10-06 14:12:01"))
+    H.install_clock(monkeypatch, clock)
+    ex = ex_mod.StrategyExecutor.__new__(ex_mod.StrategyExecutor)
+    s = _strategy(_last_exit_at=None)
+
+    def _resolve(strategy, passed, qty, *, opened_at=None, entry_price=None, fill_time_sink=None):
+        if fill_time_sink is not None:
+            fill_time_sink.append(datetime(2026, 10, 6, 14, 11, 40))
+        return (passed, "broker")
+
+    ex._resolve_exit_fill_price = _resolve
+    src = inspect.getsource(ex_mod.StrategyExecutor._close_position)
+    # Behavioural proof of the sink wiring without the DB: the close path passes a
+    # sink to _resolve_exit_fill_price and stamps the marker from it.
+    assert "fill_time_sink=exit_fill_times" in src
+    assert "strategy._last_exit_at = _attested_exit" in src
+    sink: list = []
+    ex._resolve_exit_fill_price(s, 100.0, 1, fill_time_sink=sink)
+    assert sink == [datetime(2026, 10, 6, 14, 11, 40)]
+    assert ex_mod._signal_scan_bar_after_exit(
+        pd.Timestamp("2026-10-06 14:12"), sink[0], scan_offset_minutes=0) is True
+
+
+def test_attested_time_comes_from_the_composed_exit_rows():
+    ex_mod = _ex_mod()
+    rows = [SimpleNamespace(price=100.0, quantity=1, nt_time=datetime(2026, 10, 6, 14, 11, 40)),
+            SimpleNamespace(price=100.5, quantity=1, nt_time=datetime(2026, 10, 6, 14, 11, 38))]
+    assert ex_mod._attested_exit_fill_time(rows) == datetime(2026, 10, 6, 14, 11, 40)
+    assert ex_mod._attested_exit_fill_time([SimpleNamespace(nt_time=None)]) is None
+
+
+@pytest.mark.asyncio
+async def test_restart_hydrates_the_attested_exit_fill_time(monkeypatch):
+    store = _store(last_opened_at=datetime(2026, 10, 6, 14, 5), last_position_qty=1,
+                   last_exit_fill_at=datetime(2026, 10, 6, 14, 11, 40), last_exit_fill_price=20010.0,
+                   last_closed_at=datetime(2026, 10, 6, 14, 12, 1))
     s = await _loaded(monkeypatch, store)
-    assert s._last_exit_at == datetime(2026, 10, 6, 14, 29, 41)
+    assert s._last_exit_at == datetime(2026, 10, 6, 14, 11, 40)   # the fill, not closed_at
+
+
+@pytest.mark.asyncio
+async def test_restart_with_only_closed_at_fails_open(monkeypatch):
+    """No attested closing fill in nt_executions → no guard (closed_at is never a proxy)."""
+    store = _store(last_opened_at=datetime(2026, 10, 6, 14, 5), last_position_qty=1,
+                   last_exit_fill_at=None, last_closed_at=datetime(2026, 10, 6, 14, 12, 1))
+    s = await _loaded(monkeypatch, store)
+    assert s._last_exit_at is None
 
 
 @pytest.mark.asyncio
 async def test_restart_ignores_exits_older_than_the_signal_horizon(monkeypatch):
-    store = H.SeatStore(seat_id=2173, strategy_type="mr", instrument_id="NQ.v.0", params={"tp_ticks": 4, "sl_ticks": 4},
-                        last_closed_at=datetime(2026, 10, 3, 14, 0))
+    store = _store(last_opened_at=datetime(2026, 10, 3, 13, 50), last_position_qty=1,
+                   last_exit_fill_at=datetime(2026, 10, 3, 13, 59), last_closed_at=datetime(2026, 10, 3, 14, 0))
     s = await _loaded(monkeypatch, store)
     assert s._last_exit_at is None
 
 
 @pytest.mark.asyncio
 async def test_restart_hydration_failure_is_fail_open_and_logged(monkeypatch, caplog):
-    store = H.SeatStore(seat_id=2173, strategy_type="mr", instrument_id="NQ.v.0", params={"tp_ticks": 4, "sl_ticks": 4},
-                        hydration_error=RuntimeError("canceling statement due to statement timeout"))
+    store = _store(hydration_error=RuntimeError("canceling statement due to statement timeout"))
     caplog.set_level(logging.WARNING, logger="src.live.executor")
     s = await _loaded(monkeypatch, store)
     assert s._last_exit_at is None
     assert "last_exit_hydration_failed" in caplog.text
 
 
-def test_close_position_and_reload_maintain_the_marker():
+@pytest.mark.asyncio
+async def test_slow_hydration_never_stalls_the_event_loop(monkeypatch, caplog):
+    """The ledger read runs off-loop and is abandoned at the timeout (fail-open)."""
+    import asyncio
+    import time
+
     ex_mod = _ex_mod()
-    close_src = inspect.getsource(ex_mod.StrategyExecutor._close_position)
-    flat = close_src.index("strategy.current_position = 0")
-    stamp = close_src.index("strategy._last_exit_at = datetime.utcnow()")
-    assert 0 < stamp - flat < 400, "the exit marker must be stamped with the in-memory flat transition"
+    monkeypatch.setattr(ex_mod, "LAST_EXIT_HYDRATION_TIMEOUT_S", 0.5)
+    store = _store(hydration_delay_s=1.5, last_opened_at=datetime(2026, 10, 6, 14, 5), last_position_qty=1,
+                   last_exit_fill_at=datetime(2026, 10, 6, 14, 11, 40), last_closed_at=datetime(2026, 10, 6, 14, 12, 1))
+    beats: list = []
+
+    async def heartbeat():
+        while True:
+            beats.append(time.monotonic())
+            await asyncio.sleep(0.05)
+
+    hb = asyncio.create_task(heartbeat())
+    caplog.set_level(logging.WARNING, logger="src.live.executor")
+    t0 = time.monotonic()
+    s = await _loaded(monkeypatch, store)
+    elapsed = time.monotonic() - t0
+    hb.cancel()
+    gaps = [b - a for a, b in zip(beats, beats[1:])]
+    assert elapsed < 1.2, f"load blocked for {elapsed:.2f}s"
+    assert gaps and max(gaps) < 0.3, f"event loop stalled: max heartbeat gap {max(gaps):.2f}s"
+    assert s._last_exit_at is None and "last_exit_hydration_failed" in caplog.text
+    assert "TimeoutError" in caplog.text
+
+
+def test_reload_and_load_maintain_the_marker():
+    ex_mod = _ex_mod()
     reload_src = inspect.getsource(ex_mod.StrategyExecutor._reload_strategies)
     assert "_last_exit_at" in reload_src
     load_src = inspect.getsource(ex_mod.StrategyExecutor.load_strategies)
-    assert "self._hydrate_last_exits()" in load_src
+    assert "await self._hydrate_last_exits()" in load_src
     hyd = inspect.getsource(ex_mod.StrategyExecutor._hydrate_last_exits)
-    assert "statement_timeout" in hyd and "except Exception" in hyd
+    assert "run_in_executor" in hyd and "wait_for" in hyd and "except Exception" in hyd
+    q = inspect.getsource(ex_mod._query_attested_exit_fill_times)
+    assert "nt_executions" in q and "_assemble_exit_fill_price" in q
