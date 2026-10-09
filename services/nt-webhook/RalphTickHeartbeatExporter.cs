@@ -31,9 +31,11 @@
 //   can even blind it (#577). The NT tick CLOCK is the signal a corrupted booking
 //   cannot mask.
 //
-// OBSERVE-ONLY: this addon only EXPORTS liveness. The executor decides staleness
-//   (NT tick old while IBKR live) and fires an observe-only alarm; nothing here or
-//   in the first executor cut gates/disables a trade.
+// BOUNDED SELF-HEAL: this addon exports liveness and, when an IBKR connection
+//   remains green while only a subset of active-front subscriptions goes silent,
+//   can perform one bounded corrective reconnect. It is IBKR-only, rate-limited,
+//   evaluates and recovers only on NT's main thread, and has the RALPH_NT_FEED_SELF_HEAL kill switch
+//   (0, false, off, or no).
 //
 // DEPLOY NOTES:
 //   - The token is read only from the Windows User environment at startup. Do not
@@ -69,14 +71,39 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ── Configuration ──────────────────────────────────────────────────────
         // Bump ADDON_VERSION on every recompile so the deploy step can visually
         // confirm the new DLL loaded (look for the version string in NT Output).
-        private const string ADDON_VERSION = "v2026-09-30-issue1977-runtime-receipt";
+        private const string ADDON_VERSION = "v2026-10-08-issue2115-feed-self-heal-r6";
         private const string AUTH_TOKEN_ENV = "RALPH_NT_WEBHOOK_TOKEN";
+        private const bool FEED_SELF_HEAL_ENABLED = true;
+        private const string FEED_SELF_HEAL_ENV = "RALPH_NT_FEED_SELF_HEAL";
         private const string HEARTBEAT_PRIMARY  = "http://ralph-live:8900/tick_heartbeat";
         private const string HEARTBEAT_FALLBACK = "http://100.92.182.40:8900/tick_heartbeat";
         // ───────────────────────────────────────────────────────────────────────
 
         // Heartbeat push cadence — POST every tracked instrument's latest tick time.
         private static readonly TimeSpan HEARTBEAT_INTERVAL = TimeSpan.FromSeconds(15);
+
+        // Self-heal only when one active front contract is quiet while a peer on
+        // the same otherwise-green connection is still updating. This avoids
+        // reconnecting a market that is collectively closed or halted.
+        private static readonly TimeSpan DEAD_FEED_THRESHOLD = TimeSpan.FromMinutes(10);
+        private static readonly TimeSpan FRESH_PEER_MAX_AGE = TimeSpan.FromMinutes(2);
+        private static readonly TimeSpan FEED_SELF_HEAL_DISCONNECT_TIMEOUT = TimeSpan.FromSeconds(120);
+        private static readonly TimeSpan FEED_SELF_HEAL_CONNECT_TIMEOUT = TimeSpan.FromSeconds(90);
+        private static readonly TimeSpan FEED_SELF_HEAL_INEFFECTIVE_CHECK_DELAY = TimeSpan.FromMinutes(5);
+        // Every non-terminal phase is bounded by elapsed real time, measured on a
+        // monotonic clock so a wall-clock step cannot stall a deadline (#2115 r5).
+        // CONNECTING consumes one attempt per FEED_SELF_HEAL_CONNECT_TIMEOUT even
+        // while a matching connection is still Connecting (or Connected without
+        // price), so it reaches STUCK after at most MAX_CONNECT_ATTEMPTS timeouts.
+        // MAX_DURATION is an independent backstop over the whole recovery:
+        // 120s disconnect + 4 x 90s connect + 300s verify = 780s < 900s.
+        private const int FEED_SELF_HEAL_MAX_CONNECT_ATTEMPTS = 4;
+        private static readonly TimeSpan FEED_SELF_HEAL_MAX_DURATION = TimeSpan.FromMinutes(15);
+        private static readonly Stopwatch FEED_SELF_HEAL_CLOCK = Stopwatch.StartNew();
+        private const int FEED_SELF_HEAL_REQUIRED_EVALUATIONS = 2;
+        private const int FEED_SELF_HEAL_MAX_RECONNECTS_PER_UTC_DAY = 2;
+        private static readonly HashSet<string> FEED_SELF_HEAL_PROVIDERS =
+            new HashSet<string>(new string[] { "IBKR" }, StringComparer.OrdinalIgnoreCase);
 
         // Restart-safe early-subscribe list of instrument FullNames. This preserves
         // liveness coverage after a clean NT restart, before a new order event can
@@ -109,6 +136,11 @@ namespace NinjaTrader.NinjaScript.AddOns
         private class TickState
         {
             public DateTime LastTickUtc;   // the Last tick's OWN feed time (frozen-feed signal)
+            // Local wall-clock arrival time for any Last/Bid/Ask event. This is
+            // intentionally independent of LastTickUtc: self-heal detects a
+            // missing subscription, while heartbeat liveness also detects a
+            // replayed stale feed timestamp.
+            public DateTime LastMarketDataArrivalUtc;
             public long CountSinceHeartbeat;
 
             // Quote evidence is deliberately independent from Last. Thin contracts
@@ -140,6 +172,81 @@ namespace NinjaTrader.NinjaScript.AddOns
         // count a request the server committed); LastTickUtc remains monotonic and
         // is retained independently in TickState (#1977).
         private int _heartbeatBatchInFlight;
+        private int _feedSelfHealEvaluationInFlight;
+        private bool _feedSelfHealEnabled;
+        private volatile bool _isTerminating;
+
+        private class FeedInstrumentSnapshot
+        {
+            public string FullName;
+            public Instrument Instrument;
+            public DateTime LastMarketDataArrivalUtc;
+        }
+
+        private class FeedConnectionEvidence
+        {
+            public Connection Connection;
+            public string Provider;
+            public readonly List<FeedInstrumentSnapshot> ActiveFrontInstruments =
+                new List<FeedInstrumentSnapshot>();
+        }
+
+        private enum FeedSelfHealPhase
+        {
+            Idle,
+            Disconnecting,
+            Connecting,
+            Verifying,
+            Stuck,
+        }
+
+        private enum FeedSelfHealAction
+        {
+            None,
+            Disconnect,
+            Connect,
+            ResultOk,
+            DisconnectUnobservedCritical,
+            ReconnectFailedCritical,
+            IneffectiveCritical,
+            Recovered,
+            AbortedTerminating,
+            ConnectAttemptTimedOut,
+            ConnectSuppressedMatchingActive,
+            HealDeadlineCritical,
+        }
+
+        private class FeedSelfHealTransition
+        {
+            public FeedSelfHealPhase NextPhase;
+            public FeedSelfHealAction Action;
+            public int NextAttempts;
+        }
+
+        // All recovery state is global: only IBKR is eligible, and connection-name
+        // keys can change as NT replaces a connection during reconnect. Never call
+        // a NinjaTrader API while this lock is held.
+        private readonly object _feedSelfHealLock = new object();
+        private FeedSelfHealPhase _feedSelfHealPhase = FeedSelfHealPhase.Idle;
+        private bool _healInFlight;
+        private Connection _healConnection;
+        private ConnectOptions _healOptions;
+        private DateTime _healPhaseStartedUtc;
+        // Monotonic seconds (FEED_SELF_HEAL_CLOCK) for deadlines only; the UTC
+        // phase start above is kept for comparison with tick-arrival times.
+        private double _healPhaseStartedMono;
+        private double _healStartedMono;
+        // Incremented on every phase write so a stale evaluation can never apply
+        // a transition computed against an older phase instance.
+        private long _healGeneration;
+        private int _healConnectAttempts;
+        private HashSet<string> _healDeadInstruments;
+        private int _consecutiveSuspectEvaluations;
+        private ConnectOptions _suspectOptions;
+        private DateTime _healUtcDay;
+        private int _healsToday;
+        private bool _dailyCapSuppressedLogged;
+        private DateTime _ineffectiveLockoutUtcDay;
 
         // ── AddOn lifecycle ────────────────────────────────────────────────────
 
@@ -164,6 +271,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                 _http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
                 _http.DefaultRequestHeaders.Authorization =
                     new AuthenticationHeaderValue("Bearer", authToken);
+                _isTerminating = false;
+                _feedSelfHealEnabled = ReadFeedSelfHealEnabled();
 
                 // First heartbeat 30s after init so subscriptions can populate.
                 _heartbeatTimer = new Timer(
@@ -176,7 +285,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 Account.AccountStatusUpdate += OnAccountStatusUpdate;
                 _configured = true;
                 WriteConfigReceipt(true);
-                Log($"Configure complete version={ADDON_VERSION} — waiting for accounts");
+                Log($"Configure complete version={ADDON_VERSION} feed_self_heal_enabled={_feedSelfHealEnabled} — waiting for accounts");
             }
             else if (State == State.Active)
             {
@@ -201,7 +310,13 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             else if (State == State.Terminated)
             {
+                _isTerminating = true;
                 _configured = false;
+                _feedSelfHealEnabled = false;
+                // The heartbeat timer is disposed below, so no later watchdog
+                // evaluation is guaranteed to observe _isTerminating. Clear any
+                // in-flight recovery here, directly, on every termination (#2115 r5).
+                AbortFeedSelfHealForTermination();
                 WriteConfigReceipt(false);
                 Account.AccountStatusUpdate -= OnAccountStatusUpdate;
                 lock (_subscribed)
@@ -369,6 +484,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 // The event's OWN feed time (NT clock = UTC, per RalphFillsExporter).
                 // Using feed time rather than arrival time catches replayed stale data.
                 DateTime tickUtc = DateTime.SpecifyKind(e.Time, DateTimeKind.Utc);
+                DateTime arrivalUtc = DateTime.UtcNow;
 
                 lock (_tickLock)
                 {
@@ -377,6 +493,15 @@ namespace NinjaTrader.NinjaScript.AddOns
                         st = new TickState();
                         _ticks[full] = st;
                     }
+
+                    // Self-heal needs local receipt time, not feed time, and it
+                    // treats valid Last/Bid/Ask events alike. Do this even when a
+                    // quote fails payload validation: it still proves the stream
+                    // is delivering market-data events.
+                    if (e.MarketDataType == MarketDataType.Last ||
+                        e.MarketDataType == MarketDataType.Bid ||
+                        e.MarketDataType == MarketDataType.Ask)
+                        st.LastMarketDataArrivalUtc = arrivalUtc;
 
                     // Last remains the sole liveness clock. Bid/Ask must never
                     // advance it: quote churn can continue while trades are frozen.
@@ -422,6 +547,33 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         private void SafeFireHeartbeats()
         {
+            // The timer is not an NT thread. Post at most one watchdog evaluation;
+            // its callback performs every NT API read and recovery action on the
+            // main thread, with no dispatcher waits that could later run abandoned.
+            if (Interlocked.CompareExchange(ref _feedSelfHealEvaluationInFlight, 1, 0) == 0)
+            {
+                try
+                {
+                    NinjaTrader.Core.Globals.MainThreadDispatcher.InvokeAsync(() =>
+                    {
+                        try { EvaluateFeedSelfHeal(); }
+                        catch (Exception ex)
+                        {
+                            Log($"FEED_SELF_HEAL_WATCHDOG_FAILED err={ex.Message}");
+                            // Backstop: an unexpected failure never leaves a
+                            // recovery in flight with no owner.
+                            FailInFlightFeedSelfHealClosed("watchdog_exception");
+                        }
+                        finally { Interlocked.Exchange(ref _feedSelfHealEvaluationInFlight, 0); }
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Interlocked.Exchange(ref _feedSelfHealEvaluationInFlight, 0);
+                    Log($"FEED_SELF_HEAL_WATCHDOG_POST_FAILED err={ex.Message}");
+                }
+            }
+
             try { FireHeartbeats(); }
             catch (Exception ex) { Log($"HEARTBEAT_TICK_FAILED err={ex.Message}"); }
         }
@@ -449,6 +601,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                             new TickState
                             {
                                 LastTickUtc           = kv.Value.LastTickUtc,
+                                LastMarketDataArrivalUtc = kv.Value.LastMarketDataArrivalUtc,
                                 CountSinceHeartbeat   = kv.Value.CountSinceHeartbeat,
                                 Bid                   = kv.Value.Bid,
                                 Ask                   = kv.Value.Ask,
@@ -550,6 +703,743 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (!handedOff)
                     Interlocked.Exchange(ref _heartbeatBatchInFlight, 0);
             }
+        }
+
+        // ── IBKR dead-subscription self-heal (runs on heartbeat timer) ────────
+
+        // Pure decision rule for review: only a green connection with a fresh
+        // same-connection peer may heal. Upstream, eligibleCount/deadCount/freshPeerCount
+        // include only active fronts that were in session at both local now and
+        // now-DEAD_FEED_THRESHOLD; a no-arrival subscription remains UNKNOWN.
+        // Of those in-session eligible fronts, at least three and at least 50%
+        // must be dead for two consecutive evaluations. Calibration (2026-10-08):
+        // heals an 18-of-20 failure, but not a one-instrument grain session break.
+        private static bool ShouldSelfHeal(
+            DateTime nowUtc,
+            DateTime oldestDeadArrivalUtc,
+            DateTime freshestPeerArrivalUtc,
+            bool connectionConnected,
+            bool priceConnected,
+            int deadCount,
+            int eligibleCount,
+            int freshPeerCount,
+            int consecutiveSuspectEvaluations)
+        {
+            bool hasDeadArrival = oldestDeadArrivalUtc != DateTime.MinValue &&
+                oldestDeadArrivalUtc <= nowUtc &&
+                nowUtc - oldestDeadArrivalUtc >= DEAD_FEED_THRESHOLD;
+            bool hasFreshPeer = freshestPeerArrivalUtc != DateTime.MinValue &&
+                freshestPeerArrivalUtc <= nowUtc &&
+                nowUtc - freshestPeerArrivalUtc <= FRESH_PEER_MAX_AGE;
+            bool deadSetIsLargeEnough = deadCount >= 3 &&
+                eligibleCount > 0 &&
+                deadCount * 2 >= eligibleCount;
+
+            return connectionConnected &&
+                priceConnected &&
+                deadSetIsLargeEnough &&
+                freshPeerCount > 0 &&
+                hasDeadArrival &&
+                hasFreshPeer &&
+                consecutiveSuspectEvaluations >= FEED_SELF_HEAL_REQUIRED_EVALUATIONS;
+        }
+
+        // Runs only from Globals.MainThreadDispatcher. The timer merely posts it;
+        // therefore all connection, ownership, session, expiry, and status reads
+        // below occur on NT's main thread. Calibration (2026-10-08) is unchanged.
+        private void EvaluateFeedSelfHeal()
+        {
+            DateTime nowUtc = DateTime.UtcNow;
+            ResetFeedSelfHealDayIfNeeded(nowUtc);
+
+            FeedSelfHealPhase phase;
+            lock (_feedSelfHealLock)
+                phase = _feedSelfHealPhase;
+
+            // A started recovery advances independently of current detection
+            // evidence. VERIFYING still needs a lock-safe tick-arrival snapshot.
+            if (phase != FeedSelfHealPhase.Idle)
+            {
+                AdvanceFeedSelfHealState(nowUtc, SnapshotFeedInstruments());
+                return;
+            }
+
+            if (!_feedSelfHealEnabled || _isTerminating)
+                return;
+
+            FeedConnectionEvidence candidate = null;
+            foreach (FeedInstrumentSnapshot instrument in SnapshotFeedInstruments())
+            {
+                if (!IsActiveFrontInstrument(instrument))
+                    continue;
+
+                Connection connection;
+                string provider;
+                if (!TryResolveInstrumentConnection(instrument.FullName, out connection, out provider) ||
+                    !FEED_SELF_HEAL_PROVIDERS.Contains(provider))
+                    continue;
+
+                // A global machine has one candidate at a time. Keep the first
+                // connection encountered for this fast evaluation.
+                if (candidate == null)
+                    candidate = new FeedConnectionEvidence { Connection = connection, Provider = provider };
+                if (ReferenceEquals(candidate.Connection, connection))
+                    candidate.ActiveFrontInstruments.Add(instrument);
+            }
+
+            if (candidate == null)
+            {
+                ResetSuspectEvaluations();
+                return;
+            }
+            EvaluateIdleFeedSelfHeal(candidate, nowUtc);
+        }
+
+        private List<FeedInstrumentSnapshot> SnapshotFeedInstruments()
+        {
+            var instruments = new List<FeedInstrumentSnapshot>();
+            lock (_mdLock)
+            {
+                foreach (var item in _mdInstruments)
+                {
+                    instruments.Add(new FeedInstrumentSnapshot
+                    {
+                        FullName = item.Key,
+                        Instrument = item.Value,
+                    });
+                }
+            }
+
+            // Only copy local state while locked. Instrument/connection APIs run
+            // after this lock is released so the market-data event handler is never
+            // delayed by a potentially blocking NT API call.
+            lock (_tickLock)
+            {
+                foreach (FeedInstrumentSnapshot instrument in instruments)
+                {
+                    TickState state;
+                    if (_ticks.TryGetValue(instrument.FullName, out state))
+                        instrument.LastMarketDataArrivalUtc = state.LastMarketDataArrivalUtc;
+                }
+            }
+            return instruments;
+        }
+
+        // A front is counted only when its own TradingHours says it is in an
+        // intraday session both now and one complete dead-feed window ago. This
+        // excludes holidays, early closes, and session boundaries from dead, fresh,
+        // and denominator evidence. SessionIterator exceptions fail closed.
+        //
+        // SessionIterator is stateful and forward-only: once it has advanced to
+        // the session containing `now`, a query for an EARLIER time is not
+        // reliable. Each query therefore gets its own freshly constructed
+        // iterator (never cached, never shared), and the older instant is
+        // queried first (#2115 r5). NT8 signature is
+        // IsInSession(DateTime timeLocal, bool includesEndTimeStamp, bool isIntraDay):
+        // both instants are local DateTime.Now-based, the session end timestamp
+        // is excluded (false), and only intraday sessions count (true).
+        private static bool IsInSessionForDeadFeedWindow(FeedInstrumentSnapshot snapshot)
+        {
+            if (snapshot == null || snapshot.Instrument == null ||
+                string.IsNullOrWhiteSpace(snapshot.FullName))
+                return false;
+
+            try
+            {
+                TradingHours tradingHours = snapshot.Instrument.MasterInstrument.TradingHours;
+                if (tradingHours == null)
+                    return false;
+
+                DateTime nowLocal = DateTime.Now;
+                DateTime windowStartLocal = nowLocal - DEAD_FEED_THRESHOLD;
+
+                SessionIterator windowStartIterator = new SessionIterator(tradingHours);
+                if (!windowStartIterator.IsInSession(windowStartLocal, false, true))
+                    return false;
+
+                SessionIterator nowIterator = new SessionIterator(tradingHours);
+                return nowIterator.IsInSession(nowLocal, false, true);
+            }
+            catch (Exception ex)
+            {
+                Log($"FEED_SELF_HEAL_SESSION_ELIGIBILITY_FAILED instrument={snapshot.FullName} err={ex.Message}");
+                return false;
+            }
+        }
+
+        private static bool IsActiveFrontInstrument(FeedInstrumentSnapshot snapshot)
+        {
+            try
+            {
+                Instrument instrument = snapshot.Instrument;
+                if (instrument == null || instrument.MasterInstrument == null)
+                    return false;
+                return instrument.Expiry ==
+                    instrument.MasterInstrument.GetNextExpiry(DateTime.Now);
+            }
+            catch (Exception ex)
+            {
+                Log($"FEED_SELF_HEAL_FRONT_CONTRACT_FAILED instrument={snapshot.FullName} err={ex.Message}");
+                return false;
+            }
+        }
+
+        // Uses the same exact MarketDataStreams ownership inspection as provider
+        // attribution. Ambiguous or malformed ownership fails closed: reconnecting
+        // the wrong connection would be riskier than leaving a suspect feed alone.
+        private static bool TryResolveInstrumentConnection(
+            string instrumentFullName,
+            out Connection resolvedConnection,
+            out string provider)
+        {
+            resolvedConnection = null;
+            provider = null;
+            if (string.IsNullOrWhiteSpace(instrumentFullName))
+                return false;
+
+            try
+            {
+                foreach (Connection connection in Connection.Connections)
+                {
+                    if (connection == null) continue;
+                    bool malformed = false;
+                    if (ConnectionOwnsInstrument(connection, instrumentFullName, ref malformed))
+                    {
+                        if (resolvedConnection != null)
+                            return false;
+                        resolvedConnection = connection;
+                    }
+                    if (malformed)
+                        return false;
+                }
+
+                if (resolvedConnection == null)
+                    return false;
+                provider = ProviderLabel(resolvedConnection.Options.Provider);
+                return !string.IsNullOrEmpty(provider);
+            }
+            catch (Exception ex)
+            {
+                Log($"FEED_SELF_HEAL_CONNECTION_RESOLVE_FAILED instrument={instrumentFullName} err={ex.Message}");
+                resolvedConnection = null;
+                provider = null;
+                return false;
+            }
+        }
+
+        // IDLE detection retains the calibrated rule above; this method only makes
+        // the global, two-consecutive-evaluation decision and starts one recovery.
+        private void EvaluateIdleFeedSelfHeal(FeedConnectionEvidence evidence, DateTime nowUtc)
+        {
+            var dead = new List<string>();
+            var freshPeers = new List<string>();
+            int eligibleCount = 0;
+            DateTime oldestDead = DateTime.MinValue;
+            DateTime freshestPeer = DateTime.MinValue;
+            foreach (FeedInstrumentSnapshot instrument in evidence.ActiveFrontInstruments)
+            {
+                if (!IsInSessionForDeadFeedWindow(instrument) ||
+                    instrument.LastMarketDataArrivalUtc == DateTime.MinValue)
+                    continue;
+                DateTime arrival = instrument.LastMarketDataArrivalUtc;
+                eligibleCount++;
+                if (arrival <= nowUtc && nowUtc - arrival >= DEAD_FEED_THRESHOLD)
+                {
+                    dead.Add(instrument.FullName);
+                    if (oldestDead == DateTime.MinValue || arrival < oldestDead) oldestDead = arrival;
+                }
+                if (arrival <= nowUtc && nowUtc - arrival <= FRESH_PEER_MAX_AGE)
+                {
+                    freshPeers.Add(instrument.FullName);
+                    if (arrival > freshestPeer) freshestPeer = arrival;
+                }
+            }
+
+            bool connected;
+            bool priceConnected;
+            ConnectOptions options;
+            try
+            {
+                connected = evidence.Connection.Status == ConnectionStatus.Connected;
+                priceConnected = evidence.Connection.PriceStatus == ConnectionStatus.Connected;
+                options = evidence.Connection.Options;
+            }
+            catch (Exception ex)
+            {
+                ResetSuspectEvaluations();
+                Log($"FEED_SELF_HEAL_STATUS_FAILED provider=IBKR err={ex.Message}");
+                return;
+            }
+
+            bool condition = ShouldSelfHeal(nowUtc, oldestDead, freshestPeer, connected,
+                priceConnected, dead.Count, eligibleCount, freshPeers.Count,
+                FEED_SELF_HEAL_REQUIRED_EVALUATIONS);
+            bool suppressDailyCap = false;
+            int healsToday = 0;
+            bool start = false;
+            lock (_feedSelfHealLock)
+            {
+                if (!condition)
+                {
+                    _consecutiveSuspectEvaluations = 0;
+                    _suspectOptions = null;
+                    return;
+                }
+                if (!OptionsMatch(options, _suspectOptions))
+                {
+                    _suspectOptions = options;
+                    _consecutiveSuspectEvaluations = 1;
+                }
+                else
+                    _consecutiveSuspectEvaluations++;
+
+                // Re-check the phase under the lock: only an IDLE, not-in-flight
+                // machine may dispatch Disconnect, so a recovery can never be
+                // started twice (single-flight).
+                if (_consecutiveSuspectEvaluations < FEED_SELF_HEAL_REQUIRED_EVALUATIONS ||
+                    _healInFlight || _feedSelfHealPhase != FeedSelfHealPhase.Idle ||
+                    _isTerminating || _ineffectiveLockoutUtcDay == nowUtc.Date)
+                    return;
+                if (_healsToday >= FEED_SELF_HEAL_MAX_RECONNECTS_PER_UTC_DAY)
+                {
+                    if (!_dailyCapSuppressedLogged)
+                    {
+                        _dailyCapSuppressedLogged = true;
+                        suppressDailyCap = true;
+                        healsToday = _healsToday;
+                    }
+                }
+                else
+                {
+                    FeedSelfHealTransition transition = NextHealState(FeedSelfHealPhase.Idle,
+                        true, null, null, false, false, 0, 0, 0, false);
+                    SetHealPhaseLocked(transition.NextPhase, nowUtc);
+                    _healStartedMono = _healPhaseStartedMono;
+                    _healConnection = evidence.Connection;
+                    _healOptions = options;
+                    _healConnectAttempts = transition.NextAttempts;
+                    _healDeadInstruments = new HashSet<string>(dead, StringComparer.OrdinalIgnoreCase);
+                    _consecutiveSuspectEvaluations = 0;
+                    _healsToday++;
+                    start = true;
+                }
+            }
+            if (suppressDailyCap)
+            {
+                Log($"FEED_SELF_HEAL_SUPPRESSED provider=IBKR reason=daily_cap reconnects_today={healsToday}");
+                return;
+            }
+            if (!start) return;
+
+            try
+            {
+                Log($"FEED_SELF_HEAL_RECONNECT provider=IBKR dead=[{string.Join(",", dead)}] fresh_peers=[{string.Join(",", freshPeers)}]");
+                evidence.Connection.Disconnect();
+            }
+            catch (Exception ex)
+            {
+                SetFeedSelfHealStuck();
+                Log($"FEED_SELF_HEAL_DISCONNECT_FAILED_CRITICAL provider=IBKR err={ex.Message}");
+            }
+        }
+
+        private void AdvanceFeedSelfHealState(DateTime nowUtc, List<FeedInstrumentSnapshot> snapshots)
+        {
+            // Every exit from this method leaves the machine either unchanged
+            // (bounded by its deadlines) or in a phase written by
+            // SetHealPhaseLocked. An unexpected exception fails closed to STUCK so
+            // _healInFlight can never be orphaned (#2115 r5).
+            try
+            {
+                AdvanceFeedSelfHealStateCore(nowUtc, snapshots);
+            }
+            catch (Exception ex)
+            {
+                FailInFlightFeedSelfHealClosed("advance_exception");
+                Log($"FEED_SELF_HEAL_ADVANCE_FAILED_CRITICAL provider=IBKR err={ex.Message}");
+            }
+        }
+
+        private void AdvanceFeedSelfHealStateCore(DateTime nowUtc, List<FeedInstrumentSnapshot> snapshots)
+        {
+            FeedSelfHealPhase phase;
+            Connection connection;
+            ConnectOptions options;
+            DateTime startedUtc;
+            double phaseStartedMono;
+            double healStartedMono;
+            long generation;
+            int attempts;
+            HashSet<string> dead;
+            lock (_feedSelfHealLock)
+            {
+                phase = _feedSelfHealPhase;
+                connection = _healConnection;
+                options = _healOptions;
+                startedUtc = _healPhaseStartedUtc;
+                phaseStartedMono = _healPhaseStartedMono;
+                healStartedMono = _healStartedMono;
+                generation = _healGeneration;
+                attempts = _healConnectAttempts;
+                dead = _healDeadInstruments == null ? null : new HashSet<string>(_healDeadInstruments, StringComparer.OrdinalIgnoreCase);
+            }
+            if (!IsHealInFlightPhase(phase))
+                return;
+
+            ConnectionStatus? status = null;
+            ConnectionStatus? priceStatus = null;
+            bool matchingActive = false;
+            bool recoveredArrival = false;
+            try
+            {
+                if (phase == FeedSelfHealPhase.Disconnecting && connection != null)
+                {
+                    status = connection.Status;
+                    // The first Connect uses the same duplicate guard as retries:
+                    // once the original connection is Disconnected, a matching
+                    // IBKR connection that is already active (e.g. NT's own
+                    // reconnect) must not receive a second Connect (#2115 r6).
+                    if (status == ConnectionStatus.Disconnected)
+                    {
+                        ConnectionStatus? ignoredStatus;
+                        ConnectionStatus? ignoredPriceStatus;
+                        ReadMatchingConnectionStatus(options, out ignoredStatus, out ignoredPriceStatus, out matchingActive);
+                    }
+                }
+                else if (phase == FeedSelfHealPhase.Connecting)
+                    ReadMatchingConnectionStatus(options, out status, out priceStatus, out matchingActive);
+                else if (phase == FeedSelfHealPhase.Verifying)
+                    recoveredArrival = HasRecoveredArrival(dead, startedUtc, snapshots);
+            }
+            catch (Exception ex)
+            {
+                // Unknown status never authorizes a duplicate Connect. It still
+                // consumes attempts at each connect timeout, and a missing
+                // Disconnected observation still reaches its 120s STUCK boundary.
+                if (phase == FeedSelfHealPhase.Connecting)
+                {
+                    status = null;
+                    priceStatus = null;
+                    matchingActive = true;
+                }
+                else if (phase == FeedSelfHealPhase.Disconnecting)
+                    matchingActive = true;
+                Log($"FEED_SELF_HEAL_STATUS_FAILED provider=IBKR phase={phase} err={ex.Message}");
+            }
+
+            double nowMono = MonotonicSeconds();
+            double phaseElapsed = Math.Max(0, nowMono - phaseStartedMono);
+            double totalElapsed = Math.Max(0, nowMono - healStartedMono);
+            FeedSelfHealTransition transition = NextHealState(phase, false, status, priceStatus,
+                matchingActive, recoveredArrival, phaseElapsed, totalElapsed, attempts, _isTerminating);
+            if (transition.Action == FeedSelfHealAction.None &&
+                transition.NextPhase == phase &&
+                transition.NextAttempts == attempts)
+                return;
+
+            lock (_feedSelfHealLock)
+            {
+                // Compare-and-set: apply only to the exact phase instance that was
+                // read above. A concurrent termination or a later evaluation bumps
+                // the generation, so a stale transition can never be applied.
+                if (_feedSelfHealPhase != phase || _healGeneration != generation)
+                    return;
+                _healConnectAttempts = transition.NextAttempts;
+                SetHealPhaseLocked(transition.NextPhase, nowUtc);
+            }
+
+            if (transition.Action == FeedSelfHealAction.Connect)
+            {
+                // Never dispatch a reconnect into a terminating AddOn instance.
+                if (_isTerminating)
+                    Log($"FEED_SELF_HEAL_ABORTED_TERMINATING provider=IBKR phase={phase} connect_suppressed=true");
+                else
+                {
+                    try { Connection.Connect(options); }
+                    catch (Exception ex) { Log($"FEED_SELF_HEAL_CONNECT_ATTEMPT_FAILED provider=IBKR attempt={transition.NextAttempts} err={ex.Message}"); }
+                }
+            }
+            else if (transition.Action == FeedSelfHealAction.ConnectSuppressedMatchingActive)
+                Log("FEED_SELF_HEAL_CONNECT_SUPPRESSED provider=IBKR attempt=1 reason=matching_connection_active");
+            else if (transition.Action == FeedSelfHealAction.ConnectAttemptTimedOut)
+                Log($"FEED_SELF_HEAL_CONNECT_ATTEMPT_TIMEOUT provider=IBKR attempt={transition.NextAttempts} matching_connection_active=true connect_suppressed=true");
+            else if (transition.Action == FeedSelfHealAction.ResultOk)
+                Log("FEED_SELF_HEAL_RESULT provider=IBKR status=Connected price_status=Connected");
+            else if (transition.Action == FeedSelfHealAction.DisconnectUnobservedCritical)
+                Log("FEED_SELF_HEAL_DISCONNECT_UNOBSERVED_CRITICAL provider=IBKR");
+            else if (transition.Action == FeedSelfHealAction.ReconnectFailedCritical)
+                Log($"FEED_SELF_HEAL_RECONNECT_FAILED_CRITICAL provider=IBKR attempts={attempts} status={status} price_status={priceStatus}");
+            else if (transition.Action == FeedSelfHealAction.HealDeadlineCritical)
+                Log($"FEED_SELF_HEAL_DEADLINE_CRITICAL provider=IBKR phase={phase} elapsed_s={(int)totalElapsed}");
+            else if (transition.Action == FeedSelfHealAction.IneffectiveCritical)
+            {
+                lock (_feedSelfHealLock) _ineffectiveLockoutUtcDay = nowUtc.Date;
+                Log($"FEED_SELF_HEAL_INEFFECTIVE_CRITICAL provider=IBKR dead=[{string.Join(",", dead ?? new HashSet<string>())}]");
+            }
+            else if (transition.Action == FeedSelfHealAction.Recovered)
+                Log("FEED_SELF_HEAL_RESULT provider=IBKR recovered=true");
+            else if (transition.Action == FeedSelfHealAction.AbortedTerminating)
+                Log($"FEED_SELF_HEAL_ABORTED_TERMINATING provider=IBKR phase={phase}");
+        }
+
+        // Pure and intentionally NT-object-free transition table. Calibration
+        // (2026-10-08): preserve the two-evaluation, >=3 and >=50% dead rule;
+        // transitions only sequence its bounded IBKR recovery safely.
+        //
+        // Liveness invariant (#2115 r5): from every in-flight phase
+        // (Disconnecting, Connecting, Verifying) there is a time bound after
+        // which the result leaves that phase or strictly increases attempts:
+        //   - termination                  -> Idle (any in-flight phase)
+        //   - totalElapsed >= MAX_DURATION -> Stuck (backstop over everything)
+        //   - Disconnecting >= 120s        -> Stuck
+        //   - Connecting >= 90s            -> attempts+1 (Connect only when no
+        //                                     matching connection is active), or
+        //                                     Stuck at the attempt cap
+        //   - Verifying >= 300s            -> Idle
+        private static FeedSelfHealTransition NextHealState(FeedSelfHealPhase state,
+            bool shouldSelfHeal, ConnectionStatus? status, ConnectionStatus? priceStatus,
+            bool matchingConnectionActive, bool previouslyDeadHaveNewArrival,
+            double phaseElapsedSeconds, double totalElapsedSeconds, int attempts, bool isTerminating)
+        {
+            var result = new FeedSelfHealTransition { NextPhase = state, Action = FeedSelfHealAction.None, NextAttempts = attempts };
+            if (isTerminating)
+            {
+                if (IsHealInFlightPhase(state))
+                {
+                    result.NextPhase = FeedSelfHealPhase.Idle;
+                    result.Action = FeedSelfHealAction.AbortedTerminating;
+                }
+                return result;
+            }
+            if (IsHealInFlightPhase(state) &&
+                totalElapsedSeconds >= FEED_SELF_HEAL_MAX_DURATION.TotalSeconds)
+            {
+                result.NextPhase = FeedSelfHealPhase.Stuck;
+                result.Action = FeedSelfHealAction.HealDeadlineCritical;
+                return result;
+            }
+            if (state == FeedSelfHealPhase.Idle && shouldSelfHeal)
+            {
+                result.NextPhase = FeedSelfHealPhase.Disconnecting;
+                result.Action = FeedSelfHealAction.Disconnect;
+            }
+            else if (state == FeedSelfHealPhase.Disconnecting)
+            {
+                if (status == ConnectionStatus.Disconnected)
+                {
+                    // Enter CONNECTING either way; attempt 1 is either our
+                    // Connect or the already-active matching connection. The
+                    // CONNECTING guards then verify or time it out as usual.
+                    result.NextPhase = FeedSelfHealPhase.Connecting;
+                    result.Action = matchingConnectionActive
+                        ? FeedSelfHealAction.ConnectSuppressedMatchingActive
+                        : FeedSelfHealAction.Connect;
+                    result.NextAttempts = 1;
+                }
+                else if (phaseElapsedSeconds >= FEED_SELF_HEAL_DISCONNECT_TIMEOUT.TotalSeconds)
+                {
+                    result.NextPhase = FeedSelfHealPhase.Stuck;
+                    result.Action = FeedSelfHealAction.DisconnectUnobservedCritical;
+                }
+            }
+            else if (state == FeedSelfHealPhase.Connecting)
+            {
+                if (status == ConnectionStatus.Connected && priceStatus == ConnectionStatus.Connected)
+                {
+                    result.NextPhase = FeedSelfHealPhase.Verifying;
+                    result.Action = FeedSelfHealAction.ResultOk;
+                }
+                else if (phaseElapsedSeconds >= FEED_SELF_HEAL_CONNECT_TIMEOUT.TotalSeconds)
+                {
+                    if (attempts >= FEED_SELF_HEAL_MAX_CONNECT_ATTEMPTS)
+                    {
+                        result.NextPhase = FeedSelfHealPhase.Stuck;
+                        result.Action = FeedSelfHealAction.ReconnectFailedCritical;
+                    }
+                    else if (!matchingConnectionActive)
+                    {
+                        result.Action = FeedSelfHealAction.Connect;
+                        result.NextAttempts = attempts + 1;
+                    }
+                    else
+                    {
+                        // A matching connection is still Connecting, or Connected
+                        // without price. Do not dispatch a duplicate Connect, but
+                        // consume the attempt so this phase cannot livelock.
+                        result.Action = FeedSelfHealAction.ConnectAttemptTimedOut;
+                        result.NextAttempts = attempts + 1;
+                    }
+                }
+            }
+            else if (state == FeedSelfHealPhase.Verifying &&
+                phaseElapsedSeconds >= FEED_SELF_HEAL_INEFFECTIVE_CHECK_DELAY.TotalSeconds)
+            {
+                result.NextPhase = FeedSelfHealPhase.Idle;
+                result.Action = previouslyDeadHaveNewArrival
+                    ? FeedSelfHealAction.Recovered : FeedSelfHealAction.IneffectiveCritical;
+            }
+            return result;
+        }
+
+        private static bool IsHealInFlightPhase(FeedSelfHealPhase phase)
+        {
+            return phase == FeedSelfHealPhase.Disconnecting ||
+                phase == FeedSelfHealPhase.Connecting ||
+                phase == FeedSelfHealPhase.Verifying;
+        }
+
+        private static double MonotonicSeconds()
+        {
+            return FEED_SELF_HEAL_CLOCK.Elapsed.TotalSeconds;
+        }
+
+        // The ONLY writer of _feedSelfHealPhase and _healInFlight. Caller holds
+        // _feedSelfHealLock. _healInFlight is derived from the phase, so the two
+        // can never disagree, and every non-in-flight phase drops its references.
+        private void SetHealPhaseLocked(FeedSelfHealPhase next, DateTime nowUtc)
+        {
+            _feedSelfHealPhase = next;
+            _healInFlight = IsHealInFlightPhase(next);
+            _healGeneration++;
+            _healPhaseStartedUtc = nowUtc;
+            _healPhaseStartedMono = MonotonicSeconds();
+            if (!_healInFlight)
+            {
+                _healConnection = null;
+                _healOptions = null;
+                _healDeadInstruments = null;
+                _healConnectAttempts = 0;
+            }
+        }
+
+        private void ResetFeedSelfHealDayIfNeeded(DateTime nowUtc)
+        {
+            lock (_feedSelfHealLock)
+            {
+                if (_healUtcDay == nowUtc.Date) return;
+                _healUtcDay = nowUtc.Date;
+                _healsToday = 0;
+                _dailyCapSuppressedLogged = false;
+                _ineffectiveLockoutUtcDay = DateTime.MinValue;
+                if (_feedSelfHealPhase == FeedSelfHealPhase.Stuck)
+                    SetHealPhaseLocked(FeedSelfHealPhase.Idle, nowUtc);
+            }
+        }
+
+        private void ResetSuspectEvaluations()
+        {
+            lock (_feedSelfHealLock)
+            {
+                _consecutiveSuspectEvaluations = 0;
+                _suspectOptions = null;
+            }
+        }
+
+        private void SetFeedSelfHealStuck()
+        {
+            lock (_feedSelfHealLock)
+                SetHealPhaseLocked(FeedSelfHealPhase.Stuck, DateTime.UtcNow);
+        }
+
+        // Exception backstop: only an in-flight recovery is moved, and it moves to
+        // STUCK (no further automatic Connect/Disconnect this UTC day).
+        private void FailInFlightFeedSelfHealClosed(string reason)
+        {
+            FeedSelfHealPhase phase = FeedSelfHealPhase.Idle;
+            bool failed = false;
+            try
+            {
+                lock (_feedSelfHealLock)
+                {
+                    phase = _feedSelfHealPhase;
+                    if (IsHealInFlightPhase(phase))
+                    {
+                        SetHealPhaseLocked(FeedSelfHealPhase.Stuck, DateTime.UtcNow);
+                        failed = true;
+                    }
+                }
+                if (failed)
+                    Log($"FEED_SELF_HEAL_FAILED_CLOSED_CRITICAL provider=IBKR phase={phase} reason={reason}");
+            }
+            catch (Exception) { }
+        }
+
+        // Called from OnStateChange(Terminated). Clears every recovery state,
+        // including STUCK, and never calls a NinjaTrader connection API. An abort
+        // while Disconnecting/Connecting may leave IBKR disconnected, so it is
+        // logged for a manual reconnect check.
+        private void AbortFeedSelfHealForTermination()
+        {
+            FeedSelfHealPhase phase = FeedSelfHealPhase.Idle;
+            try
+            {
+                lock (_feedSelfHealLock)
+                {
+                    phase = _feedSelfHealPhase;
+                    SetHealPhaseLocked(FeedSelfHealPhase.Idle, DateTime.UtcNow);
+                    _consecutiveSuspectEvaluations = 0;
+                    _suspectOptions = null;
+                }
+                if (IsHealInFlightPhase(phase))
+                    Log($"FEED_SELF_HEAL_ABORTED_TERMINATING provider=IBKR phase={phase} manual_reconnect_check={(phase == FeedSelfHealPhase.Verifying ? "false" : "true")}");
+            }
+            catch (Exception ex)
+            {
+                Log($"FEED_SELF_HEAL_TERMINATION_RESET_FAILED err={ex.Message}");
+            }
+        }
+
+        private static bool HasRecoveredArrival(HashSet<string> dead, DateTime sinceUtc,
+            List<FeedInstrumentSnapshot> snapshots)
+        {
+            if (dead == null || dead.Count == 0) return false;
+            foreach (FeedInstrumentSnapshot snapshot in snapshots)
+                if (dead.Contains(snapshot.FullName) && snapshot.LastMarketDataArrivalUtc > sinceUtc)
+                    return true;
+            return false;
+        }
+
+        private static void ReadMatchingConnectionStatus(ConnectOptions options,
+            out ConnectionStatus? status, out ConnectionStatus? priceStatus, out bool active)
+        {
+            status = null;
+            priceStatus = null;
+            active = false;
+            foreach (Connection candidate in Connection.Connections)
+            {
+                if (candidate == null || !OptionsMatch(candidate.Options, options) ||
+                    candidate.Options.Provider != Provider.InteractiveBrokers)
+                    continue;
+                ConnectionStatus candidateStatus = candidate.Status;
+                // Any matching connection that is not fully Disconnected (Connecting,
+                // Connected, ConnectionLost while NT auto-reconnects, Disconnecting)
+                // still owns the session: a second Connect would double-dispatch.
+                if (candidateStatus != ConnectionStatus.Disconnected)
+                    active = true;
+                if (candidateStatus == ConnectionStatus.Connected)
+                {
+                    status = candidateStatus;
+                    priceStatus = candidate.PriceStatus;
+                    if (priceStatus == ConnectionStatus.Connected) return;
+                }
+            }
+        }
+
+        // Prefer reference identity. Name reflection is only a compatibility
+        // fallback for NT replacing a Connection while retaining its options name.
+        private static bool OptionsMatch(ConnectOptions left, ConnectOptions right)
+        {
+            if (ReferenceEquals(left, right)) return left != null;
+            if (left == null || right == null) return false;
+            try
+            {
+                var property = left.GetType().GetProperty("Name");
+                string leftName = property == null ? null : property.GetValue(left, null) as string;
+                string rightName = property == null ? null : property.GetValue(right, null) as string;
+                return !string.IsNullOrWhiteSpace(leftName) &&
+                    string.Equals(leftName, rightName, StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception) { return false; }
         }
 
         // Issue #1590 ISC-18: resolve the NT connection provider that actually OWNS
@@ -841,6 +1731,37 @@ namespace NinjaTrader.NinjaScript.AddOns
                     catch (Exception) { }
                 }
                 Log($"CONFIG_RECEIPT_WRITE_FAILED configured={configured}");
+            }
+        }
+
+        // Feed self-heal defaults to the compiled constant but can be disabled
+        // without a source change. The trimmed, case-insensitive values 0, false,
+        // off, and no are all kill-switch values; other values retain the default.
+        private static bool ReadFeedSelfHealEnabled()
+        {
+            if (!FEED_SELF_HEAL_ENABLED)
+                return false;
+
+            try
+            {
+                string value = Environment.GetEnvironmentVariable(
+                    FEED_SELF_HEAL_ENV,
+                    EnvironmentVariableTarget.User);
+                if (value == null)
+                    return true;
+
+                string normalized = value.Trim();
+                return !string.Equals(normalized, "0", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(normalized, "false", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(normalized, "off", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(normalized, "no", StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception)
+            {
+                // An inaccessible User environment cannot prove that an operator
+                // did not set the kill switch, so fail safe by disabling recovery.
+                Log("FEED_SELF_HEAL_DISABLED reason=user_environment_unreadable");
+                return false;
             }
         }
 
