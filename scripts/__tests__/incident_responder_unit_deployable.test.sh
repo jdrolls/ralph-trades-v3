@@ -71,6 +71,13 @@ if grep -Eq '^ExecStart=.*--(apply|execute|live)([ =]|$)' "$SERVICE"; then
     fail "service must not request action-capable mode"
 fi
 grep -q '^TimeoutStartSec=55$' "$SERVICE" || fail "service runtime must be bounded"
+# #1877: transient DB unavailability exits EX_TEMPFAIL (75) without paging; the
+# runner escalates to exit 1 from a runtime-dir streak file.
+grep -Fqx 'SuccessExitStatus=75' "$SERVICE" || fail "service must treat EX_TEMPFAIL (75) as a non-paging tick (#1877)"
+grep -Fqx 'Environment=RALPH_RESPONDER_TEMPFAIL_STATE_FILE=%t/ralph-incident-responder.tempfail-streak' "$SERVICE" || fail "service must give the runner an absolute runtime-dir tempfail streak file (#1877)"
+if grep -E '^SuccessExitStatus=' "$SERVICE" | grep -Eqv '^SuccessExitStatus=75$'; then
+    fail "service must not treat any exit status other than 75 as success"
+fi
 ok "service has bounded monitoring-only identity and command"
 
 grep -q '^Description=Ralph monitoring-only incident responder, every 11 seconds (#1584)$' "$TIMER" || fail "timer description must state 11-second cadence"

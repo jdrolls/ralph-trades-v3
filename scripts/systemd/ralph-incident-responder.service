@@ -17,6 +17,11 @@ Environment=RALPH_INCIDENT_CONTROL_ENV=%h/live/ralph-trades-v3/engine/.incident-
 Environment=RALPH_RESPONDER_PROVIDER_STATE_FILE=%h/live/ralph-trades-v3/engine/.incident-responder-provider-state
 ExecStart=/usr/bin/flock -n %t/ralph-incident-responder.lock %h/live/ralph-trades-v3/engine/.venv/bin/python %h/live/ralph-trades-v3/scripts/incident_responder_service.py --limit 100 --ttl-seconds 30
 TimeoutStartSec=55
+# #1877: a transient DB blip (Tailscale path flap to ralph-live Postgres) exits
+# EX_TEMPFAIL=75, a non-paging tick; the runner counts consecutive blips in this
+# runtime-dir file and exits 1 (pages via OnFailure) once the streak persists.
+SuccessExitStatus=75
+Environment=RALPH_RESPONDER_TEMPFAIL_STATE_FILE=%t/ralph-incident-responder.tempfail-streak
 
 [Install]
 WantedBy=default.target

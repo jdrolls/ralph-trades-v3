@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import stat
 import uuid
 from dataclasses import dataclass
@@ -51,6 +52,37 @@ _RESPONDER_DATABASE_ENVIRONMENT = (
     "RALPH_RESPONDER_POSTGRES_DB",
 )
 
+# #1877: the responder reaches the money-path Postgres over Tailscale. A path
+# flap used to stall a tick unboundedly until systemd's TimeoutStartSec=55
+# SIGTERMed it. Every DB wait is now bounded: TCP connect, a dead peer
+# (keepalives: 5s idle + 3 x 2s probes), unacknowledged sends (TCP user
+# timeout), statements, row locks, and idle transactions.
+DB_CONNECT_TIMEOUT_SECONDS = 10
+DB_KEEPALIVES = 1
+DB_KEEPALIVES_IDLE_SECONDS = 5
+DB_KEEPALIVES_INTERVAL_SECONDS = 2
+DB_KEEPALIVES_COUNT = 3
+DB_TCP_USER_TIMEOUT_MS = 15_000
+DB_STATEMENT_TIMEOUT_MS = 15_000
+DB_LOCK_TIMEOUT_MS = 5_000
+DB_IDLE_IN_TRANSACTION_TIMEOUT_MS = 30_000
+DB_SESSION_OPTIONS = (
+    f"-c statement_timeout={DB_STATEMENT_TIMEOUT_MS}"
+    f" -c lock_timeout={DB_LOCK_TIMEOUT_MS}"
+    f" -c idle_in_transaction_session_timeout={DB_IDLE_IN_TRANSACTION_TIMEOUT_MS}"
+)
+# Whole-cycle wall clock, well under the unit's TimeoutStartSec=55, so a stall
+# ends as a classified exit rather than a systemd SIGTERM.
+RUN_DEADLINE_SECONDS = 40
+# EX_TEMPFAIL: the unit declares SuccessExitStatus=75, so a short DB blip is a
+# non-paging tick. TEMPFAIL_ESCALATION_THRESHOLD consecutive transient ticks
+# (~66s at the 11s cadence) fail the unit so a sustained outage still pages.
+EX_TEMPFAIL = 75
+TEMPFAIL_ESCALATION_THRESHOLD = 6
+TEMPFAIL_STATE_ENVIRONMENT = "RALPH_RESPONDER_TEMPFAIL_STATE_FILE"
+_MAX_TEMPFAIL_STATE_BYTES = 32
+_MAX_TEMPFAIL_STREAK = 1_000_000
+
 
 class ResponderDatabaseConfigurationError(ValueError):
     """Responder database identity is missing or does not meet its contract."""
@@ -84,6 +116,15 @@ WHERE i.lifecycle_state = 'open'
 ORDER BY i.sla_due_at ASC, i.incident_id ASC
 LIMIT %s
 """
+
+
+class ResponderDeadlineExceeded(BaseException):
+    """The cycle overran RUN_DEADLINE_SECONDS (#1877).
+
+    Deliberately a BaseException: the lease coordinator wraps ``acquire`` in a
+    broad ``except Exception`` that would otherwise absorb the deadline and let
+    the stalled cycle continue to the next proposal.
+    """
 
 
 class ResponderServiceShapeError(Exception):
@@ -167,6 +208,13 @@ def _responder_db_connect() -> Any:
         user=values["RALPH_RESPONDER_POSTGRES_USER"],
         password=values["RALPH_RESPONDER_POSTGRES_PASSWORD"],
         dbname=values["RALPH_RESPONDER_POSTGRES_DB"],
+        connect_timeout=DB_CONNECT_TIMEOUT_SECONDS,
+        keepalives=DB_KEEPALIVES,
+        keepalives_idle=DB_KEEPALIVES_IDLE_SECONDS,
+        keepalives_interval=DB_KEEPALIVES_INTERVAL_SECONDS,
+        keepalives_count=DB_KEEPALIVES_COUNT,
+        tcp_user_timeout=DB_TCP_USER_TIMEOUT_MS,
+        options=DB_SESSION_OPTIONS,
     )
 
 
@@ -209,6 +257,33 @@ def reconstruct_proposal(candidate: Candidate) -> RemediationProposal:
     return result.proposal
 
 
+class _TransientRecordingLease:
+    """Lease capability that remembers a transient DB error from ``acquire`` (#1877).
+
+    ``MonitoringOnlyResponderCoordinator`` deliberately converts any acquire
+    exception into a ``lease_capability_failure`` denial. Without this, a
+    Tailscale drop during lease acquisition would bypass the tempfail streak
+    and page on the first tick. Non-transient errors are not recorded, so
+    they still fail loud as invalid evidence.
+    """
+
+    def __init__(self, inner: IncidentLeaseCoordinator):
+        self._inner = inner
+        self._transient: BaseException | None = None
+
+    def acquire(self, incident_id: Any, owner_id: str, ttl_seconds: int) -> Any:
+        self._transient = None
+        try:
+            return self._inner.acquire(incident_id, owner_id, ttl_seconds)
+        except _transient_database_errors() as exc:
+            self._transient = exc
+            raise
+
+    def raise_recorded_transient(self) -> None:
+        if self._transient is not None:
+            raise self._transient
+
+
 def run(
     connection_factory: Callable[[], Any],
     limit: int = DEFAULT_LIMIT,
@@ -219,7 +294,8 @@ def run(
     validate_ttl_seconds(ttl_seconds)
     candidates = collect_candidates(connection_factory, limit)
     proposals = [(candidate.incident_id, reconstruct_proposal(candidate)) for candidate in candidates]
-    coordinator = MonitoringOnlyResponderCoordinator(IncidentLeaseCoordinator(connection_factory))
+    lease_capability = _TransientRecordingLease(IncidentLeaseCoordinator(connection_factory))
+    coordinator = MonitoringOnlyResponderCoordinator(lease_capability)
     evidence: list[ResponderCycleEvidence] = []
     for incident_id, proposal in proposals:
         cycle = coordinator.coordinate(ResponderCycleRequest(
@@ -227,6 +303,10 @@ def run(
             owner_id=OWNER_ID,
             ttl_seconds=ttl_seconds,
         ))
+        if cycle.denial_reason == "lease_capability_failure":
+            # #1877: the coordinator folds every acquire error into one
+            # denial; surface a transient DB error so main() can classify it.
+            lease_capability.raise_recorded_transient()
         if (
             cycle.activation_mode != ACTIVATION_MODE
             or cycle.incident_id != incident_id
@@ -280,6 +360,114 @@ def _provider_available_from_environment() -> bool | None:
     }.get(value)
 
 
+def _transient_database_errors() -> tuple[type[BaseException], ...]:
+    """Exceptions meaning the database was briefly unreachable, not wrong (#1877).
+
+    ``psycopg2.OperationalError`` covers connect timeout/refusal, a server that
+    closed the connection, and statement/lock timeout cancellations
+    (``QueryCanceled`` and ``LockNotAvailable`` subclass it).
+    """
+    try:
+        import psycopg2
+
+        operational = psycopg2.OperationalError
+    except (ImportError, AttributeError):
+        return (ResponderDeadlineExceeded,)
+    if not (isinstance(operational, type) and issubclass(operational, BaseException)):
+        return (ResponderDeadlineExceeded,)
+    return (operational, ResponderDeadlineExceeded)
+
+
+def _raise_deadline(_signum: int, _frame: Any) -> None:
+    raise ResponderDeadlineExceeded(f"responder cycle exceeded {RUN_DEADLINE_SECONDS}s")
+
+
+def _tempfail_state_path() -> str | None:
+    path = os.environ.get(TEMPFAIL_STATE_ENVIRONMENT, "")
+    if not isinstance(path, str) or not path or not os.path.isabs(path):
+        return None
+    return path
+
+
+def _read_tempfail_streak(path: str) -> int:
+    """Defensive read: absent, unreadable, or malformed state counts as zero."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return 0
+    try:
+        raw = os.read(descriptor, _MAX_TEMPFAIL_STATE_BYTES + 1)
+    except OSError:
+        return 0
+    finally:
+        os.close(descriptor)
+    if not raw or len(raw) > _MAX_TEMPFAIL_STATE_BYTES:
+        return 0
+    try:
+        text = raw.decode("ascii").strip()
+    except UnicodeDecodeError:
+        return 0
+    if not text.isdigit():
+        return 0
+    return min(int(text), _MAX_TEMPFAIL_STREAK)
+
+
+def _write_tempfail_streak(path: str, count: int) -> bool:
+    """Atomically persist the streak; any failure reports False, never raises."""
+    temporary = f"{path}.{os.getpid()}.tmp"
+    try:
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            os.write(descriptor, f"{count}\n".encode("ascii"))
+        finally:
+            os.close(descriptor)
+        os.replace(temporary, path)
+    except OSError:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        return False
+    return True
+
+
+def _reset_tempfail_streak() -> None:
+    path = _tempfail_state_path()
+    if path is None:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        # A stale count can only escalate a later blip sooner: fail toward alerting.
+        pass
+
+
+def _transient_failure_exit() -> int:
+    """EX_TEMPFAIL for a short blip; fail the unit once the streak persists.
+
+    Without a usable absolute state file the streak cannot be tracked, so the
+    runner keeps its pre-#1877 fail-loud exit of 1.
+    """
+    path = _tempfail_state_path()
+    streak: int | None = None
+    if path is not None:
+        candidate = min(_read_tempfail_streak(path) + 1, _MAX_TEMPFAIL_STREAK)
+        if _write_tempfail_streak(path, candidate):
+            streak = candidate
+    if streak is None:
+        error, code = "database_unavailable", 1
+    elif streak >= TEMPFAIL_ESCALATION_THRESHOLD:
+        error, code = "database_unavailable_persistent", 1
+    else:
+        error, code = "database_unavailable", EX_TEMPFAIL
+    print(json.dumps({"activation_mode": ACTIVATION_MODE, "error": error, "would_execute": False}, sort_keys=True))
+    return code
+
+
 def main(
     argv: list[str] | None = None, *, connection_factory: Callable[[], Any] | None = None
 ) -> int:
@@ -287,19 +475,30 @@ def main(
     parser.add_argument("--limit", default=str(DEFAULT_LIMIT))
     parser.add_argument("--ttl-seconds", default=str(DEFAULT_TTL_SECONDS))
     args = parser.parse_args(argv)
+    transient_errors = _transient_database_errors()
+    previous_alarm_handler = signal.signal(signal.SIGALRM, _raise_deadline)
+    signal.setitimer(signal.ITIMER_REAL, RUN_DEADLINE_SECONDS)
     try:
-        limit = int(args.limit)
-        ttl_seconds = int(args.ttl_seconds)
-        factory = connection_factory if connection_factory is not None else _responder_db_connect
-        control_config = load_control_plane_config()
-        evidence = MonitoringControlPlane(factory, control_config).run(
-            run_responder=run,
-            limit=limit,
-            ttl_seconds=ttl_seconds,
-            provider_available=_provider_available_from_environment(),
-        )
-        print(render_evidence(evidence))
+        try:
+            limit = int(args.limit)
+            ttl_seconds = int(args.ttl_seconds)
+            factory = connection_factory if connection_factory is not None else _responder_db_connect
+            control_config = load_control_plane_config()
+            evidence = MonitoringControlPlane(factory, control_config).run(
+                run_responder=run,
+                limit=limit,
+                ttl_seconds=ttl_seconds,
+                provider_available=_provider_available_from_environment(),
+            )
+            rendered = render_evidence(evidence)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous_alarm_handler)
+        print(rendered)
+        _reset_tempfail_streak()
         return 0
+    except transient_errors:
+        return _transient_failure_exit()
     except (ResponderServiceShapeError, ControlPlaneConfigurationError, ControlPlaneStateError):
         print(json.dumps({"activation_mode": ACTIVATION_MODE, "error": "shape_failure", "would_execute": False}, sort_keys=True))
         return 2
