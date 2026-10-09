@@ -38,7 +38,7 @@ NOT_FROZEN = {
 
 def _frozen_columns() -> set[str]:
     sql = MIGRATION.read_text()
-    match = re.search(r"BEFORE UPDATE OF (.*?)\s+ON winners", sql, re.S)
+    match = re.search(r"CREATE TRIGGER winners_frozen_live_reference\s+BEFORE UPDATE OF (.*?)\s+ON winners", sql, re.S)
     assert match, "trigger column list not found"
     return {c.strip() for c in match.group(1).split(",")}
 
