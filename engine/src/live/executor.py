@@ -1310,6 +1310,39 @@ def _ct_position_matches_symbol(position: object, base_symbol: str) -> bool:
     return instrument_matches(getattr(position, "instrument", "") or "", base_symbol)
 
 
+def _broker_position_contradicts_ledger(ledger_qty: int, broker_qty: int) -> bool:
+    """#2186: True when a broker net position cannot be this seat's booked position.
+
+    A CrossTrade entry is booked only once native fills sum to the submitted
+    quantity, and a seat never scales in, so for a NON-flat ledger row the broker
+    can legitimately show the same quantity (in sync) or a smaller same-side
+    quantity (partial bracket exit, handled by the legacy path). An OPPOSITE sign
+    (OCO double fill seen only as the net reversal) or a LARGER same-side
+    magnitude (extra fill) is unresolved broker state that must be contained,
+    never adopted as strategy state. Flat on either side is owned by the
+    orphan / flat-confirmation paths, so it is never a contradiction here.
+    """
+    try:
+        ledger, broker = int(ledger_qty), int(broker_qty)
+    except (TypeError, ValueError):
+        return False
+    if ledger == 0 or broker == 0:
+        return False
+    if (ledger > 0) != (broker > 0):
+        return True
+    return abs(broker) > abs(ledger)
+
+
+def _strict_net_pos(position: object) -> Optional[int]:
+    """Return a CT position's integral ``net_pos`` or None when it is not a real number."""
+    net = getattr(position, "net_pos", None)
+    if isinstance(net, bool) or not isinstance(net, (int, float)):
+        return None
+    if isinstance(net, float) and (not math.isfinite(net) or not net.is_integer()):
+        return None
+    return int(net)
+
+
 def _is_transient_quote_error(error_msg: str) -> bool:
     """Return True when CrossTrade rejected its pre-placement quote lookup."""
     if not error_msg:
@@ -25473,6 +25506,27 @@ class StrategyExecutor:
             except Exception:
                 continue
 
+            # #2186: a broker position on this instrument that CONTRADICTS the
+            # seat's booked quantity (opposite sign = OCO double fill seen only as
+            # the net reversal, or a larger same-side size) is not "still open"
+            # for this ledger row. Book nothing from it; contain and page.
+            exact_matches = [
+                pos for pos in ct_positions if _ct_position_matches_symbol(pos, base_symbol)
+            ]
+            if len(exact_matches) == 1:
+                broker_qty = _strict_net_pos(exact_matches[0])
+                ledger_qty = int(strategy.current_position)
+                if (
+                    broker_qty is not None
+                    and _broker_position_contradicts_ledger(ledger_qty, broker_qty)
+                    and self._broker_contradiction_attributable(strategy, instrument)
+                ):
+                    await self._contain_broker_position_contradiction(
+                        strategy, instrument, ledger_qty, broker_qty,
+                        "check_fills_crosstrade", page=True,
+                    )
+                    continue
+
             # Check if position still exists on CrossTrade/NinjaTrader
             still_open = False
             for pos in ct_positions:
@@ -27315,6 +27369,71 @@ class StrategyExecutor:
             return None
         return {"run_id": run_id, "expires_at": expires_at}
 
+    def _broker_contradiction_attributable(self, strategy: LiveStrategy, instrument: str) -> bool:
+        """#2186: a per-seat ledger-vs-broker contradiction is only attributable when
+        this seat is the ONLY loaded seat on its broker account + base instrument.
+        A shared key nets several seats' positions, so its broker quantity is a sum
+        that no single ledger row can be compared with (#708/#906 scope)."""
+        try:
+            return not self._flatten_cross_close_risk(
+                str(getattr(strategy, "broker_account_name", "") or ""), instrument,
+            )
+        except Exception as exc:  # noqa: BLE001 — never let a scope probe escape the loop
+            log.critical(
+                "broker_contradiction_scope_probe_failed: strategy_id=%s error_type=%s "
+                "— treating as unattributable (legacy path)",
+                getattr(strategy, "id", None), type(exc).__name__,
+            )
+            return False
+
+    async def _contain_broker_position_contradiction(
+        self, strategy: LiveStrategy, instrument: str, ledger_qty: int, broker_qty: int,
+        source: str, *, page: bool,
+    ) -> None:
+        """#2186: contain a broker position that contradicts the seat's ledger row.
+
+        Reuses the flat-first OCO containment exactly: ``_quarantine_orphan`` with
+        recovery suppressed (monotonic COALESCE gate write, gate-generation bump,
+        recovery-suppressed page) and the reconcile-mismatch page. The broker
+        quantity is NEVER written to ``current_position``/the strategy row and no
+        close or strategy trade is booked; the operator resolves the seat. Never
+        raises into the trading loop.
+        """
+        log.critical(
+            "broker_position_contradicts_ledger: strategy_id=%d account=%s instrument=%s "
+            "ledger_qty=%d broker_qty=%d source=%s — NOT adopted; seat quarantined with "
+            "recovery suppressed, no automatic close (#2186)",
+            strategy.id, strategy.broker_account_name, instrument,
+            ledger_qty, broker_qty, source,
+        )
+        try:
+            self._quarantine_orphan(strategy, instrument, suppress_recovery=True)
+        except Exception as exc:  # noqa: BLE001 — surface, never escape into the loop
+            log.critical(
+                "broker_contradiction_quarantine_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+        if not page:
+            return
+        # Share the reconcile path's 300 s per-seat mismatch dedup so the 5 s
+        # fill poll and the 300 s reconcile do not page the same state twice.
+        sent = getattr(self, "_last_mismatch_alert_sent", None)
+        if sent is None:
+            sent = self._last_mismatch_alert_sent = {}
+        now_t = _time_mod.monotonic()
+        if now_t - sent.get(strategy.id, 0.0) <= 300:
+            return
+        sent[strategy.id] = now_t
+        try:
+            await self._notify_reconcile_mismatch(strategy, instrument, ledger_qty, broker_qty)
+        except asyncio.CancelledError:
+            raise
+        except Exception as page_error:  # noqa: BLE001 — surface alert failure explicitly
+            log.critical(
+                "broker_contradiction_page_failed: strategy_id=%d account=%s error_type=%s",
+                strategy.id, strategy.broker_account_name, type(page_error).__name__,
+            )
+
     async def _reconcile_positions(self) -> None:
         """Reconcile DB position state with actual NinjaTrader positions.
 
@@ -27695,6 +27814,16 @@ class StrategyExecutor:
                         "reconcile_flat_retracted: strategy_id=%d nt_pos=%d — CT lag, position preserved",
                         strategy.id, reconfirm_nt_pos,
                     )
+                    if (
+                        _broker_position_contradicts_ledger(db_pos, reconfirm_nt_pos)
+                        and self._broker_contradiction_attributable(strategy, instrument)
+                    ):
+                        # #2186: the reappeared position contradicts the ledger.
+                        await self._contain_broker_position_contradiction(
+                            strategy, instrument, db_pos, reconfirm_nt_pos,
+                            "reconcile_flat_retracted", page=True,
+                        )
+                        continue
                     if reconfirm_nt_pos != db_pos:
                         strategy.current_position = reconfirm_nt_pos
                         self._save_strategy_state(strategy)
@@ -27753,6 +27882,19 @@ class StrategyExecutor:
                 continue
 
             elif db_pos != 0 and nt_pos != 0 and db_pos != nt_pos:
+                # #2186: an opposite-sign or larger broker position is unresolved
+                # order state (e.g. both OCO legs filled before a poll saw the
+                # flat moment). Never adopt it; contain like the flat-first path.
+                # The mismatch page above already fired (shared dedup).
+                if (
+                    _broker_position_contradicts_ledger(db_pos, nt_pos)
+                    and self._broker_contradiction_attributable(strategy, instrument)
+                ):
+                    await self._contain_broker_position_contradiction(
+                        strategy, instrument, db_pos, nt_pos, "reconcile_positions",
+                        page=False,
+                    )
+                    continue
                 # Both have positions but they disagree — trust NinjaTrader
                 log.warning(
                     "reconcile_position_mismatch: strategy_id=%d db=%d nt=%d — trusting NinjaTrader",

@@ -269,11 +269,13 @@ def _before_session_close(target):
 @pytest.mark.asyncio
 async def test_oco_over_fill_observed_reversed_is_paged_and_never_a_strategy_exit(monkeypatch, caplog):
     """Both legs fill before the next poll: the executor only ever sees the net
-    reversed position. Production pages the mismatch; the strategy's SL exit is
-    not booked and nothing about the over-fill becomes a matched trade."""
+    reversed position. Production pages the mismatch and (#2186) contains the
+    seat instead of adopting the reversal; the strategy's SL exit is not booked
+    and nothing about the over-fill becomes a matched trade."""
     target, _bt, result, diffs, live = await _oco(monkeypatch, caplog, "observed_reversed",
                                                   end_label=_before_session_close)
-    assert "reconcile_position_mismatch" in caplog.text
+    assert "broker_position_contradicts_ledger" in caplog.text
+    assert "trusting NinjaTrader" not in caplog.text
     assert any(p["kind"] == "reconcile_mismatch" for p in result.recorder.pages)
     trip = next(t for t in result.trades if t.entry_bar == target.entry_bar)
     assert trip.exit_reason == "OPEN", "the over-filled trip must not be booked as a strategy exit"
@@ -287,6 +289,30 @@ async def test_oco_over_fill_observed_reversed_is_paged_and_never_a_strategy_exi
     assert technical_diffs and all(f"entry_bar={target.entry_bar}" in d for d in technical_diffs)
     assert not [h for h in H.containment_intervals(result) if h[1] > target.entry_bar]
     assert all(d.startswith("MISSING_LIVE") for d in strategy_diffs), strategy_diffs[:6]
+
+
+@pytest.mark.asyncio
+async def test_D8_oco_over_fill_reversal_is_contained_not_adopted(monkeypatch, caplog):
+    """D8 (#1901 GAP-2): both OCO bracket legs fill before the next poll, so the
+    executor only sees the net REVERSED broker position. Before #2186,
+    ``_check_fills_crosstrade`` counted it as still open and ``_reconcile_positions``
+    ("trusting NinjaTrader") adopted the reversed quantity as ``current_position``
+    with no quarantine. Invariant asserted: after reconciliation the runtime
+    position must agree with the open ledger row, or the seat must be held by
+    quarantine. #2186 delivers both: no adoption, and quarantine with recovery
+    suppressed (the flat-first OCO containment).
+    """
+    _target, _bt, result, _diffs, live = await _oco(monkeypatch, caplog, "observed_reversed",
+                                                    end_label=_before_session_close)
+    open_rows = [p for p in live.store.positions.values() if p.closed_at is None]
+    assert len(open_rows) == 1
+    runtime, ledger = int(result.strategy.current_position), int(open_rows[0].quantity)
+    contained = live.store.orphan_quarantined_at is not None
+    assert runtime == ledger and contained and live.store.orphan_recovery_suppressed, (
+        f"runtime current_position={runtime} contradicts open ledger quantity={ledger} "
+        f"or the seat is not quarantined (broker net={live.broker.position and live.broker.position.side})"
+    )
+    assert "broker_position_contradicts_ledger" in caplog.text
 
 
 # ---------------------------------------------------------------------------
