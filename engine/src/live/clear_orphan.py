@@ -46,8 +46,11 @@ from src.crosstrade.auth import CrossTradeAuth
 from src.crosstrade.client import CrossTradeClient
 from src.crosstrade.trading import CrossTradeTrader, _get_front_month_mmyy
 from src.live._flatten_recovery import instrument_matches, working_orders_with_remaining_qty
+from src.utils.log_hygiene import apply_log_hygiene
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+# #2117: --confirm sends a CrossTrade webhook; keep its secret URL out of the log.
+apply_log_hygiene()
 log = logging.getLogger(__name__)
 
 

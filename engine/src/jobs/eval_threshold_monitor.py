@@ -1610,4 +1610,7 @@ if __name__ == "__main__":
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
+    from src.utils.log_hygiene import apply_log_hygiene
+
+    apply_log_hygiene()  # #2117: no httpx request URLs at INFO
     sys.exit(main())

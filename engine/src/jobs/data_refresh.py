@@ -274,6 +274,9 @@ def main() -> int:
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO)
+    from src.utils.log_hygiene import apply_log_hygiene
+
+    apply_log_hygiene()  # #2117: no httpx request URLs at INFO
     try:
         result = asyncio.run(
             run_daily_refresh(

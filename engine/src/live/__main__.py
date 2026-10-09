@@ -19,6 +19,7 @@ import sys
 import time
 
 from src.live.executor import start_executor
+from src.utils.log_hygiene import apply_log_hygiene
 
 # #1499: Crash-loop detection constants.
 # A crash-stamp file records the timestamps of recent fatal exits.
@@ -111,14 +112,25 @@ def _check_crash_loop(log: logging.Logger) -> None:
         log.warning("crash_loop_alert_delivery_failed: %s", str(e))
 
 
-def main():
-    # Configure stdlib logging so executor/tradovate modules output to stdout
-    # (systemd captures stdout → live-executor.log)
+def _configure_logging() -> None:
+    """Configure stdlib logging so executor/tradovate modules output to stdout
+    (systemd captures stdout → live-executor.log).
+
+    #2117: httpx logs every request URL at INFO, and two of our URLs carry
+    credentials (Telegram bot token, CrossTrade webhook secret path).
+    ``apply_log_hygiene`` raises httpx/httpcore to WARNING and redacts those
+    secrets from any message or traceback that still reaches the journal.
+    """
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         stream=sys.stdout,
     )
+    apply_log_hygiene()
+
+
+def main():
+    _configure_logging()
     log = logging.getLogger(__name__)
 
     log.info("ralph_live_executor_starting")
