@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import os
+import uuid
 import random
 import signal
 import time as _time_mod
@@ -133,6 +134,72 @@ CANDIDATE_EVIDENCE_MAX_IN_FLIGHT = 2
 
 ET = ZoneInfo("America/New_York")
 MT = ZoneInfo("America/Denver")  # Jonathan's local time for Telegram notifications
+
+# #2134: reservation-enforcement epoch for this dispatcher process. Captured
+# once at import (process start); every execution_dispatch_reservations row
+# carries it so the #2113 linker can prove this process served a whole
+# co-tenant lookback window with reservations enforced.
+_DISPATCHER_STARTED_AT = datetime.now(timezone.utc)
+# #2134 dispatcher lease (Sol round 1, F1): this process's registered identity.
+# Reservations are refused (entries blocked) until registration succeeds and
+# while the last successful heartbeat is older than DISPATCHER_LEASE_MAX_AGE_S,
+# so any reserved dispatch happens inside a heartbeat-covered span.
+_DISPATCHER_ID = str(uuid.uuid4())
+DISPATCHER_HEARTBEAT_INTERVAL_S = 30.0
+DISPATCHER_LEASE_MAX_AGE_S = 90.0
+
+_DISPATCHER_REGISTER_SQL = """
+    INSERT INTO execution_dispatchers (id, host, pid, started_at, enforces_reservations)
+    VALUES (CAST(:id AS uuid), :host, :pid, :started_at, TRUE)
+    ON CONFLICT (id) DO NOTHING
+"""
+_DISPATCHER_IDENTITY_SQL = """
+    SELECT host, pid, started_at, enforces_reservations
+      FROM execution_dispatchers WHERE id = CAST(:id AS uuid)
+"""
+
+
+class _DispatcherIdentityMismatch(Exception):
+    """The stored dispatcher row is not this process; never adopt it."""
+
+
+def _dispatcher_row_is_ours(row, identity) -> bool:
+    if row is None:
+        return False
+    mapping = getattr(row, "_mapping", row)
+    stored_started = mapping["started_at"]
+    if stored_started is None:
+        return False
+    if stored_started.tzinfo is None:
+        stored_started = stored_started.replace(tzinfo=timezone.utc)
+    return bool(
+        mapping["enforces_reservations"] is True
+        and mapping["host"] == identity["host"]
+        and mapping["pid"] == identity["pid"]
+        and stored_started == identity["started_at"]
+    )
+_DISPATCHER_HEARTBEAT_SQL = """
+    INSERT INTO execution_dispatcher_heartbeats (dispatcher_id, beat_at)
+    VALUES (CAST(:id AS uuid), clock_timestamp())
+"""
+_DISPATCHER_HEARTBEAT_TOUCH_SQL = """
+    UPDATE execution_dispatchers SET heartbeat_at = clock_timestamp()
+     WHERE id = CAST(:id AS uuid)
+"""
+
+_DISPATCH_RESERVATION_INSERT_SQL = """
+    INSERT INTO execution_dispatch_reservations (
+        id, execution_intent_id, live_strategy_id, source_account,
+        canonical_contract, resolved_contract, requested_action,
+        requested_quantity, dispatch_attempt, dispatcher_started_at, dispatcher_pid,
+        dispatcher_id
+    ) VALUES (
+        CAST(:id AS uuid), CAST(:execution_intent_id AS uuid), :live_strategy_id, :source_account,
+        :canonical_contract, :resolved_contract, :requested_action,
+        :requested_quantity, :dispatch_attempt, :dispatcher_started_at, :dispatcher_pid,
+        CAST(:dispatcher_id AS uuid)
+    )
+"""
 
 
 def _et_day_utc_bounds(day: date) -> tuple[datetime, datetime]:
@@ -6841,6 +6908,23 @@ class StrategyExecutor:
         if _sl_overlap_exit and self.broker == "crosstrade":
             _dispatch_tp_ticks = 0
             _dispatch_sl_ticks = 0
+        # #2134 (Sol round 2): the unconfirmed-entry quarantine is claimed before
+        # the send. If THIS call newly claimed it and the send is then
+        # definitively prevented (no webhook in this call at all), nothing would
+        # ever release it — no live_orders row or pending entry exists — so it
+        # is unwound. A quarantine that pre-existed this call is never touched,
+        # and once any webhook went out (e.g. attempt 1 of a transient retry)
+        # the outcome is no longer "definitively not dispatched".
+        _quarantine_acquired_at = None
+        _crosstrade_send_started = False
+
+        async def _unwind_pre_send_quarantine(reason: str) -> None:
+            if _quarantine_acquired_at is None or _crosstrade_send_started:
+                return
+            await asyncio.to_thread(
+                self._unwind_unconfirmed_entry_quarantine, strategy, _quarantine_acquired_at, reason,
+            )
+
         for attempt in range(1, 3):
             _order_format_used = None
             # #1943: do not create an unresolved-entry quarantine for a row that
@@ -6870,15 +6954,29 @@ class StrategyExecutor:
             if authorization_revision is not None:
                 strategy.authorization_revision = authorization_revision
             if self.broker == "crosstrade":
+                # #2134: a stale/unregistered dispatcher lease would refuse the
+                # reservation below. Check it BEFORE claiming the quarantine so
+                # a lease outage never strands a flat seat quarantined.
+                if not self._dispatcher_lease_fresh():
+                    log.critical(
+                        "ct_entry_dispatch_blocked_dispatcher_lease: strategy_id=%d instrument=%s",
+                        strategy.id, instrument,
+                    )
+                    await _unwind_pre_send_quarantine("dispatcher_lease_stale")
+                    return
                 # Persist the entry gate BEFORE the fire-and-forget webhook.
                 # A process crash after an accepted send must restart into a
                 # quarantined seat rather than treat the broker outcome as flat.
+                quarantine_preexisting = strategy.orphan_quarantined_at is not None
                 if not await asyncio.to_thread(self._quarantine_unconfirmed_entry, strategy, instrument, 0):
                     log.critical(
                         "ct_entry_dispatch_blocked_unpersisted_gate: strategy_id=%d instrument=%s",
                         strategy.id, instrument,
                     )
+                    await _unwind_pre_send_quarantine("quarantine_gate_unpersisted")
                     return
+                if not quarantine_preexisting and _quarantine_acquired_at is None:
+                    _quarantine_acquired_at = strategy.orphan_quarantined_at
                 _order_format_used = self._resolve_crosstrade_order_format(strategy)
                 if _order_format_used == "limit" and not self._crosstrade_limit_eligible(
                     _dispatch_tp_ticks, _dispatch_sl_ticks, entry_price, getattr(strategy, "tick_size", None),
@@ -6922,6 +7020,7 @@ class StrategyExecutor:
                         "entry_dispatch_suppressed: strategy_id=%d reason=authorization_changed",
                         strategy.id,
                     )
+                    await _unwind_pre_send_quarantine("authorization_changed")
                     return
                 if authorization_revision != getattr(strategy, "authorization_revision", 0):
                     log.warning(
@@ -6930,8 +7029,44 @@ class StrategyExecutor:
                         strategy.id, getattr(strategy, "authorization_revision", 0),
                         authorization_revision,
                     )
+                    await _unwind_pre_send_quarantine("authorization_revision_changed_at_dispatch")
                     return
 
+                # #2134: durable pre-dispatch reservation, written synchronously
+                # (PRE_SEND-bounded) for EVERY attempt immediately before the
+                # webhook. Unlike the shadow intent it is never dropped: a failed
+                # write blocks the dispatch exactly like the quarantine gate, so
+                # the native-rejection linker can prove shared-seat co-tenants
+                # had no in-flight entry dispatch.
+                try:
+                    reserved = await asyncio.to_thread(
+                        self._reserve_entry_dispatch, strategy,
+                        instrument=instrument, action=action, quantity=quantity,
+                        execution_intent_id=(
+                            str(shadow_intent.id) if shadow_intent is not None else None
+                        ),
+                        attempt=attempt,
+                    )
+                except Exception as exc:  # noqa: BLE001 — unknown write outcome blocks send
+                    log.critical(
+                        "entry_dispatch_reservation_failed: strategy_id=%s error_type=%s",
+                        getattr(strategy, "id", "?"), type(exc).__name__,
+                    )
+                    reserved = False
+                if not reserved:
+                    log.critical(
+                        "ct_entry_dispatch_blocked_unreserved: strategy_id=%d instrument=%s attempt=%d",
+                        strategy.id, instrument, attempt,
+                    )
+                    # Safe to unwind even when the reservation INSERT timed out
+                    # with an unknown commit outcome: either way no webhook was
+                    # sent by this call, so the seat is provably flat from this
+                    # dispatch. A committed-but-unacknowledged reservation only
+                    # makes the linker more conservative (extra co-tenant row).
+                    await _unwind_pre_send_quarantine("reservation_refused")
+                    return
+
+                _crosstrade_send_started = True
                 try:
                     result = await self._execute_crosstrade(
                         strategy, action, quantity, _dispatch_tp_ticks, _dispatch_sl_ticks, instrument,
@@ -17350,6 +17485,223 @@ class StrategyExecutor:
         )
         return True
 
+    def _unwind_unconfirmed_entry_quarantine(
+        self, strategy: LiveStrategy, acquired_at: datetime, reason: str,
+    ) -> bool:
+        """#2134 (Sol round 2): release a quarantine THIS dispatch claimed but never used.
+
+        Only called when no webhook was sent by the claiming call. Conditional on
+        the exact timestamp this call wrote and on recovery not being suppressed,
+        so a quarantine re-armed or escalated by anything else is never cleared.
+        Bounded by the PRE_SEND timeouts; runtime state is cleared only on a
+        confirmed single-row update. Any failure keeps the quarantine (fail
+        closed) and is logged critical.
+        """
+        from sqlalchemy import text
+
+        try:
+            with get_db_bounded(
+                statement_timeout=PRE_SEND_STATEMENT_TIMEOUT,
+                lock_timeout=PRE_SEND_LOCK_TIMEOUT,
+            ) as db:
+                result = db.execute(
+                    text("""
+                        UPDATE live_strategies
+                        SET orphan_quarantined_at = NULL, updated_at = NOW()
+                        WHERE id = :id
+                          AND orphan_quarantined_at = :acquired_at
+                          AND orphan_recovery_suppressed = FALSE
+                    """),
+                    {"id": strategy.id, "acquired_at": acquired_at},
+                )
+            rowcount = getattr(result, "rowcount", 0)
+        except Exception as error:  # noqa: BLE001 — keep the quarantine
+            log.critical(
+                "unconfirmed_entry_quarantine_unwind_failed: strategy_id=%d reason=%s error_type=%s "
+                "— quarantine kept",
+                strategy.id, reason, type(error).__name__,
+            )
+            return False
+        if rowcount != 1:
+            log.critical(
+                "unconfirmed_entry_quarantine_unwind_not_applied: strategy_id=%d reason=%s rowcount=%s "
+                "— quarantine kept",
+                strategy.id, reason, rowcount,
+            )
+            return False
+        if strategy.orphan_quarantined_at == acquired_at:
+            strategy.orphan_quarantined_at = None
+        log.warning(
+            "unconfirmed_entry_quarantine_unwound: strategy_id=%d reason=%s — no webhook was sent",
+            strategy.id, reason,
+        )
+        return True
+
+    def _dispatcher_lease_fresh(self) -> bool:
+        """#2134: True only while registered with a heartbeat younger than the max age."""
+        last_ok = getattr(self, "_dispatcher_lease_ok_at", None)
+        if not getattr(self, "_dispatcher_registered", False) or last_ok is None:
+            return False
+        return 0 <= _time_mod.monotonic() - last_ok <= DISPATCHER_LEASE_MAX_AGE_S
+
+    def _register_dispatcher(self) -> bool:
+        """#2134: register this process as the reservation-enforcing dispatcher.
+
+        Bounded by the PRE_SEND timeouts. Registration plus the first heartbeat
+        commit together; on any failure entries stay blocked (reservations are
+        refused) and the lease loop retries.
+
+        Idempotent (Sol round 3): a commit whose ack was lost leaves our row in
+        place, so the retry inserts ON CONFLICT DO NOTHING and then verifies the
+        stored row is THIS process (host, pid, started_at, enforcing) before
+        marking the lease registered. A mismatch keeps entries blocked.
+        """
+        from sqlalchemy import text
+        import socket
+
+        identity = {
+            "id": _DISPATCHER_ID, "host": socket.gethostname() or "unknown",
+            "pid": os.getpid(), "started_at": _DISPATCHER_STARTED_AT,
+        }
+        try:
+            with get_db_bounded(
+                statement_timeout=PRE_SEND_STATEMENT_TIMEOUT,
+                lock_timeout=PRE_SEND_LOCK_TIMEOUT,
+            ) as db:
+                db.execute(text(_DISPATCHER_REGISTER_SQL), identity)
+                stored = db.execute(text(_DISPATCHER_IDENTITY_SQL), {"id": _DISPATCHER_ID}).fetchone()
+                if not _dispatcher_row_is_ours(stored, identity):
+                    # Rolls back (no heartbeat); impossible with a fresh uuid.
+                    raise _DispatcherIdentityMismatch()
+                db.execute(text(_DISPATCHER_HEARTBEAT_SQL), {"id": _DISPATCHER_ID})
+        except _DispatcherIdentityMismatch:
+            log.critical(
+                "dispatcher_registration_identity_mismatch: dispatcher_id=%s — entries blocked",
+                _DISPATCHER_ID,
+            )
+            return False
+        except Exception as error:  # noqa: BLE001 — unregistered blocks entries
+            log.critical(
+                "dispatcher_registration_failed: dispatcher_id=%s error_type=%s — entries blocked",
+                _DISPATCHER_ID, type(error).__name__,
+            )
+            return False
+        self._dispatcher_registered = True
+        self._dispatcher_lease_ok_at = _time_mod.monotonic()
+        log.info("dispatcher_registered: dispatcher_id=%s pid=%d", _DISPATCHER_ID, os.getpid())
+        return True
+
+    def _dispatcher_heartbeat(self) -> bool:
+        """#2134: append one heartbeat; only success refreshes the lease."""
+        from sqlalchemy import text
+
+        try:
+            with get_db_bounded(
+                statement_timeout=PRE_SEND_STATEMENT_TIMEOUT,
+                lock_timeout=PRE_SEND_LOCK_TIMEOUT,
+            ) as db:
+                db.execute(text(_DISPATCHER_HEARTBEAT_SQL), {"id": _DISPATCHER_ID})
+                result = db.execute(text(_DISPATCHER_HEARTBEAT_TOUCH_SQL), {"id": _DISPATCHER_ID})
+                if getattr(result, "rowcount", 0) != 1:
+                    raise RuntimeError("dispatcher row missing")
+        except Exception as error:  # noqa: BLE001 — a stale lease blocks entries
+            log.critical(
+                "dispatcher_heartbeat_failed: dispatcher_id=%s error_type=%s",
+                _DISPATCHER_ID, type(error).__name__,
+            )
+            return False
+        self._dispatcher_lease_ok_at = _time_mod.monotonic()
+        return True
+
+    async def _dispatcher_lease_loop(self) -> None:
+        """#2134: keep the dispatcher lease fresh off the event loop (~30s)."""
+        while self.running:
+            try:
+                if getattr(self, "_dispatcher_registered", False):
+                    await asyncio.to_thread(self._dispatcher_heartbeat)
+                else:
+                    await asyncio.to_thread(self._register_dispatcher)
+            except Exception as error:  # noqa: BLE001 — loop must survive
+                log.critical(
+                    "dispatcher_lease_loop_error: error_type=%s", type(error).__name__,
+                )
+            await asyncio.sleep(DISPATCHER_HEARTBEAT_INTERVAL_S)
+
+    def _reserve_entry_dispatch(
+        self, strategy: LiveStrategy, *, instrument: str, action: str, quantity: int,
+        execution_intent_id: Optional[str], attempt: int,
+    ) -> bool:
+        """#2134: durably reserve one CrossTrade entry dispatch BEFORE the webhook.
+
+        Append-only INSERT bounded by the PRE_SEND timeouts. Returns False (and
+        the caller blocks the dispatch) on any failure, including a missing
+        table: the migration must be applied before this code is deployed. The
+        dated NT contract is resolved here through the production resolver; a
+        resolution failure is recorded as NULL (the linker then falls back to
+        read-time resolution) and never blocks the dispatch by itself.
+        """
+        from sqlalchemy import text
+
+        if not self._dispatcher_lease_fresh():
+            log.critical(
+                "entry_dispatch_reservation_failed: strategy_id=%s error_type=dispatcher_lease_stale",
+                getattr(strategy, "id", "?"),
+            )
+            return False
+        account = str(getattr(strategy, "broker_account_name", "") or "").strip()
+        if not account:
+            log.critical(
+                "entry_dispatch_reservation_failed: strategy_id=%s error_type=blank_account",
+                getattr(strategy, "id", "?"),
+            )
+            return False
+        resolved_contract = None
+        try:
+            resolver = getattr(getattr(self, "ct_trader", None), "_instrument_for_nt", None)
+            if callable(resolver):
+                from src.live.stale_tick_detector import canonical_nt_contract
+
+                resolved_contract = canonical_nt_contract(resolver(instrument)) or None
+        except Exception as exc:  # noqa: BLE001 — NULL contract is a safe fallback
+            log.warning(
+                "entry_dispatch_reservation_contract_unresolved: strategy_id=%s instrument=%s error_type=%s",
+                getattr(strategy, "id", "?"), instrument, type(exc).__name__,
+            )
+            resolved_contract = None
+        params = {
+            "id": str(uuid.uuid4()),
+            "execution_intent_id": execution_intent_id,
+            "live_strategy_id": int(strategy.id),
+            "source_account": account,
+            "canonical_contract": instrument,
+            "resolved_contract": resolved_contract,
+            "requested_action": action,
+            "requested_quantity": int(quantity),
+            "dispatch_attempt": int(attempt),
+            "dispatcher_started_at": _DISPATCHER_STARTED_AT,
+            "dispatcher_pid": os.getpid(),
+            "dispatcher_id": _DISPATCHER_ID,
+        }
+        try:
+            with get_db_bounded(
+                statement_timeout=PRE_SEND_STATEMENT_TIMEOUT,
+                lock_timeout=PRE_SEND_LOCK_TIMEOUT,
+            ) as db:
+                result = db.execute(text(_DISPATCH_RESERVATION_INSERT_SQL), params)
+            if getattr(result, "rowcount", 0) != 1:
+                log.critical(
+                    "entry_dispatch_reservation_failed: strategy_id=%s error_type=not_inserted",
+                    strategy.id,
+                )
+                return False
+        except Exception as error:  # noqa: BLE001 — unknown persistence blocks send
+            log.critical(
+                "entry_dispatch_reservation_failed: strategy_id=%s error_type=%s",
+                strategy.id, type(error).__name__,
+            )
+            return False
+        return True
+
     def _quarantine_failed_flatten(
         self, strategy: LiveStrategy, ct_instrument: str, *,
         suppress_recovery: bool = False,
@@ -25534,6 +25886,15 @@ class StrategyExecutor:
             loop.add_signal_handler(
                 sig, lambda s=sig: asyncio.create_task(self._graceful_shutdown(s))
             )
+
+        # #2134: register the dispatcher lease before anything can dispatch,
+        # then keep it fresh. Until registration succeeds every CrossTrade
+        # entry reservation is refused (entries blocked; exits unaffected).
+        await asyncio.to_thread(self._register_dispatcher)
+        self._dispatcher_lease_task = asyncio.create_task(self._dispatcher_lease_loop())
+        self._dispatcher_lease_task.add_done_callback(
+            lambda t: self._on_critical_task_done("dispatcher_lease", t)
+        )
 
         # V4.1.41 / issue #252 M3: probe alert_dedup table at startup.
         # Fail-OPEN dedup helper silently degrades to permanent spam if the

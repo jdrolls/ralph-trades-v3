@@ -111,6 +111,9 @@ def _make_executor() -> StrategyExecutor:
     # Entry dispatch's post-send orphan check is unrelated to these timing
     # tests; keep the fixture fully local and avoid its DB-backed quarantine.
     ex._quarantine_unconfirmed_entry = MagicMock(return_value=True)
+    # #2134: the durable pre-dispatch reservation is a DB write; stub it like the quarantine gate.
+    ex._reserve_entry_dispatch = MagicMock(return_value=True)
+    ex._dispatcher_lease_fresh = MagicMock(return_value=True)
     return ex
 
 
