@@ -101,7 +101,10 @@ exec "$@"
 EOF
     cat > "$FIXTURE/bin/flock" <<'EOF'
 #!/usr/bin/env bash
-[[ "${FLOCK_FAIL_FD:-}" == "${2:-}" ]] && exit 1
+echo "$*" >> "${FLOCK_LOG:-/dev/null}"
+[[ "${FLOCK_FAIL_FD:-}" == "${!#}" ]] && exit 1
+# Simulates a sweep that completed while this run waited on the lock.
+[[ -n "${FLOCK_TOUCH_ON_ACQUIRE:-}" ]] && touch "$FLOCK_TOUCH_ON_ACQUIRE"
 exit 0
 EOF
     # Issue #1781: notify.sh resolves its audit-writer interpreter via
@@ -119,7 +122,7 @@ EOF
 
 run_wrapper() {
     local mode="$1"; shift
-    CASE_MODE="$mode" ENGINE_ACTIVE="${ENGINE_ACTIVE:-1}" NEVER_ACTIVE="${NEVER_ACTIVE:-0}" FLOCK_FAIL_FD="${FLOCK_FAIL_FD:-}" CURL_EXIT_CODE="${CURL_EXIT_CODE:-0}" CURL_HTTP_CODE="${CURL_HTTP_CODE:-200}" \
+    CASE_MODE="$mode" ENGINE_ACTIVE="${ENGINE_ACTIVE:-1}" NEVER_ACTIVE="${NEVER_ACTIVE:-0}" FLOCK_FAIL_FD="${FLOCK_FAIL_FD:-}" FLOCK_LOG="$FIXTURE/flock.log" FLOCK_TOUCH_ON_ACQUIRE="${FLOCK_TOUCH_ON_ACQUIRE:-}" WEEKEND_REFRESH_LOCK_WAIT_SECONDS="${WEEKEND_REFRESH_LOCK_WAIT_SECONDS:-64800}" CURL_EXIT_CODE="${CURL_EXIT_CODE:-0}" CURL_HTTP_CODE="${CURL_HTTP_CODE:-200}" \
     TELEGRAM_BOT_TOKEN=stub-token TELEGRAM_CHAT_ID=stub-chat \
     WATCHDOG_QUERY_FAIL="${WATCHDOG_QUERY_FAIL:-0}" WATCHDOG_PROGRESS="${WATCHDOG_PROGRESS:-0|0}" REFRESHED_COUNT="${REFRESHED_COUNT:-1100}" REFRESHED_COUNT_FAIL="${REFRESHED_COUNT_FAIL:-0}" BULK_SLEEP="${BULK_SLEEP:-0}" COHORT_SIZE="${COHORT_SIZE:-1200}" COHORT_SIZE_TOTAL="${COHORT_SIZE_TOTAL:-1200}" COHORT_SIZE_FAIL="${COHORT_SIZE_FAIL:-0}" \
     SYSTEMCTL_LOG="$FIXTURE/systemctl.log" SYSTEMCTL_STATE="$FIXTURE/systemctl-state" PSQL_LOG="$FIXTURE/psql.log" PYTHON_LOG="$FIXTURE/python.log" TIMEOUT_LOG="$FIXTURE/timeout.log" CURL_LOG="$FIXTURE/curl.log" CURL_TEXT_LOG="$FIXTURE/curl-text.log" \
@@ -181,7 +184,44 @@ success_reaches_refresh_and_restart() {
 }
 warning_is_nonfatal() { local rc=0; make_fixture; run_wrapper warning || rc=$?; [[ "$rc" -eq 0 && -f "$FIXTURE/engine/state/complete" ]] && ok 'cache warning is nonfatal' || bad "warning path (rc=$rc)"; rm -rf "$FIXTURE"; }
 refresh_failure_restarts_without_marker() { local rc=0; make_fixture; run_wrapper bulk-fail || rc=$?; if [[ "$rc" -eq 6 && -f "$FIXTURE/systemctl-state.started" && ! -f "$FIXTURE/engine/state/complete" ]]; then ok 'failed sweep restarts without completion marker'; else bad "failed sweep posture (rc=$rc)"; fi; rm -rf "$FIXTURE"; }
-lock_contention_skips() { local fd="$1" label="$2" rc=0; make_fixture; FLOCK_FAIL_FD="$fd" run_wrapper healthy || rc=$?; if [[ "$rc" -eq 0 && ! -s "$FIXTURE/systemctl.log" && ! -s "$FIXTURE/python.log" ]]; then ok "$label contention skips"; else bad "$label contention (rc=$rc)"; fi; rm -rf "$FIXTURE"; }
+# Issue #1872: contention is waited out (bounded flock -w), and a skip is silent only
+# while the last full-population sweep is fresh; a stale or missing marker pages.
+lock_contention_skips() { local fd="$1" label="$2" rc=0; make_fixture; printf '{"coverage":"full"}\n' > "$FIXTURE/engine/state/complete"; FLOCK_FAIL_FD="$fd" run_wrapper healthy || rc=$?; if [[ "$rc" -eq 0 && ! -s "$FIXTURE/systemctl.log" && ! -s "$FIXTURE/python.log" && ! -s "$FIXTURE/curl.log" ]]; then ok "$label contention skips silently while the last sweep is fresh"; else bad "$label contention (rc=$rc)"; fi; rm -rf "$FIXTURE"; }
+lock_contention_pages_when_stale() {
+    local fd="$1" label="$2" rc=0; make_fixture; touch -t 200001010000 "$FIXTURE/engine/state/complete"; FLOCK_FAIL_FD="$fd" run_wrapper healthy || rc=$?
+    if [[ "$rc" -eq 75 && ! -s "$FIXTURE/systemctl.log" && ! -s "$FIXTURE/python.log" ]] \
+        && grep -q 'Weekend Refresh STARVED' "$FIXTURE/curl-text.log" && ! grep -q 'Weekend Refresh: FAILED' "$FIXTURE/curl-text.log" \
+        && [[ "$(grep -c 'Weekend Refresh' "$FIXTURE/curl-text.log")" -eq 1 ]]; then
+        ok "$label starvation with a stale sweep pages once and leaves the engine alone"
+    else bad "$label stale starvation (rc=$rc; text=$(cat "$FIXTURE/curl-text.log" 2>/dev/null))"; fi
+    rm -rf "$FIXTURE"
+}
+lock_contention_pages_when_never_completed() {
+    local rc=0; make_fixture; rm -f "$FIXTURE/engine/state/complete"; FLOCK_FAIL_FD=8 run_wrapper healthy || rc=$?
+    if [[ "$rc" -eq 75 && ! -s "$FIXTURE/systemctl.log" ]] && grep -q 'Weekend Refresh STARVED' "$FIXTURE/curl-text.log" && grep -q 'never ago' "$FIXTURE/curl-text.log"; then ok 'starvation with no completed sweep on record pages'; else bad "never-completed starvation (rc=$rc)"; fi
+    rm -rf "$FIXTURE"
+}
+lock_contention_pages_when_last_sweep_partial() {
+    local rc=0; make_fixture; printf '{"coverage":"partial"}\n' > "$FIXTURE/engine/state/complete"; FLOCK_FAIL_FD=8 run_wrapper healthy || rc=$?
+    if [[ "$rc" -eq 75 && ! -s "$FIXTURE/systemctl.log" ]] && grep -q 'Weekend Refresh STARVED' "$FIXTURE/curl-text.log"; then ok 'a fresh but partial-coverage marker does not suppress the starvation page'; else bad "partial-marker starvation (rc=$rc)"; fi
+    rm -rf "$FIXTURE"
+}
+lock_acquisition_waits_with_configured_bound() {
+    local rc=0; make_fixture; WEEKEND_REFRESH_LOCK_WAIT_SECONDS=1234 run_wrapper healthy || rc=$?
+    if [[ "$rc" -eq 0 ]] && grep -qx -- '-w 1234 8' "$FIXTURE/flock.log" && grep -qx -- '-w 1234 9' "$FIXTURE/flock.log"; then ok 'both locks are acquired with the bounded wait, not -n'; else bad "lock wait argv (rc=$rc; $(cat "$FIXTURE/flock.log" 2>/dev/null))"; fi
+    rm -rf "$FIXTURE"
+}
+catchup_rechecks_marker_after_waiting() {
+    local rc=0; make_fixture; touch -t 200001010000 "$FIXTURE/engine/state/complete"
+    FLOCK_TOUCH_ON_ACQUIRE="$FIXTURE/engine/state/complete" WEEKEND_REFRESH_SKIP_IF_COMPLETED_WITHIN_HOURS=96 run_wrapper healthy || rc=$?
+    if [[ "$rc" -eq 0 && -s "$FIXTURE/flock.log" && ! -s "$FIXTURE/systemctl.log" && ! -s "$FIXTURE/python.log" ]]; then ok 'catch-up that waited out a completing sweep skips instead of re-running'; else bad "post-lock marker recheck (rc=$rc)"; fi
+    rm -rf "$FIXTURE"
+}
+lock_wait_tunable_is_validated() {
+    local rc=0; make_fixture; WEEKEND_REFRESH_LOCK_WAIT_SECONDS=forever run_wrapper healthy || rc=$?
+    if [[ "$rc" -ne 0 && ! -s "$FIXTURE/systemctl.log" && ! -s "$FIXTURE/flock.log" ]]; then ok 'non-numeric lock wait aborts before any lock or engine touch'; else bad "lock wait validation (rc=$rc)"; fi
+    rm -rf "$FIXTURE"
+}
 partial_exclusion_proceeds() {
     local rc=0 args; make_fixture; run_wrapper partial || rc=$?; args="$(cat "$FIXTURE/python.log")"
     if [[ "$rc" -eq 0 && "$args" == *'--instruments ES,CL,YM'* && "$args" != *'--instruments ES,NQ,CL,YM'* && -f "$FIXTURE/systemctl-state.started" ]]; then ok 'partial exclusion refreshes surviving instruments only'; else bad "partial exclusion (rc=$rc; args=$args)"; fi
@@ -509,6 +549,13 @@ warning_is_nonfatal
 refresh_failure_restarts_without_marker
 lock_contention_skips 8 'weekend flock'
 lock_contention_skips 9 'nightly-batch flock'
+lock_contention_pages_when_stale 8 'weekend flock'
+lock_contention_pages_when_stale 9 'nightly-batch flock'
+lock_contention_pages_when_never_completed
+lock_contention_pages_when_last_sweep_partial
+lock_acquisition_waits_with_configured_bound
+lock_wait_tunable_is_validated
+catchup_rechecks_marker_after_waiting
 partial_exclusion_proceeds
 full_population_completion_says_full
 partial_completion_is_not_reportable_as_full
