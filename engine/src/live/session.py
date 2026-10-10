@@ -457,19 +457,27 @@ BACKTEST_FLATTEN_AT_ET = time(16, 59)
 
 
 def firm_flatten_at(
-    firms, declared_flat_by_et: "Mapping[str, time]",
+    firms, declared_flat_by_et: "Mapping[str, time]", *, has_prop_account: bool = False,
 ) -> Optional[time]:
     """Faithful-mode forced-exit time (ET) for a seat's prop firms (#2178).
 
-    * no prop firm (sim / bench seat): the backtest close, 16:59 ET;
+    ``firms`` is every non-terminal ``prop_farm_accounts.firm`` on the seat's sim
+    account (NOT filtered on ``account_name``); ``has_prop_account`` is whether
+    any such row exists.
+
+    * NO prop account at all (sim / bench seat): the backtest close, 16:59 ET;
     * every firm has a declared ``flat_by_et``: the earliest of those and 16:59;
-    * any firm WITHOUT a declared value: ``None`` — the caller keeps the legacy
-      ``session_end`` flatten (safe default; never hold to an unsourced close).
+    * otherwise ``None`` — the caller keeps the legacy ``session_end`` flatten
+      (fail closed): a prop account whose firm is missing/blank or undeclared,
+      or ``has_prop_account`` with no firm resolved, never holds to 16:59.
     Firm names are compared lower-cased and stripped.
     """
-    names = {str(f).strip().lower() for f in (firms or ()) if f and str(f).strip()}
+    raw = list(firms or ())
+    if any(f is None or not str(f).strip() for f in raw):
+        return None
+    names = {str(f).strip().lower() for f in raw}
     if not names:
-        return BACKTEST_FLATTEN_AT_ET
+        return None if has_prop_account else BACKTEST_FLATTEN_AT_ET
     if any(name not in declared_flat_by_et for name in names):
         return None
     return min([BACKTEST_FLATTEN_AT_ET] + [declared_flat_by_et[name] for name in names])
@@ -540,6 +548,7 @@ def exit_session_for(
     backtest_faithful: bool,
     firms=(),
     declared_flat_by_et: "Optional[Mapping[str, time]]" = None,
+    has_prop_account: bool = False,
 ) -> Optional[SessionConfig]:
     """The session that governs a seat's FORCED session exits (#2178).
 
@@ -552,7 +561,9 @@ def exit_session_for(
     """
     if session is None or not backtest_faithful:
         return session
-    flatten_at = firm_flatten_at(firms, declared_flat_by_et or {})
+    flatten_at = firm_flatten_at(
+        firms, declared_flat_by_et or {}, has_prop_account=has_prop_account,
+    )
     if flatten_at is None:
         return session
     close = (

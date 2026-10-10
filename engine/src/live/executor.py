@@ -2520,6 +2520,11 @@ class LiveStrategy:
     # phantom .v.0 path the #550 family exists to kill. Defaults False so bench /
     # SimRalph seats (no prop row) keep byte-identical phantom-path behavior.
     has_real_prop_account: bool = False
+    # #2178: firms of every non-terminal prop_farm_accounts row on this sim
+    # account (same predicate as has_real_prop_account; NOT account_name
+    # filtered). A None entry is a prop row with no firm. Load-time, like
+    # has_real_prop_account. Drives the faithful forced-exit deadline.
+    prop_firms: list = field(default_factory=list)
 
 
 class StrategyExecutor:
@@ -3710,7 +3715,20 @@ class StrategyExecutor:
                                      'eval', 'eval_passed', 'pa_pending',
                                      'pa_active', 'funded', 'payout_received'
                                  )
-                           ) AS has_real_prop_account
+                           ) AS has_real_prop_account,
+                           -- #2178: firms of EVERY non-terminal prop row (same
+                           -- predicate as has_real_prop_account, no account_name
+                           -- filter; a NULL firm is kept as an unresolvable
+                           -- marker) for the faithful forced-exit deadline.
+                           COALESCE((
+                               SELECT array_agg(DISTINCT pfa_firm.firm)
+                               FROM prop_farm_accounts pfa_firm
+                               WHERE pfa_firm.sim_account_id = sa.id
+                                 AND pfa_firm.status IN (
+                                     'eval', 'eval_passed', 'pa_pending',
+                                     'pa_active', 'funded', 'payout_received'
+                                 )
+                           ), ARRAY[]::text[]) AS prop_firms
                     FROM live_strategies ls
                     JOIN winners w ON w.id = ls.winner_id
                     JOIN strategy_types st ON st.id = w.strategy_type_id
@@ -3956,6 +3974,8 @@ class StrategyExecutor:
                 ),
                 # #553: balance/account_name-independent real-account flag.
                 has_real_prop_account=bool(row.has_real_prop_account),
+                # #2178: every non-terminal prop row's firm (None = unresolvable).
+                prop_firms=list(getattr(row, "prop_firms", None) or []),
             )
 
             if strat.follower_accounts:
@@ -14979,14 +14999,17 @@ class StrategyExecutor:
             return session
         from src.core.firm_configs import FIRM_FLAT_BY_ET
 
-        # follower_firms: the non-terminal prop_farm_accounts rows joined on
-        # sim_account_id at load_strategies (no hot-path query).
-        firms = tuple(getattr(strategy, "follower_firms", None) or ())
+        # prop_firms / has_real_prop_account: every non-terminal
+        # prop_farm_accounts row on the seat's sim account, loaded at
+        # load_strategies (no hot-path query). Fails closed to the legacy
+        # session_end flatten when a prop seat's firm is unresolved/undeclared.
+        firms = tuple(getattr(strategy, "prop_firms", None) or ())
         exit_session = exit_session_for(
             session,
             backtest_faithful=True,
             firms=firms,
             declared_flat_by_et=FIRM_FLAT_BY_ET,
+            has_prop_account=getattr(strategy, "has_real_prop_account", False) is True,
         )
         if exit_session is session:
             logged = self.__dict__.setdefault("_undeclared_firm_close_logged", set())
@@ -14994,9 +15017,10 @@ class StrategyExecutor:
             if key not in logged:
                 logged.add(key)
                 log.warning(
-                    "faithful_exit_firm_close_undeclared: strategy_id=%d firms=%s; "
-                    "keeping the legacy session_end flatten (%s)",
-                    strategy.id, ",".join(firms), session.end_time,
+                    "faithful_exit_firm_close_unresolved: strategy_id=%d firms=%s "
+                    "has_prop_account=%s; keeping the legacy session_end flatten (%s)",
+                    strategy.id, ",".join(str(f) for f in firms),
+                    getattr(strategy, "has_real_prop_account", False), session.end_time,
                 )
         return exit_session
 

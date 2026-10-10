@@ -54,16 +54,22 @@ def get_live_strategies(db):
                w.parameters, sa.name as account, ls.contract_size,
                ls.session_start, ls.session_end, ls.daily_pnl, ls.total_pnl,
                st.name as strategy_name,
-               -- #2178: same firm resolution as the executor's follower_firms
-               -- (non-terminal prop_farm_accounts rows on the seat's sim account).
+               -- #2178: same firm resolution as the executor's prop_firms /
+               -- has_real_prop_account (every non-terminal prop row, no
+               -- account_name filter; a NULL firm is kept as unresolvable).
                COALESCE((
                    SELECT array_agg(DISTINCT pfa.firm)
                    FROM prop_farm_accounts pfa
                    WHERE pfa.sim_account_id = sa.id
-                     AND pfa.account_name IS NOT NULL
                      AND pfa.status IN ('eval', 'eval_passed', 'pa_pending',
                                         'pa_active', 'funded', 'payout_received')
-               ), ARRAY[]::text[]) AS follower_firms
+               ), ARRAY[]::text[]) AS prop_firms,
+               EXISTS (
+                   SELECT 1 FROM prop_farm_accounts pfa
+                   WHERE pfa.sim_account_id = sa.id
+                     AND pfa.status IN ('eval', 'eval_passed', 'pa_pending',
+                                        'pa_active', 'funded', 'payout_received')
+               ) AS has_real_prop_account
         FROM live_strategies ls
         JOIN winners w ON ls.winner_id = w.id
         JOIN sim_accounts sa ON ls.sim_account_id = sa.id
@@ -186,8 +192,9 @@ def run_backtest_for_strategy(strategy_info: dict, target_date: date):
             strategy_info.get("session_end") or dtime(16, 0),
         ),
         backtest_faithful=getattr(get_settings(), "ralph_live_backtest_faithful", False) is True,
-        firms=[f.lower() for f in (strategy_info.get("follower_firms") or []) if f],
+        firms=list(strategy_info.get("prop_firms") or []),
         declared_flat_by_et=FIRM_FLAT_BY_ET,
+        has_prop_account=bool(strategy_info.get("has_real_prop_account")),
     )
     data_end_utc = audit_data_end_utc(target_date, exit_session)
 
