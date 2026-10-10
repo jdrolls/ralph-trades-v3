@@ -249,6 +249,15 @@ def plan_links_for_position(pos, linked_fills, candidate_fills, consumed):
                 continue
             if _norm_side(c.get("side")) != leg_side:
                 continue
+            # #2174: a fill the reconciler matched to a Ralph live_orders row is an ENTRY
+            # fill (every live_order is a Bracket entry). It can never be this position's
+            # CLOSE leg — on a same-strategy reversal the next position's entry sits
+            # seconds from this one's closed_at and would otherwise be proximity-linked
+            # as the exit. Since the reconciler now stamps entry links on closed positions,
+            # positions whose real exit is the NULL-classified #2049 session flatten join
+            # this cohort; this keeps their exit leg DEFERRED instead of mis-linked.
+            if leg_side == close_side and c.get("matched_order_id") is not None:
+                continue
             ce = _epoch(c.get("nt_time"))
             if ce is None:
                 continue
@@ -415,7 +424,7 @@ def _candidate_fills(db, account, instrument, win_start, win_end):
     from sqlalchemy import text
     return db.execute(
         text(
-            "SELECT id, side, price, quantity, nt_time "
+            "SELECT id, side, price, quantity, nt_time, matched_order_id "
             "FROM nt_executions "
             "WHERE matched_position_id IS NULL "
             "AND classification = 'matched_order' "
@@ -510,7 +519,7 @@ def run(db, args):
         linked_dicts = [{"side": _row_get(f, "side")} for f in linked]
         cand_dicts = [
             {"id": _row_get(c, "id"), "side": _row_get(c, "side"), "nt_time": _row_get(c, "nt_time"),
-             "quantity": _row_get(c, "quantity")}
+             "quantity": _row_get(c, "quantity"), "matched_order_id": _row_get(c, "matched_order_id")}
             for c in candidates
         ]
         to_link = plan_links_for_position(pos, linked_dicts, cand_dicts, consumed)
@@ -570,7 +579,7 @@ def run(db, args):
         linked_dicts = [{"side": _row_get(f, "side")} for f in linked]
         cand_dicts = [
             {"id": _row_get(c, "id"), "side": _row_get(c, "side"), "nt_time": _row_get(c, "nt_time"),
-             "quantity": _row_get(c, "quantity")}
+             "quantity": _row_get(c, "quantity"), "matched_order_id": _row_get(c, "matched_order_id")}
             for c in candidates
         ]
         to_link = plan_links_for_position(pos, linked_dicts, cand_dicts, consumed)
@@ -645,7 +654,7 @@ def verify_linkage(db, args, examined_ids=None) -> bool:
             linked_dicts = [{"side": _row_get(f, "side")} for f in linked]
             cand_dicts = [
                 {"id": _row_get(c, "id"), "side": _row_get(c, "side"), "nt_time": _row_get(c, "nt_time"),
-                 "quantity": _row_get(c, "quantity")}
+                 "quantity": _row_get(c, "quantity"), "matched_order_id": _row_get(c, "matched_order_id")}
                 for c in candidates
             ]
             if plan_links_for_position(pos, linked_dicts, cand_dicts, consumed):
