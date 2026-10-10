@@ -110,13 +110,15 @@ def test_generate_signals_excludes_non_entryable_close_window(monkeypatch):
 
 
 def test_signal_entryability_uses_bucket_completion_time():
-    """A 15m bar labeled 15:40 completes at the 15:55 ET entry cutoff."""
+    """#2180: entryability is the executor's / selection mask's entry probe — the 15m
+    bucket's backtest scan bar (label + 15m) + one 1m bar. A bar labelled 15:38 ET is
+    probed at 15:54 (entryable); 15:39 at 15:55, the RTH entry cutoff (refused)."""
     audit = load_post_market_audit_module()
     from src.live.session import get_session_config
 
     session = get_session_config()
-    assert audit._signal_is_live_entryable(_utc(2026, 6, 17, 19, 39), session, "15m")
-    assert not audit._signal_is_live_entryable(_utc(2026, 6, 17, 19, 40), session, "15m")
+    assert audit._signal_is_live_entryable(_utc(2026, 6, 17, 19, 38), session, "15m")
+    assert not audit._signal_is_live_entryable(_utc(2026, 6, 17, 19, 39), session, "15m")
 
 
 def test_session_bounds_support_wrap_sessions():

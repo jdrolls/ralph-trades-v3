@@ -881,15 +881,28 @@ def _session_bounds_utc(target_date: date, session) -> tuple[pd.Timestamp, pd.Ti
     return pd.Timestamp(start_et.astimezone(pytz.utc)), pd.Timestamp(end_et.astimezone(pytz.utc))
 
 
-def _signal_is_live_entryable(signal_time, session, base_tf: str) -> bool:
-    """Mirror executor entryability for a signal bar.
+def _signal_is_live_entryable(signal_time, session, base_tf: str, *,
+                              multi_timeframe: bool = False) -> bool:
+    """Mirror executor entryability for a signal bar — EXACTLY the executor's predicate.
 
-    The executor can only see a signal after its base-timeframe bucket completes,
-    and it checks ``SessionConfig.can_enter()`` before signal generation.
+    #2180: the executor refuses a signal whose backtest ENTRY bar is outside the
+    session (``_signal_entry_in_session``, mirroring the selection backtest's
+    ``mask_signals_to_entry_session``): ``can_enter`` at the signal's 1m scan bar
+    + 60s. This used to probe the bucket CLOSE (label + base_tf), which agrees for
+    1m but is one minute early for a single-TF HTF bucket (label + tf + 60s), so an
+    intentionally refused near-cutoff 2m/5m signal was booked as a missed entry.
+    The probe and scan-offset mapping are imported from the executor so the two
+    cannot drift. ``can_enter`` errors still raise here (the executor fails closed;
+    the audit must stay loud rather than silently dropping an expected entry).
     """
-    tf_minutes = TF_MINUTES.get(base_tf, 1)
-    eval_ts = _to_utc_timestamp(signal_time) + pd.Timedelta(minutes=tf_minutes)
-    return bool(session.can_enter(eval_ts.to_pydatetime()))
+    from src.live.executor import _signal_entry_probe, _signal_scan_offset_minutes
+
+    probe = _signal_entry_probe(
+        _to_utc_timestamp(signal_time),
+        scan_offset_minutes=_signal_scan_offset_minutes(
+            base_tf, multi_timeframe=multi_timeframe),
+    )
+    return bool(session.can_enter(probe))
 
 
 def reference_entry_prices(entries, frame_1m: pd.DataFrame, entry_offset_bars: int) -> list[dict]:
@@ -1016,9 +1029,10 @@ def generate_signals_for_strategy(
         session_end_dt = session_end_dt.tz_localize(None)
 
     # Mirror the live executor's entryability boundary, not just the broad
-    # session window: the executor checks SessionConfig.can_enter() before signal
-    # generation, and a signal is only knowable once its base-timeframe bucket has
-    # completed. A 16:00 ET RTH bar (and the final no-new-entry window before it)
+    # session window: the executor refuses a signal whose backtest entry bar
+    # (scan bar + 60s, #2180 — the same predicate as the selection mask) fails
+    # SessionConfig.can_enter(), and a signal is only knowable once its
+    # base-timeframe bucket has completed. A 16:00 ET RTH bar (and the final no-new-entry window before it)
     # is therefore not a live-tradeable missed entry; including it false-flags
     # F_BUG_EXTRA_TRADES when live correctly stops opening new positions near the
     # close (#685/#686).
@@ -1028,14 +1042,14 @@ def generate_signals_for_strategy(
     # resample), but the signal is only actionable — and the executor only enters
     # (signal_close) — once the bar CLOSES (start + base_tf). A bar that STARTS one
     # bucket before session open yet CLOSES at/after open is a legitimate live
-    # entry, which _signal_is_live_entryable (below, evaluated at bar close)
-    # already confirms. Comparing the start-label directly against session_start_dt
+    # entry, which _signal_is_live_entryable (below, evaluated at the executor's
+    # entry probe: scan bar + 60s, #2180) already confirms. Comparing the start-label directly against session_start_dt
     # dropped that boundary bar BEFORE the precise entryability check could keep
     # it, yielding a false BT=0 and mislabelling a legitimately-executed live trade
     # as F_BUG_PHANTOM_TRADES (strat 227 stoch_pop MGC 2026-07-01: the day's only
     # signal was the 13:15 UTC bar closing at 13:30 = RTH open). Pad the lower
     # bound by one base-tf bucket and let _signal_is_live_entryable make the precise
-    # bar-close decision. The UPPER bound is unchanged — the near-close trim above
+    # entry-bar decision. The UPPER bound is unchanged — the near-close trim above
     # is intentional (#685/#686).
     tf_lower_pad = pd.Timedelta(minutes=TF_MINUTES.get(base_tf, 1))
     broad_session = signals[
@@ -1043,7 +1057,8 @@ def generate_signals_for_strategy(
         & (signals.index < session_end_dt)
     ]
     entryable_mask = [
-        _signal_is_live_entryable(ts, session, base_tf) for ts in broad_session.index
+        _signal_is_live_entryable(ts, session, base_tf, multi_timeframe=is_mtf)
+        for ts in broad_session.index
     ]
     session_signals = broad_session.loc[entryable_mask]
 

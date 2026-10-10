@@ -731,6 +731,37 @@ def _signal_scan_bar_after_exit(
 _SESSION_MASK_ENTRY_OFFSET_SECS = 60
 
 
+def _signal_scan_offset_minutes(base_tf, *, multi_timeframe: bool) -> int:
+    """#2173/#2180: minutes from a live signal label to its backtest 1m scan bar.
+
+    Multi-timeframe strategies emit 1m-indexed signals (offset 0); native 1m is the
+    label itself (0); a single-TF ``base_timeframe != 1m`` bucket is left-labelled
+    live but right-labelled in the backtest, so its scan bar is ``label + tf``.
+    Shared by the executor's exit-bar / session gates and PostMarketCheck's
+    ``_signal_is_live_entryable`` so all three agree on the bar.
+    """
+    if multi_timeframe or base_tf == "1m":
+        return 0
+    return int(_TF_MINUTES.get(base_tf, 1))
+
+
+def _signal_entry_probe(
+    signal_bar_label, *, scan_offset_minutes: int,
+    entry_offset_secs: int = _SESSION_MASK_ENTRY_OFFSET_SECS,
+):
+    """#2180: the tz-aware instant the backtest's entry-session mask tests for a signal.
+
+    Scan bar (label + ``scan_offset_minutes``) + ``entry_offset_secs``; a naive label is
+    UTC by project convention.
+    """
+    probe = pd.Timestamp(signal_bar_label)
+    if probe.tzinfo is None:
+        probe = probe.tz_localize("UTC")
+    probe = probe + pd.Timedelta(
+        minutes=int(scan_offset_minutes or 0), seconds=int(entry_offset_secs or 0))
+    return probe.to_pydatetime()
+
+
 def _signal_entry_in_session(
     signal_bar_label, session, *, scan_offset_minutes: int,
     entry_offset_secs: int = _SESSION_MASK_ENTRY_OFFSET_SECS,
@@ -754,12 +785,10 @@ def _signal_entry_in_session(
     if session is None:
         return True
     try:
-        probe = pd.Timestamp(signal_bar_label)
-        if probe.tzinfo is None:
-            probe = probe.tz_localize("UTC")
-        probe = probe + pd.Timedelta(
-            minutes=int(scan_offset_minutes or 0), seconds=int(entry_offset_secs or 0))
-        return bool(session.can_enter(probe.to_pydatetime()))
+        probe = _signal_entry_probe(
+            signal_bar_label, scan_offset_minutes=scan_offset_minutes,
+            entry_offset_secs=entry_offset_secs)
+        return bool(session.can_enter(probe))
     except Exception as exc:
         log.warning(
             "signal_session_gate_error: bar_time=%s scan_offset_min=%s error=%r — "
@@ -6628,7 +6657,8 @@ class StrategyExecutor:
         # #2173: 1m scan offset of a signal label (see _signal_scan_bar_after_exit).
         # Multi-timeframe strategies emit 1m-indexed signals; single-TF non-1m
         # frames are left-labelled live but right-labelled in the backtest.
-        _exit_scan_offset = 0 if isinstance(data, dict) else (tf_mult if base_tf != "1m" else 0)
+        _exit_scan_offset = _signal_scan_offset_minutes(
+            base_tf, multi_timeframe=isinstance(data, dict))
 
         for i in range(len(recent) - 1, -1, -1):  # Most recent first
             bar_time = recent.index[i]

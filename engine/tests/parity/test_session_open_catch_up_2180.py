@@ -86,21 +86,43 @@ _SESSIONS = [
 ]
 
 
-@pytest.mark.parametrize("base_tf, tf_min, scan_offset", [("1m", 1, 0), ("5m", 5, 5), ("15m", 15, 15)])
+def _pma():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[3] / "scripts" / "post_market_audit.py"
+    spec = importlib.util.spec_from_file_location("post_market_audit_2180", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_TF_CASES = [("1m", 1, 0, False), ("2m", 2, 2, False), ("5m", 5, 5, False), ("15m", 15, 15, False),
+             # multi-timeframe strategies emit 1m-indexed signals → 1m mask semantics, offset 0
+             ("mtf", 1, 0, True)]
+
+
+@pytest.mark.parametrize("base_tf, tf_min, scan_offset, mtf", _TF_CASES)
 @pytest.mark.parametrize("start, end, windows", _SESSIONS)
-def test_gate_matches_backtest_entry_session_mask(start, end, windows, base_tf, tf_min, scan_offset):
+def test_gate_matches_backtest_entry_session_mask(start, end, windows, base_tf, tf_min, scan_offset, mtf):
+    """executor gate == selection mask == PostMarketCheck entryability, label for label."""
     session = _session(start, end)
-    f = _ex_mod()._signal_entry_in_session
+    ex = _ex_mod()
+    pma = _pma()
+    pmc_tf = "5m" if mtf else base_tf      # an MTF seat's base_timeframe never shifts its 1m signals
+    mask_tf = "1m" if mtf else base_tf
+    assert ex._signal_scan_offset_minutes(pmc_tf, multi_timeframe=mtf) == scan_offset
     n_kept = n_masked = 0
     for lo, hi in windows:
         labels = _labels(lo, hi, tf_min)
-        kept = _mask_kept(session, labels, tf_min, base_tf)
+        kept = _mask_kept(session, labels, tf_min, mask_tf)
         n_kept += len(kept)
         n_masked += len(labels) - len(kept)
         for lbl in labels:
-            got = f(lbl, session, scan_offset_minutes=scan_offset)
-            assert got == (lbl in kept), (
-                f"{base_tf} label {lbl} (UTC): gate={got} backtest_mask={lbl in kept}")
+            got = ex._signal_entry_in_session(lbl, session, scan_offset_minutes=scan_offset)
+            pmc = pma._signal_is_live_entryable(lbl, session, pmc_tf, multi_timeframe=mtf)
+            assert got == (lbl in kept) == pmc, (
+                f"{base_tf} label {lbl} (UTC): gate={got} backtest_mask={lbl in kept} pmc={pmc}")
     assert n_kept and n_masked, "sweep must cross a session boundary (both outcomes exercised)"
 
 
@@ -117,6 +139,16 @@ def test_pre_session_signal_skipped_in_session_signal_kept():
     # tz-aware labels resolve the same instant.
     assert f(pd.Timestamp("2026-10-07 13:15", tz="UTC"), rth, scan_offset_minutes=5) is False
     assert f(pd.Timestamp("2026-10-07 09:29", tz="America/New_York"), rth, scan_offset_minutes=0) is True
+
+
+def test_sol_2m_near_cutoff_signal_is_not_a_pmc_expected_entry():
+    """Sol review: default RTH, 2m signal at 19:52 UTC (15:52 ET). Its 2m bucket closes 15:54
+    (the old PMC probe, entryable) but the backtest enters at 15:55 (cutoff) — all three refuse."""
+    rth = _session(None, None)
+    lbl = pd.Timestamp("2026-10-07 19:52")
+    assert _ex_mod()._signal_entry_in_session(lbl, rth, scan_offset_minutes=2) is False
+    assert _mask_kept(rth, [lbl], 2, "2m") == set()
+    assert _pma()._signal_is_live_entryable(lbl, rth, "2m") is False
 
 
 def test_session_end_cutoff_uses_backtest_entry_offset():
