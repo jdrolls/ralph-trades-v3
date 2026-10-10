@@ -1950,6 +1950,9 @@ class _LoopHarness:
     async def _update_position_prices(self):
         return None
 
+    # #2178: the post-session gate reads the forced-exit session seam.
+    _exit_session = ex_mod.StrategyExecutor._exit_session
+
 
 def _run_loop(monkeypatch, harness):
     async def _no_sleep(_seconds):

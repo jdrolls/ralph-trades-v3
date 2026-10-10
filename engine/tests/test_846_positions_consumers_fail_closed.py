@@ -148,6 +148,8 @@ class _PendingHarness:
         self._flatten_cross_close_risk = ex_mod.StrategyExecutor._flatten_cross_close_risk.__get__(
             self, type(self)
         )
+        # #2178: the post-session gate reads the forced-exit session seam.
+        self._exit_session = ex_mod.StrategyExecutor._exit_session.__get__(self, type(self))
 
     def _try_nt_execution_recovery(self, pending):
         return False
