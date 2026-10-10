@@ -120,13 +120,18 @@ a = [x for x in sys.argv[1:] if x != "-w"]
 op, chain, rest = a[0], (a[1] if len(a) > 1 else None), a[2:]
 R = st["rules"]
 def save(): json.dump(st, open(state, "w"))
+if op == "-S" and chain is None:
+    for c in R:
+        if c != "INPUT": print(f"-N {c}")
+        for r in R[c]: print(f"-A {c} {r}")
+    sys.exit(0)
 if op == "-S":
     if chain not in R: sys.exit(1)
     print("-P INPUT ACCEPT" if chain == "INPUT" else f"-N {chain}")
     for r in R[chain]: print(f"-A {chain} {r}")
     sys.exit(0)
 if op == "-N":
-    if chain in R: sys.exit(1)
+    if chain in R or os.environ.get("IPT_FAIL_N"): sys.exit(1)
     R[chain] = []
 elif op == "-A": R[chain].append(" ".join(rest))
 elif op == "-I": R[chain].insert(int(rest[0]) - 1, " ".join(rest[1:]))
@@ -188,7 +193,18 @@ printf '#!/bin/bash\necho "$*" >> %s\nIPT_STATE="$IPT_STATE_DIR/v4.json" exec py
 IBG_IPTABLES="$SCRATCH/ipt4t" IBG_IP6TABLES="$SCRATCH/ipt6" fakeroot_fw > /dev/null 2>&1
 fw --check > /dev/null 2>&1; rc=$?
 check "interrupted repair (complete NEW, old gone) recovers" '[[ $rc -eq 0 ]] && ! "$SCRATCH/ipt4" -S RALPH-IBG-NEW >/dev/null 2>&1'
-check "a referenced complete NEW chain is never flushed" '! grep -q -- "-F RALPH-IBG-NEW" "$IPT_TRACE"'
+check "replacement is jumped-to before any old chain is flushed" '
+    ins=$(grep -n -- "-I INPUT 1 .*-j RALPH-IBG-NEW-" "$IPT_TRACE" | head -1 | cut -d: -f1)
+    fl=$(grep -n -- "-F RALPH-IBG" "$IPT_TRACE" | head -1 | cut -d: -f1)
+    [[ -n "$ins" && -n "$fl" && "$ins" -lt "$fl" ]]'
+# Review case: a referenced, non-canonical but still protective NEW chain
+# (lo RETURN + DROP) and a failure creating the replacement. The existing
+# protection must survive — nothing is removed before the replacement exists.
+set_state v4 "{\"order\":[\"INPUT\"],\"rules\":{\"INPUT\":[\"$NEWJUMP\"],\"RALPH-IBG-NEW\":[\"-i lo -j RETURN\",\"-j DROP\"]}}"
+IPT_FAIL_N=1 fw > /dev/null 2>&1; rc=$?
+check "replacement-create failure keeps existing protection" '[[ $rc -ne 0 ]] && "$SCRATCH/ipt4" -S INPUT | grep -qx -- "-A INPUT $NEWJUMP" && [[ "$("$SCRATCH/ipt4" -S RALPH-IBG-NEW | tail -1)" == "-A RALPH-IBG-NEW -j DROP" ]]'
+fw > /dev/null 2>&1; fw --check > /dev/null 2>&1; rc=$?
+check "...and the next run recovers" '[[ $rc -eq 0 ]] && ! "$SCRATCH/ipt4" -S RALPH-IBG-NEW >/dev/null 2>&1'
 # Incomplete NEW still referenced by INPUT: torn down, then rebuilt complete.
 set_state v4 "{\"order\":[\"INPUT\"],\"rules\":{\"INPUT\":[\"$NEWJUMP\"],\"RALPH-IBG-NEW\":[\"-i lo -j RETURN\"]}}"
 fw > /dev/null 2>&1; fw --check > /dev/null 2>&1; rc=$?

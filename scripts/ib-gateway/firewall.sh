@@ -53,8 +53,7 @@ case "${1:-}" in
 esac
 
 expected_chain() {
-    local c="${1:-$CHAIN}"
-    printf '%s\n' "-N $c" "-A $c -i lo -j RETURN" "-A $c -i tailscale0 -j RETURN" "-A $c -j DROP"
+    printf '%s\n' "-N $CHAIN" "-A $CHAIN -i lo -j RETURN" "-A $CHAIN -i tailscale0 -j RETURN" "-A $CHAIN -j DROP"
 }
 jump_spec() { printf '%s\n' "-A INPUT -p tcp -m multiport --dports $PORTS -j ${1:-$CHAIN}"; }
 
@@ -109,34 +108,34 @@ jump_args() {
     printf '%s\n' -p tcp -m multiport --dports "$PORTS" -j "${1:-$CHAIN}"
 }
 
+# Every chain this script has ever created: RALPH-IBG plus any RALPH-IBG-*
+# replacement left behind by an interrupted earlier run.
+our_chains() { ipt -S | sed -n 's/^-N \(RALPH-IBG\(-[A-Za-z0-9-]*\)\{0,1\}\)$/\1/p'; }
+
 apply_family() {
-    local args=()
+    local args=() tmp c
     if [[ "$(ipt -S "$CHAIN" 2>/dev/null)" != "$(expected_chain)" ]]; then
-        # Build the replacement first, point traffic at it, then retire the old.
-        # A leftover NEW chain means an earlier repair was interrupted. If it is
-        # complete it may be the chain INPUT is relying on right now — reuse it
-        # as-is, never flush it. Only an incomplete one is torn down, after
-        # dropping INPUT's jumps to it (an incomplete chain protects nothing).
-        if ipt -S "$NEW_CHAIN" > /dev/null 2>&1 \
-            && [[ "$(ipt -S "$NEW_CHAIN" 2>/dev/null)" != "$(expected_chain "$NEW_CHAIN")" ]]; then
-            delete_input_rules_except "$(jump_spec "$NEW_CHAIN")" 0 || return 1
-            ipt -F "$NEW_CHAIN" || return 1
-            ipt -X "$NEW_CHAIN" || return 1
-        fi
-        if ! ipt -S "$NEW_CHAIN" > /dev/null 2>&1; then
-            ipt -N "$NEW_CHAIN" || return 1
-            ipt -A "$NEW_CHAIN" -i lo -j RETURN || return 1
-            ipt -A "$NEW_CHAIN" -i tailscale0 -j RETURN || return 1
-            ipt -A "$NEW_CHAIN" -j DROP || return 1
-        fi
-        mapfile -t args < <(jump_args "$NEW_CHAIN")
+        # Rebuild without ever lowering protection: build a complete chain under
+        # a name no earlier run can have used, point traffic at it FIRST, and
+        # only then retire every older chain (canonical, tampered, or a
+        # half-finished replacement from an interrupted run). Whatever an
+        # interruption leaves behind, the ports stay behind at least the
+        # protection they had before this run started.
+        tmp="$NEW_CHAIN-$$$(date +%s)"
+        tmp="${tmp:0:28}"
+        ipt -N "$tmp" || return 1
+        ipt -A "$tmp" -i lo -j RETURN || return 1
+        ipt -A "$tmp" -i tailscale0 -j RETURN || return 1
+        ipt -A "$tmp" -j DROP || return 1
+        mapfile -t args < <(jump_args "$tmp")
         ipt -I INPUT 1 "${args[@]}" || return 1
-        if ipt -S "$CHAIN" > /dev/null 2>&1; then
-            delete_input_rules_except "$(jump_spec)" 0 || return 1
-            ipt -F "$CHAIN" || return 1
-            ipt -X "$CHAIN" || return 1
-        fi
-        ipt -E "$NEW_CHAIN" "$CHAIN" || return 1
+        for c in $(our_chains); do
+            [[ "$c" == "$tmp" ]] && continue
+            delete_input_rules_except "$(jump_spec "$c")" 0 || return 1
+            ipt -F "$c" || return 1
+            ipt -X "$c" || return 1
+        done
+        ipt -E "$tmp" "$CHAIN" || return 1
     fi
     # Jump: exactly one, ahead of everything except the allowed predecessor.
     if [[ -n "$(family_problem)" ]]; then
