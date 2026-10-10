@@ -585,6 +585,23 @@ def exit_session_for(
     )
 
 
+def previous_forced_exit_close(exit_session: SessionConfig, now: datetime) -> datetime:
+    """The latest weekday forced-exit close at or before ``now`` (ET) (#2178).
+
+    Dedup key for the faithful missed-close page; holidays are not modelled
+    (the key only needs to be stable for one trading day).
+    """
+    et = now.astimezone(ET) if now.tzinfo else now.replace(tzinfo=ET)
+    for days_ago in range(8):
+        d = et.date() - timedelta(days=days_ago)
+        if d.weekday() >= 5:
+            continue
+        close = datetime.combine(d, exit_session.end_time, tzinfo=ET)
+        if close <= et:
+            return close
+    return datetime.combine(et.date(), exit_session.end_time, tzinfo=ET)
+
+
 def held_across_daily_close(
     opened_at: Optional[datetime], now: datetime, exit_session: Optional[SessionConfig],
 ) -> bool:

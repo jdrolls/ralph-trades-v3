@@ -94,6 +94,7 @@ from src.live.session import (
     get_session_config,
     held_across_daily_close,
     instrument_market_open,
+    previous_forced_exit_close,
     in_cme_maintenance_halt,
     session_date,
 )
@@ -1018,6 +1019,11 @@ _FLATTEN_VERIFY_TRANSIENT_READ_ERRORS: tuple[type[BaseException], ...] = tuple(
     for exc_type in (CrossTradeAPIError, asyncio.TimeoutError, TimeoutError, httpx.HTTPError)
     if isinstance(exc_type, type) and issubclass(exc_type, BaseException)
 )
+
+
+# #2178: how long the durable ledger evidence may stay unknown for a held
+# faithful seat before the deadline monitor pages (a normal snapshot lag is ~1 s).
+_DAILY_CLOSE_UNVERIFIED_PAGE_SECONDS = 60.0
 
 
 def _invalidate_daily_close_ledger(executor, strategy_id: int) -> None:
@@ -15066,6 +15072,45 @@ class StrategyExecutor:
             return False
         return held_across_daily_close(opened_at, now, session)
 
+    def _daily_close_unverified_hold(self, strategy: LiveStrategy) -> Optional[datetime]:
+        """Faithful missed-close page while the next trading day is active (#2178).
+
+        ``_session_flatten_missed_close`` sees an active ``DailyCloseExitSession``
+        as "not missed", so this owns the page for a held seat whose durable
+        ledger row proves it crossed the last forced-exit close, or whose ledger
+        evidence stays unknown (missing, ambiguous, quantity mismatch, failed or
+        timed-out SELECT) for ``_DAILY_CLOSE_UNVERIFIED_PAGE_SECONDS``. Returns
+        the dedup close key, else None. Never sends an order; the sweep owns the
+        close once the evidence is proven.
+        """
+        unknown_since = self.__dict__.setdefault("_daily_close_unknown_since", {})
+        session = self._exit_session(strategy)
+        if (
+            not isinstance(session, DailyCloseExitSession)
+            or int(getattr(strategy, "current_position", 0) or 0) == 0
+        ):
+            unknown_since.pop(strategy.id, None)
+            return None
+        now = self._session_flatten_now(session)
+        if not session.is_active(now):
+            unknown_since.pop(strategy.id, None)
+            return None  # the close->reopen gap belongs to _session_flatten_missed_close
+        entry = self.__dict__.get("_daily_close_ledger", {}).get(strategy.id)
+        known = (
+            entry is not None
+            and entry[1] is not None
+            and int(entry[2]) == int(strategy.current_position)
+        )
+        if known:
+            unknown_since.pop(strategy.id, None)
+            if held_across_daily_close(entry[1], now, session):
+                return previous_forced_exit_close(session, now)
+            return None
+        since = unknown_since.setdefault(strategy.id, _time_mod.monotonic())
+        if _time_mod.monotonic() - since < _DAILY_CLOSE_UNVERIFIED_PAGE_SECONDS:
+            return None
+        return previous_forced_exit_close(session, now)
+
     def _record_daily_close_ledger(self, open_positions, gens_before: dict) -> None:
         """Snapshot each seat's open ledger row after a successful SELECT (#2178).
 
@@ -16135,6 +16180,24 @@ class StrategyExecutor:
                                 log.critical(
                                     "session_flatten_calendar_unavailable: strategy_id=%d account=%s instrument=%s date=%s",
                                     strategy.id, strategy.broker_account_name, instrument, failure_date,
+                                )
+
+                    unverified_close = self._daily_close_unverified_hold(strategy)
+                    if unverified_close is not None:
+                        paged = self.__dict__.setdefault("_daily_close_unverified_paged", {})
+                        unverified_key = unverified_close.astimezone(timezone.utc)
+                        if paged.get(strategy.id) != unverified_key:
+                            delivered = await self._notify_flatten_deadline_missed(
+                                strategy, instrument,
+                                "position may have been held across the forced-exit close; "
+                                "the ledger proves it or cannot verify its open time",
+                                alert_class="daily_close_unverified",
+                            )
+                            if delivered:
+                                paged[strategy.id] = unverified_key
+                                log.critical(
+                                    "session_flatten_daily_close_unverified: strategy_id=%d account=%s instrument=%s close=%s",
+                                    strategy.id, strategy.broker_account_name, instrument, unverified_key,
                                 )
 
                     if missed_close is None:
