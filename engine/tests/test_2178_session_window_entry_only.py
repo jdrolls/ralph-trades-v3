@@ -54,7 +54,14 @@ def _executor(faithful: bool, *, opened_at=None, early_close=None):
     ex.risk = SimpleNamespace(backtest_faithful=faithful)
     ex._flatten_pending = set()
     ex._session_product_early_close = lambda strategy, now: early_close
-    ex._session_position_opened_at = lambda strategy: opened_at
+
+    def _no_loop_db_read(strategy):  # #2178 Sol r1: the sweep must never read the DB
+        raise AssertionError("synchronous ledger read on the event loop")
+
+    ex._session_position_opened_at = _no_loop_db_read
+    if opened_at is not None:
+        # Durable open-row snapshot, as _update_position_prices records it.
+        ex._daily_close_ledger = {7: (101, opened_at, 1)}
     return ex
 
 
@@ -267,3 +274,125 @@ def test_goat_seat_swept_after_firm_close(monkeypatch):
 def test_non_faithful_ignores_firm(monkeypatch):
     ex, seat = _executor(False), _seat(firms=("goat",))
     assert _due(ex, seat, monkeypatch, _et(THU, 15, 59))
+
+
+# --- Sol round 1: no loop DB I/O, durable identity, audit truncation ------------
+
+import asyncio  # noqa: E402
+import time as _time  # noqa: E402
+
+
+def _row(pid, sid, opened_at, qty=1):
+    return SimpleNamespace(id=pid, live_strategy_id=sid, opened_at=opened_at, quantity=qty)
+
+
+def test_replacement_position_not_swept_before_its_deadline(monkeypatch):
+    # Sol probe 1: yesterday's row is closed; a new same-quantity position opens
+    # today. The old row must never date the new one.
+    seat = _seat()
+    ex = _executor(True, opened_at=_et(THU, 15, 0))
+    _clock(monkeypatch, _et(FRI, 10, 0))
+    assert ex._post_session_sweep_due(seat)                  # old row: missed close
+    ex_mod._invalidate_daily_close_ledger(ex, seat.id)       # _close_position
+    assert not ex._post_session_sweep_due(seat)              # unknown until re-read
+    ex._record_daily_close_ledger([_row(202, seat.id, _et(FRI, 9, 45))], {})
+    assert not ex._post_session_sweep_due(seat)              # new row: same trading day
+
+
+def test_in_flight_select_cannot_restore_closed_row(monkeypatch):
+    seat = _seat()
+    ex = _executor(True)
+    _clock(monkeypatch, _et(FRI, 10, 0))
+    gens_before = dict(ex.__dict__.get("_daily_close_ledger_gen", {}))
+    ex_mod._invalidate_daily_close_ledger(ex, seat.id)       # closed during the SELECT
+    ex._record_daily_close_ledger([_row(101, seat.id, _et(THU, 15, 0))], gens_before)
+    assert not ex._post_session_sweep_due(seat)
+
+
+def test_quantity_mismatch_or_ambiguous_rows_are_unknown(monkeypatch):
+    seat = _seat()
+    ex = _executor(True)
+    _clock(monkeypatch, _et(FRI, 10, 0))
+    ex._record_daily_close_ledger([_row(101, seat.id, _et(THU, 15, 0), qty=2)], {})
+    assert not ex._post_session_sweep_due(seat)
+    ex._record_daily_close_ledger(
+        [_row(101, seat.id, _et(THU, 15, 0)), _row(102, seat.id, _et(THU, 15, 5))], {},
+    )
+    assert not ex._post_session_sweep_due(seat)
+
+
+def test_sweep_while_flat_does_nothing_and_clears_snapshot(monkeypatch):
+    # Sol probe 2.
+    seat = _seat(position=0)
+    ex = _executor(True, opened_at=_et(THU, 15, 0))
+    _clock(monkeypatch, _et(FRI, 10, 0))
+    assert not ex._post_session_sweep_due(seat)
+    assert not ex._held_across_daily_close(seat, ex._exit_session(seat), _et(FRI, 10, 0))
+    assert seat.id not in ex._daily_close_ledger
+
+
+def test_slow_ledger_select_does_not_stall_the_event_loop(monkeypatch):
+    """A 600 ms DB read runs off-loop; the sweep decision itself does no I/O."""
+    seat = _seat()
+    ex = _executor(True)
+    ex.strategies = []   # pricing pass skips the row; only the ledger snapshot matters
+    ex._basis_drift_last_alert = {}
+    ex._last_position_mark_bar_ts = {}
+
+    def _slow_select():
+        _time.sleep(0.6)
+        return [_row(101, seat.id, _et(THU, 15, 0))]
+
+    ex._select_open_positions = _slow_select
+
+    async def _main():
+        gaps, last = [], _time.monotonic()
+        stop = asyncio.Event()
+
+        async def _heartbeat():
+            nonlocal last
+            while not stop.is_set():
+                await asyncio.sleep(0.01)
+                now = _time.monotonic()
+                gaps.append(now - last)
+                last = now
+
+        hb = asyncio.create_task(_heartbeat())
+        _clock(monkeypatch, _et(FRI, 10, 0))
+        t0 = _time.monotonic()
+        for _ in range(200):                          # the per-tick sweep check
+            ex._post_session_sweep_due(seat)
+        sweep_cost = _time.monotonic() - t0
+        await ex._update_position_prices()            # offloaded SELECT
+        stop.set()
+        await hb
+        return max(gaps), sweep_cost
+
+    max_gap, sweep_cost = asyncio.run(_main())
+    assert sweep_cost < 0.05
+    assert max_gap < 0.2, max_gap
+    assert ex._daily_close_ledger[seat.id][0] == 101
+    assert ex._post_session_sweep_due(seat)           # now evidenced by the snapshot
+
+
+@pytest.mark.parametrize("firms,expect_et", [
+    (("tradeify",), (16, 44)),
+    (("goat",), (16, 54)),
+    ((), (16, 59)),
+    (("mffu",), (15, 59)),                            # legacy window flatten
+])
+def test_audit_truncates_at_the_live_flatten_minute(firms, expect_et):
+    import importlib.util
+    import pathlib
+
+    path = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "audit_live_vs_backtest.py"
+    spec = importlib.util.spec_from_file_location("audit_live_vs_backtest_2178", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    x = exit_session_for(
+        get_session_config(time(9, 30), time(16, 0)), backtest_faithful=True,
+        firms=firms, declared_flat_by_et=FIRM_FLAT_BY_ET,
+    )
+    end_utc = mod.audit_data_end_utc(THU, x)
+    want = datetime.combine(THU, time(*expect_et), tzinfo=ET).astimezone(timezone.utc).replace(tzinfo=None)
+    assert end_utc == want

@@ -517,10 +517,21 @@ class DailyCloseExitSession(SessionConfig):
         et = dt.astimezone(ET)
         if not self.is_active(et):
             return False
-        flatten_at = datetime.combine(et.date(), self.end_time, tzinfo=ET) - timedelta(
-            minutes=self.flatten_minutes_before_close
-        )
-        return flatten_at.time() <= et.time() < self.end_time
+        return forced_exit_flatten_time(self) <= et.time() < self.end_time
+
+
+def forced_exit_flatten_time(session: SessionConfig) -> time:
+    """Wall-clock instant a session's forced flatten fires (#2178).
+
+    ``end_time - flatten_minutes_before_close``: 16:59 for a sim seat in
+    faithful mode, a firm's ``flat_by_et``, or 15:59 for a legacy 16:00 window.
+    Shared by ``DailyCloseExitSession.should_flatten`` and the audit replay so
+    the reconstructed exit lands on the same minute as the live flatten.
+    """
+    return (
+        datetime.combine(date(2000, 1, 3), session.end_time)
+        - timedelta(minutes=max(0, int(session.flatten_minutes_before_close or 0)))
+    ).time()
 
 
 def exit_session_for(

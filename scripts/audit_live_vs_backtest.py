@@ -110,6 +110,21 @@ def get_live_orders(db, strategy_id: int, target_date: date):
     return [dict(zip(columns, row)) for row in rows]
 
 
+def audit_data_end_utc(target_date: date, exit_session) -> datetime:
+    """#2178: last 1m bar label fed to the audit backtest (naive UTC).
+
+    Bars stop AT the live forced-flatten minute (``forced_exit_flatten_time``),
+    not the session close one minute later, so the backtest's DATA_END exit
+    lands on the same bar as the live flatten (e.g. 16:44 for Tradeify).
+    """
+    import pytz
+    from src.live.session import forced_exit_flatten_time
+
+    eastern = pytz.timezone("America/New_York")
+    end_et = eastern.localize(datetime.combine(target_date, forced_exit_flatten_time(exit_session)))
+    return end_et.astimezone(pytz.utc).replace(tzinfo=None)
+
+
 def run_backtest_for_strategy(strategy_info: dict, target_date: date):
     """Run backtest for a single strategy on the target date."""
     strategy_type_id = strategy_info["strategy_type_id"]
@@ -174,8 +189,7 @@ def run_backtest_for_strategy(strategy_info: dict, target_date: date):
         firms=[f.lower() for f in (strategy_info.get("follower_firms") or []) if f],
         declared_flat_by_et=FIRM_FLAT_BY_ET,
     )
-    data_end_et = eastern.localize(datetime.combine(target_date, exit_session.end_time))
-    data_end_utc = data_end_et.astimezone(pytz.utc).replace(tzinfo=None)
+    data_end_utc = audit_data_end_utc(target_date, exit_session)
 
     # For signal generation we need warmup data before the session
     # Use last 5 days for indicator warmup
