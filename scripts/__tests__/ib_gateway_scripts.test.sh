@@ -214,6 +214,8 @@ set_state v4 "{\"order\":[\"INPUT\"],\"rules\":{\"INPUT\":[\"$NEWJUMP\"],\"RALPH
 fw > /dev/null 2>&1; fw --check > /dev/null 2>&1; rc=$?
 check "interrupted repair (incomplete NEW, referenced) recovers" '[[ $rc -eq 0 ]] && ! "$SCRATCH/ipt4" -S RALPH-IBG-NEW >/dev/null 2>&1 && [[ $("$SCRATCH/ipt4" -S INPUT | grep -c RALPH-IBG) -eq 1 ]]'
 
+check "upgrade never uses install -o (fails on ibga's passwd-less uid 2000)" '! grep -vE "^[[:space:]]*#" "$IBG/upgrade-ib-gateway.sh" | grep -qE "install[[:space:]].*-o"'
+
 echo "── 6. ib-gateway-guard.sh"
 NOTIFY_LOG="$SCRATCH/notify.log"
 # notify stub mirrors notify.sh's contract: --print-http-code prints 200 on a
