@@ -77,11 +77,11 @@
       "engine/src/live/copy_episode.py": "sha256:320517b346551e14281834d2cacaa5b9741f540d5056c8b2ed74ee1135e7e00c",
       "engine/src/live/execution_contract.py": "sha256:7c555e8c8ce099106b59d248d2122f033020a5c333fea04c7e26f7b1fc991895",
       "engine/src/live/execution_ledger.py": "sha256:b0f9a15bc588289a5bc660d336119d0a9b73c2c918d99629416716c677095528",
-      "engine/src/live/executor.py": "sha256:0140b9c5ce457e104bff1da5e657f2a0b91f4819dce1408d7d40a18be085bb6c",
+      "engine/src/live/executor.py": "sha256:04d9a155134838eb16c84459c21b13ed92826ecf27ebe2925cf54e74af613fa4",
       "engine/src/live/feature_router.py": "sha256:dbd9af58eeb1518e095ca5ecd5429e3b0230b0ee1c155539efb26dfeb4dd9885",
       "engine/src/live/risk.py": "sha256:94442d03fb5e77ac5d9432f4aafac02a85959802b6e8af28731d349a9fa8b1d5",
       "engine/src/live/session.py": "sha256:6378e9ad48ed28e0f10236c7c4761ddc8d7b109b62a0e5b8f4174c2fe5b0c6b6",
-      "engine/src/live/signal_evidence.py": "sha256:646a6b16aba251362b4efe0891ea657ee089521955a1e6f6795f1e0c98556cfe",
+      "engine/src/live/signal_evidence.py": "sha256:730562d86a360a12aa5eff97bddbacb7dcc104fe9acbd26bf96c282c9e0ed535",
       "engine/src/live/stale_tick_detector.py": "sha256:fe90cbd95785e2ae98b3739d14840caee414e923b6ec08e724b7bc0ba0c1714d",
       "engine/src/strategies/__init__.py": "sha256:ea2288a76567b2cbddee0bf6a8272d41ea84becec1636027fb6c559843bdeb8a",
       "engine/src/tradovate/__init__.py": "sha256:4f5ed7c7eeae92d4af60592d0bdec2c5847f9a3a229adf0117c7c59eede3680b",
@@ -151,6 +151,18 @@
         "file": "engine/src/live/session.py",
         "status": "changed",
         "reason": "#2178: SEMANTIC change, versioned by bumps timing_session session_gate/v2 and executor_order_translation cross_trade_executor/v4.3. session.py and firm_configs.py add only NEW symbols (DailyCloseExitSession, exit_session_for, firm_flatten_at, forced_exit_flatten_time, previous_forced_exit_close, held_across_daily_close, BACKTEST_FLATTEN_AT_ET, GLOBEX_DAILY_*, FIRM_FLAT_BY_ET), all mapped; the backstop attributes only previously-hashed symbols, so this ack covers that attribution gap, not a non-semantic edit."
+      },
+      {
+        "date": "2026-10-10",
+        "file": "engine/src/live/executor.py",
+        "status": "changed",
+        "reason": "#2191: decision-receipt persistence only. The receipt write stays fire-and-forget (_send_order_now is unchanged and awaits nothing new), so order timing and gating are unchanged; the writer now retries with backoff on a dedicated 2-thread pool instead of dropping at 2 in flight. signal_evidence.py adds SET LOCAL statement/lock timeouts to the receipt transaction. stop() runs a bounded (3s) flush of pending receipt writes before teardown, then cancels leftovers; no order/fill/bracket/sizing/contract effect."
+      },
+      {
+        "date": "2026-10-10",
+        "file": "engine/src/live/signal_evidence.py",
+        "status": "changed",
+        "reason": "#2191: decision-receipt persistence only. The receipt write stays fire-and-forget (_send_order_now is unchanged and awaits nothing new), so order timing and gating are unchanged; the writer now retries with backoff on a dedicated 2-thread pool instead of dropping at 2 in flight. signal_evidence.py adds SET LOCAL statement/lock timeouts to the receipt transaction. stop() runs a bounded (3s) flush of pending receipt writes before teardown, then cancels leftovers; no order/fill/bracket/sizing/contract effect."
       }
     ],
     "hash_rule": "sha256 over {detected source encoding, normalized AST}; source is parsed from raw bytes with compile(..., PyCF_ONLY_AST) so PEP 263 / BOM detection matches the interpreter; files must be plain UTF-8 (no BOM, no non-UTF-8 coding cookie) or check fails with unsupported_source_encoding."
@@ -211,6 +223,10 @@
     {
       "ref": "engine/src/tradovate/client.py::log",
       "reason": "module logger object; logging calls themselves are hashed"
+    },
+    {
+      "ref": "engine/src/live/executor.py::CANDIDATE_EVIDENCE_SHUTDOWN_FLUSH_S",
+      "reason": "#2191 shutdown flush budget for observe-only decision-receipt writes; cannot change orders"
     }
   ],
   "waived_callees": [
@@ -2132,7 +2148,12 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor.stop",
-          "sha256": "sha256:d7860766dace4498e2f5f2836bd11b4d2fc53d2723135238caa56e7b227b8774"
+          "sha256": "sha256:e09b9c3be8aadb950a412161a38044d68ca47690727374acfd9adf69bedbb8b4"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._flush_candidate_evidence_writes",
+          "sha256": "sha256:32124f2bf921f4cba88441aed099bd62a4577ff333c102935486de63d03277c6"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -3483,6 +3504,15 @@
           "symbols": [
             "engine/src/live/executor.py::StrategyExecutor._close_position",
             "engine/src/live/executor.py::StrategyExecutor._reload_strategies"
+          ]
+        },
+        {
+          "date": "2026-10-10",
+          "version": "cross_trade_executor/v4.3",
+          "reason": "#2191: decision-receipt persistence only. The receipt write stays fire-and-forget (_send_order_now is unchanged and awaits nothing new), so order timing and gating are unchanged; the writer now retries with backoff on a dedicated 2-thread pool instead of dropping at 2 in flight. signal_evidence.py adds SET LOCAL statement/lock timeouts to the receipt transaction. stop() runs a bounded (3s) flush of pending receipt writes before teardown, then cancels leftovers; no order/fill/bracket/sizing/contract effect.",
+          "symbols": [
+            "engine/src/live/executor.py::StrategyExecutor.stop",
+            "engine/src/live/executor.py::StrategyExecutor._flush_candidate_evidence_writes"
           ]
         }
       ]

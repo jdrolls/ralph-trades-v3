@@ -141,7 +141,40 @@ log = logging.getLogger(__name__)
 # session and must never share the order transaction. Tests monkeypatch this
 # factory to prove a failed receipt cannot affect dispatch.
 candidate_evidence_session_factory = get_db
-CANDIDATE_EVIDENCE_MAX_IN_FLIGHT = 2
+# #2191: receipts are never dropped for concurrency. Every dispatched candidate
+# gets a fire-and-forget writer task that retries until persisted; the old
+# drop-at-2 cap lost every receipt past the second in a session-open burst
+# while live_orders still carried the fingerprint. Dispatch never awaits it, so
+# order timing and gating are unchanged.
+# Two writer threads keep the receipt footprint on the shared sync pool
+# (pool_size=3, max_overflow=2) identical to the pre-#2191 cap, and a dedicated
+# pool keeps receipt writes off the default asyncio.to_thread executor.
+CANDIDATE_EVIDENCE_WRITER_THREADS = 2
+# Retry policy: 12 attempts, exponential backoff 0.5s doubling to a 60s ceiling
+# (~5 minutes of cumulative backoff) rides out a DB restart or failover; the
+# insert is ON CONFLICT DO NOTHING, so a retry of a committed row is a no-op.
+CANDIDATE_EVIDENCE_MAX_ATTEMPTS = 12
+CANDIDATE_EVIDENCE_RETRY_BASE_S = 0.5
+CANDIDATE_EVIDENCE_RETRY_MAX_S = 60.0
+# Backlog ceiling: ~100x a worst observed burst. Reaching it means the DB has
+# been unavailable for minutes across hundreds of dispatches; abandon loudly.
+CANDIDATE_EVIDENCE_MAX_PENDING = 1024
+# stop() runs under a 10s wait_for; give pending receipts a bounded share.
+CANDIDATE_EVIDENCE_SHUTDOWN_FLUSH_S = 3.0
+_candidate_evidence_pool_obj = None
+
+
+def _candidate_evidence_pool():
+    """Dedicated bounded writer pool for decision receipts (#2191)."""
+    global _candidate_evidence_pool_obj
+    if _candidate_evidence_pool_obj is None:
+        import concurrent.futures
+
+        _candidate_evidence_pool_obj = concurrent.futures.ThreadPoolExecutor(
+            max_workers=CANDIDATE_EVIDENCE_WRITER_THREADS,
+            thread_name_prefix="candidate-evidence",
+        )
+    return _candidate_evidence_pool_obj
 
 ET = ZoneInfo("America/New_York")
 MT = ZoneInfo("America/Denver")  # Jonathan's local time for Telegram notifications
@@ -3336,9 +3369,9 @@ class StrategyExecutor:
 
         # V4.1.3: Track strategies being session-flattened to prevent _check_fills race
         self._flatten_pending: set[int] = set()
-        # #1653: bounded strong references for off-loop receipt writes. Evidence
-        # persistence is observational; saturation drops evidence loudly rather
-        # than delaying any broker dispatch.
+        # #1653/#2191: strong references for fire-and-forget receipt writer
+        # tasks (each retries until persisted or abandoned loudly). Bounded by
+        # CANDIDATE_EVIDENCE_MAX_PENDING; never dropped for concurrency.
         self._candidate_evidence_tasks: set["asyncio.Task[bool]"] = set()
         # Issue #658: strong references to in-flight emergency flatten tasks so
         # asyncio.create_task results are not GC'd mid-execution.
@@ -7550,12 +7583,12 @@ class StrategyExecutor:
         return f"{strategy.id}:unknown"
 
     def _candidate_evidence_write_done(self, task: "asyncio.Task[bool]") -> None:
-        """Release one writer slot and surface failures without touching dispatch."""
+        """Release the task reference; surface anything the writer did not log."""
         tasks = getattr(self, "_candidate_evidence_tasks", None)
         if tasks is not None:
             tasks.discard(task)
         try:
-            persisted = task.result()
+            task.result()
         except asyncio.CancelledError:
             log.warning("candidate_decision_evidence_write_task_cancelled")
         except Exception as exc:
@@ -7564,12 +7597,81 @@ class StrategyExecutor:
                 exc,
                 exc_info=exc,
             )
-        else:
-            if not persisted:
-                log.error("candidate_decision_evidence_write_reported_failure")
 
-    def _schedule_candidate_evidence_write(self, evidence: dict) -> None:
-        """Schedule one independent sync writer without ever awaiting it."""
+    async def _persist_candidate_evidence_with_retry(self, evidence: dict) -> bool:
+        """Write one receipt on the dedicated pool, retrying with backoff.
+
+        Returns True once persisted (ON CONFLICT DO NOTHING counts: the row is
+        already there). Returns False only after logging an ERROR abandonment.
+        Never raises except CancelledError, which is logged as abandonment.
+        """
+        fingerprint = str(evidence.get("decision_fingerprint") or "")[:12] or "missing"
+        strategy_id = evidence.get("live_strategy_id", "?")
+        max_attempts = max(1, int(CANDIDATE_EVIDENCE_MAX_ATTEMPTS))
+        loop = asyncio.get_running_loop()
+        attempt = 0
+        try:
+            while attempt < max_attempts:
+                attempt += 1
+                try:
+                    persisted = await loop.run_in_executor(
+                        _candidate_evidence_pool(),
+                        functools.partial(
+                            persist_candidate_decision_evidence,
+                            candidate_evidence_session_factory,
+                            evidence,
+                            logger=log,
+                        ),
+                    )
+                except Exception as exc:
+                    persisted = False
+                    log.warning(
+                        "candidate_decision_evidence_write_attempt_error: "
+                        "strategy_id=%s fingerprint=%s attempt=%d error=%s",
+                        strategy_id, fingerprint, attempt, exc,
+                    )
+                if persisted is True:
+                    if attempt > 1:
+                        log.info(
+                            "candidate_decision_evidence_persisted_after_retry: "
+                            "strategy_id=%s fingerprint=%s attempt=%d",
+                            strategy_id, fingerprint, attempt,
+                        )
+                    return True
+                if attempt >= max_attempts:
+                    break
+                delay = min(
+                    float(CANDIDATE_EVIDENCE_RETRY_MAX_S),
+                    float(CANDIDATE_EVIDENCE_RETRY_BASE_S) * (2 ** (attempt - 1)),
+                )
+                log.warning(
+                    "candidate_decision_evidence_write_retry_scheduled: "
+                    "strategy_id=%s fingerprint=%s attempt=%d/%d delay_s=%.2f",
+                    strategy_id, fingerprint, attempt, max_attempts, delay,
+                )
+                await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            log.error(
+                "candidate_decision_evidence_abandoned: strategy_id=%s "
+                "fingerprint=%s attempts=%d reason=cancelled",
+                strategy_id, fingerprint, attempt,
+            )
+            raise
+        log.error(
+            "candidate_decision_evidence_abandoned: strategy_id=%s "
+            "fingerprint=%s attempts=%d reason=retries_exhausted",
+            strategy_id, fingerprint, attempt,
+        )
+        return False
+
+    def _schedule_candidate_evidence_write(
+        self, evidence: dict
+    ) -> Optional["asyncio.Task[bool]"]:
+        """Start one retrying writer task for a receipt and return it.
+
+        #2191: there is no concurrency drop. The only refusal is the
+        CANDIDATE_EVIDENCE_MAX_PENDING backlog ceiling, logged at ERROR.
+        """
         tasks = getattr(self, "_candidate_evidence_tasks", None)
         if tasks is None:
             tasks = set()
@@ -7581,24 +7683,19 @@ class StrategyExecutor:
             tasks.discard(completed)
 
         fingerprint = str(evidence.get("decision_fingerprint") or "")
-        if len(tasks) >= CANDIDATE_EVIDENCE_MAX_IN_FLIGHT:
+        if len(tasks) >= CANDIDATE_EVIDENCE_MAX_PENDING:
             log.error(
-                "candidate_decision_evidence_dropped_inflight_full: "
-                "strategy_id=%s fingerprint=%s in_flight=%d limit=%d",
+                "candidate_decision_evidence_abandoned: strategy_id=%s "
+                "fingerprint=%s attempts=0 reason=backlog_full pending=%d limit=%d",
                 evidence.get("live_strategy_id", "?"),
                 fingerprint[:12] or "missing",
                 len(tasks),
-                CANDIDATE_EVIDENCE_MAX_IN_FLIGHT,
+                CANDIDATE_EVIDENCE_MAX_PENDING,
             )
             return None
 
         task = asyncio.create_task(
-            asyncio.to_thread(
-                persist_candidate_decision_evidence,
-                candidate_evidence_session_factory,
-                evidence,
-                logger=log,
-            ),
+            self._persist_candidate_evidence_with_retry(evidence),
             name=(
                 "candidate-evidence-"
                 f"{evidence.get('live_strategy_id', 'unknown')}-"
@@ -7607,7 +7704,29 @@ class StrategyExecutor:
         )
         tasks.add(task)
         task.add_done_callback(self._candidate_evidence_write_done)
-        return None
+        return task
+
+    async def _flush_candidate_evidence_writes(self, timeout: float) -> None:
+        """Bounded shutdown flush; abandon (loudly) whatever is still pending."""
+        tasks = [
+            task for task in getattr(self, "_candidate_evidence_tasks", set())
+            if not task.done()
+        ]
+        if not tasks:
+            return
+        try:
+            _done, pending = await asyncio.wait(tasks, timeout=timeout)
+        except Exception as exc:
+            log.error("candidate_decision_evidence_flush_failed: error=%s", exc)
+            pending = {task for task in tasks if not task.done()}
+        if pending:
+            log.error(
+                "candidate_decision_evidence_flush_incomplete: pending=%d "
+                "timeout_s=%.1f (abandoning)",
+                len(pending), timeout,
+            )
+            for task in pending:
+                task.cancel()
 
     def _shadow_execution_ledger(self) -> ShadowExecutionLedger:
         """Return this executor's bounded, observational CrossTrade ledger."""
@@ -7719,6 +7838,7 @@ class StrategyExecutor:
                     getattr(strategy, "id", "?"),
                 )
             try:
+                # #2191: fire-and-forget; never awaited on the dispatch path.
                 self._schedule_candidate_evidence_write(candidate_evidence)
             except Exception as exc:
                 # Scheduling is observability-only. Even event-loop/task creation
@@ -30922,6 +31042,15 @@ class StrategyExecutor:
     async def stop(self) -> None:
         """Stop the execution loop."""
         self.running = False
+        # #2191: bounded flush of pending decision receipts before teardown.
+        try:
+            await self._flush_candidate_evidence_writes(
+                CANDIDATE_EVIDENCE_SHUTDOWN_FLUSH_S
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.error("candidate_decision_evidence_flush_failed: error=%s", exc)
         await self.md_feed.stop()
         if self._heartbeat_task:
             self._heartbeat_task.cancel()
