@@ -88,8 +88,11 @@ from src.live.session import (
     cme_globex_open,
     cme_exit_market_status,
     cme_exit_send_status,
+    DailyCloseExitSession,
+    exit_session_for,
     grain_can_enter,
     get_session_config,
+    held_across_daily_close,
     instrument_market_open,
     in_cme_maintenance_halt,
     session_date,
@@ -1015,6 +1018,10 @@ _FLATTEN_VERIFY_TRANSIENT_READ_ERRORS: tuple[type[BaseException], ...] = tuple(
     for exc_type in (CrossTradeAPIError, asyncio.TimeoutError, TimeoutError, httpx.HTTPError)
     if isinstance(exc_type, type) and issubclass(exc_type, BaseException)
 )
+
+
+# #2178: ledger re-read cadence for the faithful missed-daily-close sweep check.
+_DAILY_CLOSE_HOLD_CHECK_SECONDS = 30.0
 
 
 def _session_flatten_jitter(low: float, high: float) -> float:
@@ -14918,7 +14925,7 @@ class StrategyExecutor:
         in the final two-minute guard (``minutes_until_close() <= 1``).
         """
         for strategy in self.strategies:
-            session = getattr(strategy, "session", None)
+            session = self._exit_session(strategy)
             if getattr(strategy, "current_position", 0) == 0 or session is None:
                 continue
             now = self._session_flatten_now(session)
@@ -14950,6 +14957,73 @@ class StrategyExecutor:
         """Deadline-monitor clock seam; SessionConfig owns timezone conversion."""
         return datetime.now(ZoneInfo(session.timezone))
 
+    def _exit_session(self, strategy: LiveStrategy) -> Optional[SessionConfig]:
+        """#2178: the session that governs this seat's FORCED session exits.
+
+        Faithful mode makes the configured window entry-only (as the selection
+        backtest does) and exits at the 16:59 ET daily close; otherwise this is
+        the seat's own session, unchanged. Entry gating keeps ``strategy.session``.
+        """
+        risk = getattr(self, "risk", None)
+        return exit_session_for(
+            getattr(strategy, "session", None),
+            backtest_faithful=getattr(risk, "backtest_faithful", False) is True,
+        )
+
+    def _post_session_sweep_due(self, strategy: LiveStrategy) -> bool:
+        """FL-10: an open position outside its forced-exit session (#2178).
+
+        Faithful mode also sweeps a position that survived a missed 16:59 ET
+        daily close into the next trading day, which the backtest never holds.
+        """
+        session = self._exit_session(strategy)
+        if (
+            session is None
+            or strategy.current_position == 0
+            or strategy.id in self._flatten_pending
+        ):
+            return False
+        if not session.is_active():
+            return True
+        if not isinstance(session, DailyCloseExitSession):
+            return False
+        return self._held_across_daily_close(strategy, session, self._session_flatten_now(session))
+
+    def _held_across_daily_close(
+        self, strategy: LiveStrategy, session: SessionConfig, now: datetime,
+    ) -> bool:
+        """Throttled durable check behind ``held_across_daily_close`` (#2178).
+
+        The run loop calls this every tick for held seats; the ledger read is
+        repeated at most every ``_DAILY_CLOSE_HOLD_CHECK_SECONDS`` per position
+        identity, and a positive answer is kept until that identity changes.
+        """
+        cache = self.__dict__.setdefault("_daily_close_hold_checks", {})
+        key = (int(strategy.current_position or 0), getattr(strategy, "last_signal_time", None))
+        now_mono = _time_mod.monotonic()
+        cached = cache.get(strategy.id)
+        if cached is not None and cached[0] == key and (
+            cached[2] or now_mono - cached[1] < _DAILY_CLOSE_HOLD_CHECK_SECONDS
+        ):
+            return cached[2]
+        crossed = held_across_daily_close(
+            self._session_position_opened_at(strategy), now, session,
+        )
+        cache[strategy.id] = (key, now_mono, crossed)
+        return crossed
+
+    def _periodic_reconcile_session_open(self) -> bool:
+        """run()'s periodic-reconcile window: any seat in session, or holding
+        a position inside its forced-exit session (#2178 faithful hold)."""
+        for s in self.strategies:
+            if s.session and s.session.is_active():
+                return True
+            if getattr(s, "current_position", 0) != 0:
+                exit_session = self._exit_session(s)
+                if exit_session is not None and exit_session.is_active():
+                    return True
+        return False
+
     def _session_product_early_close(
         self, strategy: LiveStrategy, now: datetime,
     ) -> Optional[datetime]:
@@ -14969,7 +15043,7 @@ class StrategyExecutor:
 
     def _session_flatten_due(self, strategy: LiveStrategy) -> bool:
         """Return whether this seat is inside its active pre-close window."""
-        session = getattr(strategy, "session", None)
+        session = self._exit_session(strategy)
         if session is None or getattr(strategy, "current_position", 0) == 0:
             return False
         now = self._session_flatten_now(session)
@@ -14996,7 +15070,7 @@ class StrategyExecutor:
         self, strategy: LiveStrategy, now: datetime,
     ) -> Optional[datetime]:
         """Resolve the upcoming session's actual close for alert deduplication."""
-        session = getattr(strategy, "session", None)
+        session = self._exit_session(strategy)
         if session is None:
             return None
         if session.start_time < session.end_time:
@@ -15031,7 +15105,7 @@ class StrategyExecutor:
         and a Friday-started overnight session's close owned by Saturday, giving
         the monitor a stable dedup key in either intersession gap.
         """
-        session = getattr(strategy, "session", None)
+        session = self._exit_session(strategy)
         if session is None or getattr(strategy, "current_position", 0) == 0:
             return None
         now = self._session_flatten_now(session)
@@ -22890,7 +22964,7 @@ class StrategyExecutor:
                         pos.avg_entry_price,
                         strategy.point_value,
                         getattr(pos, "opened_at", None),
-                        strategy.session,
+                        self._exit_session(strategy),
                     )
                 ):
                     _now_m = _time_mod.monotonic()
@@ -25035,7 +25109,8 @@ class StrategyExecutor:
             # protective close, but only after exact native entry identity and
             # quantity are booked. Orders placed near close can remain pending
             # after the session window closes.
-            if strategy.session and not strategy.session.is_active():
+            fill_exit_session = self._exit_session(strategy)
+            if fill_exit_session and not fill_exit_session.is_active():
                 # Check CT to see if a real position actually opened (requires flatten)
                 try:
                     # #846 (H1 residual): raise_on_degraded so a malformed/empty
@@ -29389,7 +29464,7 @@ class StrategyExecutor:
                 _reconcile_due = (
                     self.broker == "crosstrade"
                     and now - self._last_reconcile_check > 300
-                    and any(s.session and s.session.is_active() for s in self.strategies)
+                    and self._periodic_reconcile_session_open()
                 )
                 if _reconcile_due and self._reconcile_deferred_for_session_flatten():
                     log.warning("periodic_reconcile_deferred_for_session_flatten")
@@ -29953,12 +30028,7 @@ class StrategyExecutor:
                         log.info("post_session_sweep_shutdown_interrupted: before_next_strategy")
                         break
 
-                    if not (
-                        strategy.session
-                        and not strategy.session.is_active()
-                        and strategy.current_position != 0
-                        and strategy.id not in self._flatten_pending
-                    ):
+                    if not self._post_session_sweep_due(strategy):
                         continue
                     # A recovery cannot succeed while the standard CME market
                     # is closed. Do not issue futile closeposition calls or

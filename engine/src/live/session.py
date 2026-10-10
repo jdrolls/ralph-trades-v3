@@ -446,6 +446,100 @@ SESSION_PRESETS = {
 }
 
 
+# #2178: the Globex trading day the selection backtest force-exits on. Its only
+# forced exit is the 16:59 ET Apex daily close (``vectorized.session_close_mask``,
+# holiday early closes applied); a position opened at 18:00+ belongs to the NEXT
+# trading day and is held to that day's 16:59 ET close (#1388).
+GLOBEX_DAILY_CLOSE = time(17, 0)
+GLOBEX_DAILY_REOPEN = time(18, 0)
+
+
+@dataclass
+class DailyCloseExitSession(SessionConfig):
+    """Forced-exit session for faithful mode (#2178): the Globex trading day.
+
+    A seat's configured window is ENTRY-ONLY in faithful mode, exactly like the
+    backtest. Exits are TP/SL or the 16:59 ET daily close; this object answers
+    the forced-exit questions (``is_active`` / ``should_flatten`` /
+    ``minutes_until_close``) the executor asks of a seat's session. It is never
+    used for entry gating.
+
+    Trading day: 18:00 ET (prior evening) to 17:00 ET. ``trading_days`` keeps
+    the session-START convention of the GLOBEX_24 preset (Sun-Thu starts), which
+    the executor's missed-close walk relies on. ``is_active`` is evaluated by the
+    trading day an instant belongs to, so Friday 18:00+ and Saturday are closed
+    and Sunday 18:00+ is Monday's session.
+    """
+
+    def is_active(self, dt: Optional[datetime] = None) -> bool:
+        dt = dt or datetime.now(ZoneInfo(self.timezone))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=ZoneInfo(self.timezone))
+        et = dt.astimezone(ET)
+        if is_grain_instrument(self.instrument) and not instrument_market_open(self.instrument, et):
+            return False
+        t = et.time()
+        if self.end_time <= t < self.start_time:
+            return False  # daily close -> reopen gap
+        trading_date = et.date() + timedelta(days=1) if t >= self.start_time else et.date()
+        return trading_date.weekday() < 5
+
+    def should_flatten(self, dt: Optional[datetime] = None) -> bool:
+        dt = dt or datetime.now(ZoneInfo(self.timezone))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=ZoneInfo(self.timezone))
+        # Product closes (grain segments) keep their existing pre-close flatten.
+        if super().should_flatten(dt):
+            return True
+        et = dt.astimezone(ET)
+        if not self.is_active(et):
+            return False
+        flatten_at = datetime.combine(et.date(), self.end_time, tzinfo=ET) - timedelta(
+            minutes=self.flatten_minutes_before_close
+        )
+        return flatten_at.time() <= et.time() < self.end_time
+
+
+def exit_session_for(
+    session: Optional[SessionConfig], *, backtest_faithful: bool,
+) -> Optional[SessionConfig]:
+    """The session that governs a seat's FORCED session exits (#2178).
+
+    Non-faithful mode: the seat's own window (flatten before ``session_end``),
+    unchanged. Faithful mode: the window is entry-only and the forced exit is the
+    16:59 ET daily close (``DailyCloseExitSession``), as in the selection
+    backtest. Holiday early closes stay with the executor's product-calendar
+    check, which runs before ``should_flatten`` for either session.
+    """
+    if session is None or not backtest_faithful:
+        return session
+    return DailyCloseExitSession(
+        start_time=GLOBEX_DAILY_REOPEN,
+        end_time=GLOBEX_DAILY_CLOSE,
+        trading_days=["Sun", "Mon", "Tue", "Wed", "Thu"],
+        timezone="America/New_York",
+        flatten_minutes_before_close=session.flatten_minutes_before_close,
+        no_new_entries_minutes=session.no_new_entries_minutes,
+        instrument=session.instrument,
+    )
+
+
+def held_across_daily_close(
+    opened_at: Optional[datetime], now: datetime, exit_session: Optional[SessionConfig],
+) -> bool:
+    """True when a position opened in an earlier forced-exit trading day (#2178).
+
+    Only meaningful for ``DailyCloseExitSession``: the backtest never carries a
+    position across 16:59 ET, so one that did missed its daily close and is a
+    post-session sweep candidate even though the next trading day is active.
+    An unknown ``opened_at`` returns False (never flatten on a guess; the
+    missed-close monitor pages instead).
+    """
+    if not isinstance(exit_session, DailyCloseExitSession) or opened_at is None:
+        return False
+    return session_date(opened_at, exit_session) != session_date(now, exit_session)
+
+
 def get_session_config(
     session_start: Optional[time] = None,
     session_end: Optional[time] = None,
