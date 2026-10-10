@@ -148,6 +148,17 @@ def run_backtest_for_strategy(strategy_info: dict, target_date: date):
     session_end_et = eastern.localize(datetime.combine(target_date, dtime(16, 0)))
     session_start_utc = session_start_et.astimezone(pytz.utc).replace(tzinfo=None)
     session_end_utc = session_end_et.astimezone(pytz.utc).replace(tzinfo=None)
+    # #2178: the RTH window is ENTRY-ONLY in faithful mode; positions are held to
+    # the executor's forced-exit session close (16:59 ET flatten), so the backtest
+    # needs bars through that close. Same helper the executor uses.
+    from src.config import get_settings
+    from src.live.session import exit_session_for, get_session_config
+    exit_session = exit_session_for(
+        get_session_config(dtime(9, 30), dtime(16, 0)),
+        backtest_faithful=getattr(get_settings(), "ralph_live_backtest_faithful", False) is True,
+    )
+    data_end_et = eastern.localize(datetime.combine(target_date, exit_session.end_time))
+    data_end_utc = data_end_et.astimezone(pytz.utc).replace(tzinfo=None)
 
     # For signal generation we need warmup data before the session
     # Use last 5 days for indicator warmup
@@ -165,13 +176,13 @@ def run_backtest_for_strategy(strategy_info: dict, target_date: date):
         data_filtered = {}
         for tf, df in data.items():
             ts_start = make_ts(data_start, df.index)
-            ts_end = make_ts(session_end_utc, df.index)
+            ts_end = make_ts(data_end_utc, df.index)
             mask = (df.index >= ts_start) & (df.index <= ts_end)
             data_filtered[tf] = df.loc[mask]
         df_1m_filtered = data_filtered.get("1m", pd.DataFrame())
     else:
         ts_start = make_ts(data_start, df_1m.index)
-        ts_end = make_ts(session_end_utc, df_1m.index)
+        ts_end = make_ts(data_end_utc, df_1m.index)
         mask = (df_1m.index >= ts_start) & (df_1m.index <= ts_end)
         df_1m_filtered = df_1m.loc[mask]
         data_filtered = df_1m_filtered
