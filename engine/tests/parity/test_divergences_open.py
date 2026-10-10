@@ -10,10 +10,6 @@ Run them directly:
     cd engine && PYTHONPYCACHEPREFIX=/tmp/parity <venv>/bin/python -m pytest -q \\
         tests/parity/test_divergences_open.py -m divergence_open
 
-D3  #1854 signal-bar SL-overlap → entry WITHOUT brackets + market-flatten on fill.
-    _send_order_now measures the overlap on the SIGNAL bar's range relative to the
-    signal close; the backtest enters at the next open and only exits if the ENTRY
-    bar (or a later bar) reaches entry±SL. Live closes the position immediately.
 D5  entry_timing_mode='next_bar_open' dispatches after the NEXT 1m bar is final, so the
     fill lands one bar after the backtest's opens[i+1]. Dormant: no enabled seat uses
     this mode (prod query 2026-10-09).
@@ -24,6 +20,9 @@ D7  #750 marketable-limit A/B entry (``RALPH_CROSSTRADE_LIMIT_FORMAT_SEATS`` /
     configured; see test_broker_adverse_1901.py for the detection proof.
 (D8, OCO over-fill observed as a net reversal, was fixed by #2186 and now runs as
 a normal parity test in test_broker_adverse_1901.py.)
+(D3, the #1854 signal-bar SL-overlap bracket strip + flatten on fill, was fixed by
+#2177 in backtest-faithful mode and now runs as a normal parity test in
+test_sl_overlap_faithful_2177.py.)
 (D4, the RTH session flatten at 15:59 ET, was fixed by #2178 and now runs as a
 normal parity test in test_session_window_entry_only_2178.py.)
 (D6, session-open catch-up of a pre-session signal, was fixed by #2180 and now runs as
@@ -40,17 +39,6 @@ pytestmark = pytest.mark.divergence_open
 
 def _fmt(diffs):
     return f"{len(diffs)} differences; first 8:\n" + "\n".join(diffs[:8])
-
-
-@pytest.mark.asyncio
-async def test_D3_sl_overlap_flatten_on_fill(monkeypatch):
-    params = dict(MR_1M, sl_ticks=20, tp_ticks=40)
-    case = Case("D3", "mr", "NQ.v.0", params, week_bars(), warmup_bars=900,
-                session_start=NY_EXT[0], session_end=NY_EXT[1])
-    _bt, result, diffs = await replay(case, monkeypatch)
-    overlap = [e for e in result.broker_events if e["kind"] == "sl_overlap_flatten"]
-    assert overlap, "fixture must exercise the #1854 overlap path"
-    assert diffs == [], _fmt(diffs)
 
 
 @pytest.mark.asyncio

@@ -989,6 +989,35 @@ def build_executor(monkeypatch, *, store: SeatStore, feed: FakeFeed, broker: Fak
     ex._quarantine_unconfirmed_entry = _quarantine
     ex._unwind_unconfirmed_entry_quarantine = _unwind
     ex._clear_orphan_state = _clear_orphan_state
+
+    async def _clear_orphan_state_offloaded(strategy, **kw):
+        # Same in-memory gate model as _clear_orphan_state (the DB write is the seam).
+        ctx = kw.get("ctx")
+        if ctx is not None:
+            ctx["clear_attempted"] = True
+        strategy.orphan_quarantined_at = None
+        return True
+
+    ex._clear_orphan_state_offloaded = _clear_orphan_state_offloaded
+    # #2177: the unclassified-reject containment waits a 20 s WALL-CLOCK window
+    # for a native fill before its broker read. Replay time does not advance
+    # the monotonic clock, and the declared broker model resolves a rejection
+    # at once (no fill), so the window runs as zero here: the containment
+    # reads the fake broker immediately and concludes as it would after 20 s.
+    monkeypatch.setattr(ex_mod, "_SL_OVERLAP_FILL_WAIT_S", 0.0)
+
+    def _root_fill_since(account, base_symbol, action, since_ts):
+        # nt_executions seam: the fake broker's native entry executions.
+        side = 1 if action == "Buy" else -1
+        root = ex_mod.instrument_root(base_symbol)
+        for nf in sorted(broker.native_fills.values(), key=lambda f: f["nt_time"]):
+            if (nf["side"] == side and str(nf["account"]).lower() == str(account).lower()
+                    and ex_mod.instrument_root(str(nf["instrument"])) == root
+                    and nf["nt_time"] >= since_ts):
+                return float(nf["price"])
+        return 0.0
+
+    ex._lookup_broker_fill_price_since_root = _root_fill_since
     ex._shadow_execution_ledger = lambda: (_ for _ in ()).throw(RuntimeError("ledger is DB-backed"))
     ex._schedule_candidate_evidence_write = lambda ev: recorder.evidence.append(ev)
     ex._save_strategy_state = lambda s: store_save(store, s)
@@ -1351,6 +1380,10 @@ class LiveReplay:
         self.ex._dispatcher_lease_ok_at = _time_mod.monotonic()
         outcome = await live_tick(self.ex, self.strategy, self.clock.aware(),
                                   reconcile=self._maybe_reconcile if self.real_reconcile else None)
+        if self.ex._sl_reject_tasks:
+            # #2177: background SL-reject containment (prod: runs between 1 s
+            # ticks) concludes before the next bar, as it would within its window.
+            await asyncio.gather(*list(self.ex._sl_reject_tasks), return_exceptions=True)
         if (
             outcome.flatten
             and self.broker.position is not None
