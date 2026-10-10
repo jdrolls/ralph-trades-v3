@@ -14965,10 +14965,32 @@ class StrategyExecutor:
         the seat's own session, unchanged. Entry gating keeps ``strategy.session``.
         """
         risk = getattr(self, "risk", None)
-        return exit_session_for(
-            getattr(strategy, "session", None),
-            backtest_faithful=getattr(risk, "backtest_faithful", False) is True,
+        faithful = getattr(risk, "backtest_faithful", False) is True
+        session = getattr(strategy, "session", None)
+        if not faithful or session is None:
+            return session
+        from src.core.firm_configs import FIRM_FLAT_BY_ET
+
+        # follower_firms: the non-terminal prop_farm_accounts rows joined on
+        # sim_account_id at load_strategies (no hot-path query).
+        firms = tuple(getattr(strategy, "follower_firms", None) or ())
+        exit_session = exit_session_for(
+            session,
+            backtest_faithful=True,
+            firms=firms,
+            declared_flat_by_et=FIRM_FLAT_BY_ET,
         )
+        if exit_session is session:
+            logged = self.__dict__.setdefault("_undeclared_firm_close_logged", set())
+            key = (strategy.id, firms)
+            if key not in logged:
+                logged.add(key)
+                log.warning(
+                    "faithful_exit_firm_close_undeclared: strategy_id=%d firms=%s; "
+                    "keeping the legacy session_end flatten (%s)",
+                    strategy.id, ",".join(firms), session.end_time,
+                )
+        return exit_session
 
     def _post_session_sweep_due(self, strategy: LiveStrategy) -> bool:
         """FL-10: an open position outside its forced-exit session (#2178).
