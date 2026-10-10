@@ -175,8 +175,18 @@ do_upgrade() {
         || ibg_die "backup $backup is incomplete — container left STOPPED; start it with: docker start $IBG_CONTAINER"
 
     ibg_log "removing old install + cached installer ..."
-    "${IBG_SUDO[@]}" rm -rf -- "$IBG_PROGRAM_DIR/Jts" "$IBG_PROGRAM_DIR/ibgateway.sh"
-    "${IBG_SUDO[@]}" install -o "${owner%%:*}" -g "${owner##*:}" -m 0755 "$TMP_INSTALLER" "$IBG_PROGRAM_DIR/ibgateway.sh"
+    # From here the container is stopped: every failure must say how to get back.
+    local stopped_hint="container left STOPPED; restore with: bash $0 --rollback $backup"
+    "${IBG_SUDO[@]}" rm -rf -- "$IBG_PROGRAM_DIR/Jts" "$IBG_PROGRAM_DIR/ibgateway.sh" \
+        || ibg_die "removing the old install failed — $stopped_hint"
+    # cp + numeric chown, not `install -o`: the owner is ibga's uid/gid 2000,
+    # which has no passwd entry on the host, and GNU install rejects that
+    # ("invalid user: '2000'", first live run 2026-10-10).
+    # shellcheck disable=SC2015  # die if ANY of the three steps fails
+    "${IBG_SUDO[@]}" cp -- "$TMP_INSTALLER" "$IBG_PROGRAM_DIR/ibgateway.sh" \
+        && "${IBG_SUDO[@]}" chown -- "$owner" "$IBG_PROGRAM_DIR/ibgateway.sh" \
+        && "${IBG_SUDO[@]}" chmod 0755 "$IBG_PROGRAM_DIR/ibgateway.sh" \
+        || ibg_die "staging the new installer failed — $stopped_hint"
     rm -f -- "$TMP_INSTALLER"
     TMP_INSTALLER=""
 
