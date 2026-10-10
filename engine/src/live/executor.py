@@ -1020,8 +1020,16 @@ _FLATTEN_VERIFY_TRANSIENT_READ_ERRORS: tuple[type[BaseException], ...] = tuple(
 )
 
 
-# #2178: ledger re-read cadence for the faithful missed-daily-close sweep check.
-_DAILY_CLOSE_HOLD_CHECK_SECONDS = 30.0
+def _invalidate_daily_close_ledger(executor, strategy_id: int) -> None:
+    """#2178: drop a seat's daily-close ledger snapshot and fence any in-flight
+    open-positions SELECT (generation bump). Module-level so method-bound test
+    harnesses of ``_close_position`` need no extra wiring."""
+    state = getattr(executor, "__dict__", None)
+    if not isinstance(state, dict):
+        return
+    state.setdefault("_daily_close_ledger", {}).pop(strategy_id, None)
+    gens = state.setdefault("_daily_close_ledger_gen", {})
+    gens[strategy_id] = gens.get(strategy_id, 0) + 1
 
 
 def _session_flatten_jitter(low: float, high: float) -> float:
@@ -15014,25 +15022,44 @@ class StrategyExecutor:
     def _held_across_daily_close(
         self, strategy: LiveStrategy, session: SessionConfig, now: datetime,
     ) -> bool:
-        """Throttled durable check behind ``held_across_daily_close`` (#2178).
+        """Faithful missed-daily-close check from the durable ledger (#2178).
 
-        The run loop calls this every tick for held seats; the ledger read is
-        repeated at most every ``_DAILY_CLOSE_HOLD_CHECK_SECONDS`` per position
-        identity, and a positive answer is kept until that identity changes.
+        No DB I/O on the event loop: the evidence is the open ``live_positions``
+        row (durable ``id``, ``opened_at``, ``quantity``) snapshotted by the
+        offloaded, bounded ``_select_open_positions`` in
+        ``_update_position_prices``. A missing snapshot, more than one open row,
+        or a snapshot whose quantity differs from the seat's is UNKNOWN: no sweep
+        this cycle (the missed-close monitor pages instead).
         """
-        cache = self.__dict__.setdefault("_daily_close_hold_checks", {})
-        key = (int(strategy.current_position or 0), getattr(strategy, "last_signal_time", None))
-        now_mono = _time_mod.monotonic()
-        cached = cache.get(strategy.id)
-        if cached is not None and cached[0] == key and (
-            cached[2] or now_mono - cached[1] < _DAILY_CLOSE_HOLD_CHECK_SECONDS
-        ):
-            return cached[2]
-        crossed = held_across_daily_close(
-            self._session_position_opened_at(strategy), now, session,
-        )
-        cache[strategy.id] = (key, now_mono, crossed)
-        return crossed
+        if int(getattr(strategy, "current_position", 0) or 0) == 0:
+            _invalidate_daily_close_ledger(self, strategy.id)
+            return False
+        entry = self.__dict__.get("_daily_close_ledger", {}).get(strategy.id)
+        if entry is None:
+            return False
+        _pos_id, opened_at, quantity = entry
+        if opened_at is None or int(quantity) != int(strategy.current_position):
+            return False
+        return held_across_daily_close(opened_at, now, session)
+
+    def _record_daily_close_ledger(self, open_positions, gens_before: dict) -> None:
+        """Snapshot each seat's open ledger row after a successful SELECT (#2178).
+
+        A seat whose generation moved while the SELECT was in flight (it went
+        flat, or its position was replaced) is left without a snapshot, so a
+        stale row can never date a newer position.
+        """
+        gens = self.__dict__.setdefault("_daily_close_ledger_gen", {})
+        rows: dict[int, list] = {}
+        for pos in open_positions or []:
+            rows.setdefault(pos.live_strategy_id, []).append(pos)
+        ledger: dict[int, tuple] = {}
+        for sid, positions in rows.items():
+            if gens.get(sid, 0) != gens_before.get(sid, 0) or len(positions) != 1:
+                continue
+            pos = positions[0]
+            ledger[sid] = (pos.id, getattr(pos, "opened_at", None), int(pos.quantity or 0))
+        self._daily_close_ledger = ledger
 
     def _periodic_reconcile_session_open(self) -> bool:
         """run()'s periodic-reconcile window: any seat in session, or holding
@@ -22826,6 +22853,7 @@ class StrategyExecutor:
 
     async def _update_position_prices(self) -> None:
         """Update current prices and P&L for all open positions using IBKR market data."""
+        _ledger_gens_before = dict(self.__dict__.get("_daily_close_ledger_gen", {}))
         try:
             open_positions = await asyncio.to_thread(self._select_open_positions)
         except Exception as e:
@@ -22833,6 +22861,8 @@ class StrategyExecutor:
             # not zero unrealized P&L (that would hide a real daily-loss).
             log.warning("position_price_select_failed: error=%s", e)
             return
+        # #2178: durable open-row snapshot for the faithful missed-close sweep.
+        self._record_daily_close_ledger(open_positions, _ledger_gens_before)
 
         # V4.1.14: Reset unrealized P&L for all strategies before recomputing.
         # This ensures closed positions don't leave stale unrealized values that
@@ -26843,6 +26873,9 @@ class StrategyExecutor:
     ) -> bool:
         """Durably close one open position and its matching strategy state.
 
+        #2178: the seat's daily-close ledger snapshot is invalidated first, so a
+        replacement position is never dated by the closed row.
+
         Returns ``True`` only after the position row and strategy P&L/flat state
         commit together and the committed rows are verified.  Callers must leave
         their runtime state retryable when this returns ``False``.
@@ -26874,6 +26907,7 @@ class StrategyExecutor:
         in ``nt_executions`` yet), so it can only improve fidelity, never block a
         close.
         """
+        _invalidate_daily_close_ledger(self, strategy.id)
         from sqlalchemy import text
 
         # A verified close receipt is a one-call capability. Consume it before
