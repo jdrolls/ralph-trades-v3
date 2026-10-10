@@ -1162,6 +1162,13 @@ async def live_tick(ex, strategy, now_utc: datetime, reconcile: Optional[Callabl
     later = ex._snapshot_session_flatten_candidates() - preclose
     if strategy.id in preclose or strategy.id in later:
         out.flatten = True
+    # run()'s FL-10 post-session sweep (end of the tick in production; the same
+    # predicate and CME exit-market guard). #2178: in faithful mode this is the
+    # forced-exit session, so a held position outside the entry window is kept.
+    if ex._post_session_sweep_due(strategy) and ex._is_cme_market_open(
+        instrument=strategy.live_instrument_id or strategy.instrument_id,
+    ):
+        out.flatten = True
     await ex._process_pending_next_bar_entries()
     now_et = now_utc.astimezone(_ZI("America/New_York"))
     if strategy.session and not strategy.session.can_enter(now_et):
@@ -1342,7 +1349,11 @@ class LiveReplay:
         self.ex._dispatcher_lease_ok_at = _time_mod.monotonic()
         outcome = await live_tick(self.ex, self.strategy, self.clock.aware(),
                                   reconcile=self._maybe_reconcile if self.real_reconcile else None)
-        if outcome.flatten and self.broker.position is not None:
+        if (
+            outcome.flatten
+            and self.broker.position is not None
+            and not any(o.command == "flatten" for o in self.broker.pending)
+        ):
             # Production flattens via _flatten_session_snapshot → closeposition.
             # The fake broker models it as a market close at the next bar open.
             await self.ex.ct_trader.place_order(
@@ -1426,7 +1437,7 @@ class LiveReplay:
         """run()'s 300 s ``_reconcile_positions``: AFTER the first session-flatten
         snapshot, BEFORE the second one (live_tick calls this in that slot)."""
         label = self.clock.now.floor("min") - pd.Timedelta(minutes=1)
-        if not any(st.session and st.session.is_active() for st in self.ex.strategies):
+        if not self.ex._periodic_reconcile_session_open():
             return
         if self._last_reconcile is None or label - self._last_reconcile >= pd.Timedelta(minutes=5):
             self._last_reconcile = label
