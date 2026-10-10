@@ -976,6 +976,7 @@ def build_executor(monkeypatch, *, store: SeatStore, feed: FakeFeed, broker: Fak
 
     def _unwind(strategy, acquired_at, reason):
         strategy.orphan_quarantined_at = None
+        return True  # production: True on a confirmed release (#2181 F4 reads it)
 
     def _clear_orphan_state(strategy):
         strategy.orphan_quarantined_at = None
@@ -1054,6 +1055,7 @@ def _install_real_reconcile_seams(ex, *, store: SeatStore, broker: FakeNinjaTrad
     def _unwind(strategy, acquired_at, reason):
         strategy.orphan_quarantined_at = None
         store.orphan_quarantined_at = None
+        return True  # production: True on a confirmed release (#2181 F4 reads it)
 
     ex._unwind_unconfirmed_entry_quarantine = _unwind
 

@@ -77,7 +77,7 @@ CONTRACT_MAPPING_RULE = (
     "canonical_ibkr_instrument_id(winner.instrument_id) -> MINI_INSTRUMENT_MAP (micro) -> "
     "crosstrade._instrument_for_nt front-month"
 )
-CONTRACT_MAPPING_VERSION = "instrument_roll_mapping/v1"
+CONTRACT_MAPPING_VERSION = "instrument_roll_mapping/v2"
 REENTRY_RULE = "flat-only re-entry bounded by max_positions and max_entries_per_day"
 ORDER_TIF = "day"
 

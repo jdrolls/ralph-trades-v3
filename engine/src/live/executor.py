@@ -982,6 +982,23 @@ _NATIVE_REJECTION_RELEASE_LOCK_TIMEOUT = PRE_SEND_LOCK_TIMEOUT
 _ORPHAN_GATE_REASSERT_MAX_ROUNDS = 3
 
 
+@dataclass(frozen=True)
+class _TransientEntryRefusal:
+    """#2181 F4: ``_send_order_now`` disposition for a provably-unsent transient refusal.
+
+    Returned ONLY from an explicit allowlist of dispatch refusals (stale DLL mark,
+    stale dispatcher lease, unpersisted quarantine gate, failed/unreserved
+    dispatch reservation, authorization revision churn) and only when no
+    CrossTrade webhook went out in this call and any quarantine this call claimed
+    was confirmed unwound. Every other outcome — submitted, unknown, broker
+    rejection, terminal refusal, an exception — returns ``None`` (or raises), and
+    callers MUST treat anything that is not an instance of this class as
+    "keep the signal-bar dedup mark" (fail closed).
+    """
+
+    reason: str
+
+
 class _OrphanGateHold:
     """#2134: idempotent holder for a per-seat orphan-gate lock.
 
@@ -7090,6 +7107,8 @@ class StrategyExecutor:
         # V4.1.12: Record signal bar time for deduplication BEFORE placing order.
         # This prevents re-entry on the same signal bar if the SL exits in seconds.
         bar_time = signal.pop("_bar_time", None)
+        # #2181 F4: remembered so a provably-unsent transient refusal can re-arm.
+        prior_entry_bar_time = strategy._last_entry_bar_time
         if bar_time is not None:
             strategy._last_entry_bar_time = bar_time
 
@@ -7106,7 +7125,27 @@ class StrategyExecutor:
         # legacy synchronous path. We do NOT silently treat an unknown mode as
         # next_bar_open (which would be the dangerous direction — it would defer
         # a real-money order on a flag value the operator never set).
-        await self._send_order_now(strategy, signal, mode="signal_close")
+        disposition = await self._send_order_now(strategy, signal, mode="signal_close")
+
+        # #2181 F4: the dedup mark above is armed before dispatch, so a transient
+        # refusal that provably sent nothing used to consume the signal for good.
+        # The backtest has no such refusals and takes the trade; in faithful mode
+        # restore the prior mark so the next bar's lookback can re-evaluate this
+        # signal bar (still subject to the chased-price, max-age and session
+        # gates). Fail closed: only an explicit _TransientEntryRefusal re-arms,
+        # and only if nothing else moved the mark during the await. Faithful OFF
+        # keeps the mark exactly as before.
+        if (
+            isinstance(disposition, _TransientEntryRefusal)
+            and bar_time is not None
+            and getattr(getattr(self, "risk", None), "backtest_faithful", False) is True
+            and strategy._last_entry_bar_time is bar_time
+        ):
+            strategy._last_entry_bar_time = prior_entry_bar_time
+            log.info(
+                "signal_bar_dedup_rearmed: strategy_id=%d bar_time=%s reason=%s",
+                strategy.id, bar_time, disposition.reason,
+            )
 
     def _register_pending_next_bar_entry(
         self,
@@ -7741,7 +7780,7 @@ class StrategyExecutor:
         strategy: "LiveStrategy",
         signal: dict,
         mode: str = "signal_close",
-    ) -> None:
+    ) -> Optional[_TransientEntryRefusal]:
         """V4.1.44 (issue #313): Synchronous broker dispatch.
 
         This is the body of the legacy execute_signal — broker-call + state
@@ -7754,6 +7793,10 @@ class StrategyExecutor:
         observability log is signal_close-only (ISC-13). Under next_bar_open
         the entry-bar is the bar AFTER the signal bar, so the overlap concept
         is undefined for that mode — the log block is gated off.
+
+        #2181 F4: returns a ``_TransientEntryRefusal`` only from the allowlisted
+        provably-unsent transient refusals below; every other path returns
+        ``None`` (or raises) and callers must keep the signal-bar dedup mark.
         """
         # A next-bar signal can wait across ticks after the signal loop checked
         # risk. Recheck the configured seat DLL at the actual dispatch boundary;
@@ -7765,7 +7808,8 @@ class StrategyExecutor:
         # #2151: a stale IBKR mark would leave the protective DLL flatten blind
         # for the position this order opens; refuse until a fresh bar arrives.
         if self._dll_mark_stale_blocks_entry(strategy, f"dispatch:{mode}"):
-            return
+            # #2181 F4 allowlist: nothing claimed or sent yet; clears on a fresh bar.
+            return _TransientEntryRefusal("dll_mark_stale")
         if _unrealized_dll_breached(
             getattr(strategy, "daily_pnl", 0.0),
             getattr(strategy, "unrealized_pnl", 0.0),
@@ -8010,18 +8054,23 @@ class StrategyExecutor:
         _quarantine_acquired_at = None
         _crosstrade_send_started = False
 
-        async def _unwind_pre_send_quarantine(reason: str) -> None:
-            if _quarantine_acquired_at is None or _crosstrade_send_started:
-                return
+        async def _unwind_pre_send_quarantine(reason: str) -> bool:
+            # #2181 F4: True only when this call provably left nothing behind —
+            # no webhook sent and no self-claimed quarantine still standing.
+            if _crosstrade_send_started:
+                return False
+            if _quarantine_acquired_at is None:
+                return True
             # #2134: a cancel must not drop the seat's gate lock while this
             # unwind can still commit; wait for it, then propagate.
-            _r, error, cancel = await StrategyExecutor._offload_through_cancel(
+            unwound, error, cancel = await StrategyExecutor._offload_through_cancel(
                 self._unwind_unconfirmed_entry_quarantine, strategy, _quarantine_acquired_at, reason,
             )
             if cancel is not None:
                 raise cancel
             if error is not None:
                 raise error
+            return unwound is True
 
         # #2134: the seat's orphan-gate lock is only taken on the CrossTrade
         # claim path; the finally guarantees it is never leaked by an early
@@ -8056,6 +8105,9 @@ class StrategyExecutor:
                         "reason=authorization_revision_changed loaded=%s current=%s",
                         strategy.id, expected_revision, authorization_revision,
                     )
+                    if not _crosstrade_send_started and _quarantine_acquired_at is None:
+                        # #2181 F4 allowlist: before this attempt's claim/send.
+                        return _TransientEntryRefusal("authorization_revision_changed")
                     return
                 if authorization_revision is not None:
                     strategy.authorization_revision = authorization_revision
@@ -8075,7 +8127,9 @@ class StrategyExecutor:
                             "ct_entry_dispatch_blocked_dispatcher_lease: strategy_id=%d instrument=%s",
                             strategy.id, instrument,
                         )
-                        await _unwind_pre_send_quarantine("dispatcher_lease_stale")
+                        if await _unwind_pre_send_quarantine("dispatcher_lease_stale"):
+                            # #2181 F4 allowlist: provably unsent, claim unwound.
+                            return _TransientEntryRefusal("dispatcher_lease_stale")
                         return
                     # Persist the entry gate BEFORE the fire-and-forget webhook.
                     # A process crash after an accepted send must restart into a
@@ -8099,7 +8153,9 @@ class StrategyExecutor:
                             "ct_entry_dispatch_blocked_unpersisted_gate: strategy_id=%d instrument=%s",
                             strategy.id, instrument,
                         )
-                        await _unwind_pre_send_quarantine("quarantine_gate_unpersisted")
+                        if await _unwind_pre_send_quarantine("quarantine_gate_unpersisted"):
+                            # #2181 F4 allowlist: provably unsent, claim unwound.
+                            return _TransientEntryRefusal("quarantine_gate_unpersisted")
                         return
                     if not quarantine_preexisting and _quarantine_acquired_at is None:
                         _quarantine_acquired_at = strategy.orphan_quarantined_at
@@ -8155,7 +8211,9 @@ class StrategyExecutor:
                             strategy.id, getattr(strategy, "authorization_revision", 0),
                             authorization_revision,
                         )
-                        await _unwind_pre_send_quarantine("authorization_revision_changed_at_dispatch")
+                        if await _unwind_pre_send_quarantine("authorization_revision_changed_at_dispatch"):
+                            # #2181 F4 allowlist: provably unsent, claim unwound.
+                            return _TransientEntryRefusal("authorization_revision_changed_at_dispatch")
                         return
 
                     # #2134: durable pre-dispatch reservation, written synchronously
@@ -8198,7 +8256,9 @@ class StrategyExecutor:
                         # sent by this call, so the seat is provably flat from this
                         # dispatch. A committed-but-unacknowledged reservation only
                         # makes the linker more conservative (extra co-tenant row).
-                        await _unwind_pre_send_quarantine("reservation_refused")
+                        if await _unwind_pre_send_quarantine("reservation_refused"):
+                            # #2181 F4 allowlist: provably unsent, claim unwound.
+                            return _TransientEntryRefusal("reservation_refused")
                         return
 
                     _crosstrade_send_started = True
@@ -8245,7 +8305,8 @@ class StrategyExecutor:
                             strategy.id, getattr(strategy, "authorization_revision", 0),
                             authorization_revision,
                         )
-                        return
+                        # #2181 F4 allowlist: the fallback broker has not been called.
+                        return _TransientEntryRefusal("authorization_revision_changed_at_dispatch")
                     result = await self._execute_tradovate(strategy, action, quantity, _dispatch_tp_ticks, _dispatch_sl_ticks)
 
                 if getattr(result, "status", "") != "Rejected":
