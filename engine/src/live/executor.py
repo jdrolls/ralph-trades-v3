@@ -25109,8 +25109,7 @@ class StrategyExecutor:
             # protective close, but only after exact native entry identity and
             # quantity are booked. Orders placed near close can remain pending
             # after the session window closes.
-            fill_exit_session = self._exit_session(strategy)
-            if fill_exit_session and not fill_exit_session.is_active():
+            if strategy.session and not strategy.session.is_active():
                 # Check CT to see if a real position actually opened (requires flatten)
                 try:
                     # #846 (H1 residual): raise_on_degraded so a malformed/empty

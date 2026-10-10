@@ -152,8 +152,6 @@ class _PendingHarness:
         self._flatten_cross_close_risk = ex_mod.StrategyExecutor._flatten_cross_close_risk.__get__(
             self, type(self)
         )
-        # #2178: the post-session gate reads the forced-exit session seam.
-        self._exit_session = ex_mod.StrategyExecutor._exit_session.__get__(self, type(self))
         # The post-session path uses the production strict send+verify chokepoint.
         self._flatten_with_verify = ex_mod.StrategyExecutor._flatten_with_verify.__get__(self, type(self))
         self._book_verified_flatten = ex_mod.StrategyExecutor._book_verified_flatten.__get__(
@@ -630,8 +628,6 @@ class _RiskProbe:
         self._flatten_cross_close_risk = ex_mod.StrategyExecutor._flatten_cross_close_risk.__get__(
             self, type(self)
         )
-        # #2178: the post-session gate reads the forced-exit session seam.
-        self._exit_session = ex_mod.StrategyExecutor._exit_session.__get__(self, type(self))
 
 
 def test_flatten_cross_close_risk_normalisation():
