@@ -584,3 +584,86 @@ def test_partial_fill_sibling_ignores_stamped_entry_leg(conn):
               classification=None)
     with _cur(conn) as cur:
         assert reconciler.try_match_as_partial_fill(cur, _exec_row(conn, 50951)) == (None, None)
+
+
+# ── r3: only a PROVEN entry leg is exempt; unproven same-side links still block ──
+
+UNPROVEN_KINDS = ("foreign_account", "zero_quantity", "no_source_order", "other_strategy_order")
+
+
+def _unproven_same_side_link(conn, kind):
+    """Link one same-side (Long) fill to long position 22627 that is NOT its proven entry."""
+    account, order_id, qty = ACCOUNT, 25465, 1
+    if kind == "foreign_account":
+        account = "SimRalph-45"
+    elif kind == "zero_quantity":
+        qty = 0
+    elif kind == "no_source_order":
+        order_id = None
+    elif kind == "other_strategy_order":
+        order_id = 25499
+        with conn.cursor() as c:
+            c.execute("INSERT INTO live_orders (id, live_strategy_id, contract_symbol, action,"
+                      " quantity, created_at, effective_account) VALUES (25499, 417, 'MNQ.v.0',"
+                      " 'Buy', 1, %s, %s)", (ORDER_CREATED, ACCOUNT))
+    with conn.cursor() as c:
+        c.execute(
+            "INSERT INTO nt_executions (id, execution_id, order_id, account, instrument, side,"
+            " price, quantity, nt_time, matched_order_id, matched_position_id, reconciled_at,"
+            " classification) VALUES (50970, 'nt:11:x:unproven', 'unproven', %s, 'MNQ DEC26',"
+            " 'Long', 31160.5, %s, %s, %s, 22627, %s, 'matched_position_backfill')",
+            (account, qty, (OPENED + timedelta(seconds=1)).replace(tzinfo=UTC), order_id,
+             RECONCILED_AT),
+        )
+    conn.commit()
+
+
+@pytest.mark.parametrize("kind", [k for k in UNPROVEN_KINDS if k != "zero_quantity"])
+def test_unproven_same_side_link_still_consumes_bracket_capacity(conn, kind):
+    # origin/main: every linked fill counts, so 1 (unproven) + 1 (exit) > 1 -> refused.
+    _stamped_settled_long(conn)
+    _unproven_same_side_link(conn, kind)
+    seed_exit(conn, classification=None)
+    _exit_event(conn)
+    with _cur(conn) as cur:
+        assert reconciler.try_match_to_position(cur, _exec_row(conn, 50748)) == (None, "ambiguous_order_id")
+
+
+@pytest.mark.parametrize("kind", [k for k in UNPROVEN_KINDS if k != "zero_quantity"])
+def test_unproven_same_side_link_still_consumes_time_window_capacity(conn, kind):
+    _stamped_settled_long(conn)
+    _unproven_same_side_link(conn, kind)
+    seed_exit(conn, classification=None, native="", at=CLOSED + timedelta(seconds=2))
+    with _cur(conn) as cur:
+        assert reconciler.try_match_to_position(cur, _exec_row(conn, 50748)) == (None, None)
+
+
+@pytest.mark.parametrize("kind", UNPROVEN_KINDS)
+def test_unproven_same_side_link_still_blocks_competitor_proof(conn, kind):
+    _stamped_settled_long(conn)
+    _unproven_same_side_link(conn, kind)
+    seed_exit(conn, position_id=22627, classification="matched_position")
+    _exit_event(conn)
+    entry_at = CLOSED + timedelta(seconds=20)
+    with conn.cursor() as c:
+        c.execute(
+            "INSERT INTO nt_executions (id, execution_id, order_id, account, instrument, side,"
+            " price, quantity, nt_time) VALUES (50950, 'nt:11:SimRalph-44:rev', 'rev-native', %s,"
+            " 'MNQ DEC26', 'Short', 31080, 1, %s)", (ACCOUNT, entry_at.replace(tzinfo=UTC)))
+    conn.commit()
+    with _cur(conn) as cur:
+        assert reconciler._is_proven_closed_position_exit_competitor(
+            cur, _exec_row(conn, 50950), {"created_at": entry_at - timedelta(seconds=1)},
+            {"order_id": EXIT_NATIVE}) is False
+
+
+# foreign_account is excluded: the sibling query is account-scoped (never a sibling on main either).
+@pytest.mark.parametrize("kind", ("zero_quantity", "no_source_order", "other_strategy_order"))
+def test_unproven_same_side_link_still_acts_as_partial_sibling(conn, kind):
+    # origin/main: any linked fill inside the window is a sibling; only a proven entry is exempt.
+    _stamped_settled_long(conn)
+    _unproven_same_side_link(conn, kind)
+    seed_exit(conn, fill_id=50951, side="Long", native="",
+              at=OPENED + timedelta(seconds=1, milliseconds=500), classification=None)
+    with _cur(conn) as cur:
+        assert reconciler.try_match_as_partial_fill(cur, _exec_row(conn, 50951)) == (22627, 50970)

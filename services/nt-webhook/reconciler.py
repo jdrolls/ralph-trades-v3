@@ -140,26 +140,47 @@ def _utc_naive(value):
 # Issue #2174: a position's linked fills include its ENTRY leg — stamped by
 # link_entry_fill_positions() and, before that, by the nightly linker's
 # `matched_position_backfill` rows. Exit capacity and exit-exclusive ownership
-# must count EXIT legs only. An entry leg is the fill whose side opens the
-# position's signed direction (Long for a long, Short for a short); every other
-# linked fill keeps counting, so an unrecognized side can only tighten capacity.
+# must leave out ONLY the position's PROVEN originating entry legs. Every other
+# linked fill — malformed, zero/negative quantity, NULL or unknown side,
+# foreign account, same side without a source order, or a source order from a
+# different strategy — keeps counting and blocking exactly as before.
+#
+# A linked fill is a proven entry leg iff its matched_order_id is a live_orders
+# row of the position's own strategy whose action opens the position's sign,
+# the fill's side opens that sign, its quantity is positive, and its account is
+# the position's account (effective_account, else the strategy's sim account
+# name/broker name — the same resolution as POSITION_MATCH_SQL).
+# This one predicate is shared by the exit-capacity aggregate, the competitor
+# ownership proof and the partial-exit sibling matcher, so they always agree.
+def _proven_entry_leg_sql(ne: str, p: str) -> str:
+    """SQL boolean: execution alias ``ne`` is a proven entry leg of position ``p``."""
+    return f"""EXISTS (
+        SELECT 1
+          FROM live_orders pel_o
+          JOIN live_strategies pel_s ON pel_s.id = pel_o.live_strategy_id
+          LEFT JOIN sim_accounts pel_a ON pel_a.id = pel_s.sim_account_id
+         WHERE pel_o.id = {ne}.matched_order_id
+           AND pel_o.live_strategy_id = {p}.live_strategy_id
+           AND {ne}.quantity > 0
+           AND LOWER(BTRIM({ne}.side)) = CASE WHEN {p}.quantity > 0 THEN 'long'
+                                               WHEN {p}.quantity < 0 THEN 'short' END
+           AND LOWER(BTRIM(pel_o.action)) = CASE WHEN {p}.quantity > 0 THEN 'buy'
+                                                  WHEN {p}.quantity < 0 THEN 'sell' END
+           AND CASE WHEN NULLIF(BTRIM({p}.effective_account), '') IS NOT NULL
+                    THEN LOWER(BTRIM({ne}.account)) = LOWER(BTRIM({p}.effective_account))
+                    ELSE LOWER(BTRIM({ne}.account)) IN (LOWER(BTRIM(pel_a.name)),
+                                                        LOWER(BTRIM(pel_a.broker_account_name)))
+               END
+    )"""
+
+
 _EXIT_LEG_MATCHED_QTY_SQL = """
       SELECT ne.matched_position_id, SUM(ne.quantity) AS matched_qty
         FROM nt_executions ne
         JOIN live_positions leg_p ON leg_p.id = ne.matched_position_id
-       WHERE LOWER(BTRIM(ne.side))
-             <> CASE WHEN leg_p.quantity > 0 THEN 'long' ELSE 'short' END
+       WHERE NOT """ + _proven_entry_leg_sql("ne", "leg_p") + """
        GROUP BY ne.matched_position_id
 """
-
-
-def _is_entry_leg(side, position_quantity) -> bool:
-    """True when a fill on this side opens (not closes) the signed position."""
-    try:
-        quantity = int(position_quantity)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    return str(side or "").strip().casefold() == ("long" if quantity > 0 else "short")
 
 
 def _native_filled_events(cur, account, native_order_id):
@@ -478,20 +499,19 @@ def _is_proven_closed_position_exit_competitor(
     # Aggregate capacity alone is not proof of exclusive ownership: a zero or
     # negative linked sibling can cancel valid quantities in SUM(quantity).
     # Require every execution assigned to this position to be a valid member
-    # of this exact native exit cluster. The position's own entry leg (#2174)
-    # is linked too but is not an exit and is excluded from both this check
-    # and the exit-capacity aggregate above, so it cannot cancel exit quantity.
+    # of this exact native exit cluster. Only the position's PROVEN entry leg
+    # (#2174, _proven_entry_leg_sql) is exempt — the same predicate the
+    # exit-capacity aggregate above uses; any other linked row still blocks.
     cur.execute("""
-        SELECT id, order_id, account, instrument, side, price, quantity,
-               nt_time, matched_order_id
-          FROM nt_executions
-         WHERE matched_position_id = %(position_id)s
-         ORDER BY nt_time ASC NULLS LAST, id ASC
+        SELECT ne.id, ne.order_id, ne.account, ne.instrument, ne.side, ne.price,
+               ne.quantity, ne.nt_time, ne.matched_order_id
+          FROM nt_executions ne
+          JOIN live_positions lp ON lp.id = ne.matched_position_id
+         WHERE ne.matched_position_id = %(position_id)s
+           AND NOT """ + _proven_entry_leg_sql("ne", "lp") + """
+         ORDER BY ne.nt_time ASC NULLS LAST, ne.id ASC
     """, {"position_id": position_id})
-    linked_executions = [
-        row for row in cur.fetchall()
-        if not _is_entry_leg(row["side"], position["quantity"])
-    ]
+    linked_executions = cur.fetchall()
     if not linked_executions or {
         row["id"] for row in linked_executions
     } != native_exit_ids:
@@ -779,9 +799,9 @@ SELECT ne.matched_position_id, ne.id AS sibling_id, ne.nt_time AS sibling_nt_tim
   FROM nt_executions ne
   JOIN live_positions sib_p ON sib_p.id = ne.matched_position_id
  WHERE ne.matched_position_id IS NOT NULL
-   -- #2174: only an EXIT leg can be a bracket-exit sibling; a position's linked
-   -- entry leg must not pull a same-side execution onto that position.
-   AND LOWER(BTRIM(ne.side)) <> CASE WHEN sib_p.quantity > 0 THEN 'long' ELSE 'short' END
+   -- #2174: a position's PROVEN entry leg is not a bracket-exit sibling and must
+   -- not pull a same-side execution onto that position (shared predicate).
+   AND NOT """ + _proven_entry_leg_sql("ne", "sib_p") + """
    AND LOWER(ne.account) = LOWER(%(account)s)
    AND ne.instrument LIKE %(instr_like)s
    AND ne.side = %(side)s
