@@ -1,0 +1,22 @@
+# IB Gateway build-floor + exposure guard (#2167). Runs on ralph-live (user unit,
+# installed and enabled by the autodeploy rail from the manifest's live row).
+# Read-only: reads the gateway program volume, `docker inspect`, and
+# `sudo -n iptables -S` (ubuntu has passwordless sudo); the only write is the
+# per-day dedup state under ~/.local/state/ralph/ib-gateway-guard/. Pages WARNING
+# through the notify chokepoint.
+[Unit]
+Description=Ralph IB Gateway build-floor and exposure guard (#2167, read-only)
+After=network.target docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/ib-gateway/ib-gateway-guard.sh
+# A file read, docker inspect, two iptables listings and at most four notify
+# calls (15s each). This is only the backstop.
+TimeoutStartSec=180
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

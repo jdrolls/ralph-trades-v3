@@ -148,9 +148,11 @@ IBKR_PASSWORD=your_ibkr_password
 | Item | Action |
 |------|--------|
 | Docker | Install if not present |
-| IB Gateway Docker image (`gnzsnz/ib-gateway`) | Pull + configure |
-| `~/.config/systemd/user/ralph-ibgw.service` | Create systemd user service |
-| `ralph-live.service` | Update `After=` to depend on `ralph-ibgw` |
+| IB Gateway container `ib-gateway` (`heshiming/ibga`, pinned digest) | `scripts/ib-gateway/run-ib-gateway.sh` — see § IB Gateway (ibga) deployment on ralph-live |
+| `ralph-ib-gateway-firewall.service` (system) | Install by hand; keeps API/VNC ports to lo + tailscale0 |
+| `ralph-ib-gateway-guard.timer` (user) | Installed by autodeploy; build-floor / firewall / config pager |
+
+*(Historical plan — `gnzsnz/ib-gateway` + `ralph-ibgw.service` — was never what ran in production; superseded by #2167.)*
 
 ---
 
@@ -204,46 +206,166 @@ class IBKRFeed:
 
 ---
 
-## IB Gateway Docker Setup
+## IB Gateway (ibga) deployment on ralph-live
+
+> Replaces the long-dead `gnzsnz/ib-gateway` + `ralph-ibgw.service` setup that
+> used to be documented here (issue #2167). Nothing in this section is
+> installed by autodeploy except `ralph-ib-gateway-guard.timer`.
+
+**What runs:** container `ib-gateway`, image `heshiming/ibga` pinned by digest,
+`--network host`, `--restart unless-stopped`. ibga drives the IB Gateway GUI
+headlessly (Xvfb + jauto) and handles TOTP 2FA. Everything lives in
+`scripts/ib-gateway/`:
+
+| File | Role |
+|------|------|
+| `run-ib-gateway.sh` | The ONE way the container is (re)created; refuses unless `firewall.sh --check` passes. `--dry-run`, `--preflight`, `--reapply-options`, `--allow-market-hours` |
+| `ib-gateway.env` | Non-secret env (repo-tracked, docker env-file format — not shell-sourceable) |
+| `ibga-entrypoint.sh` | In-container entrypoint: loads the secrets file, then `exec /opt/ibga/manager.sh` |
+| `upgrade-ib-gateway.sh` | Upgrade / `--rollback <dir>` / `--status` of the installed Gateway build |
+| `firewall.sh` | Applies / `--check`s the `RALPH-IBG` iptables + ip6tables rules |
+| `ib-gateway-guard.sh` | Hourly pager for build floor, firewall, and container config drift |
+
+**Volumes:** `/home/ubuntu/ib-gateway/program` → `/home/ibg` (the installed
+Gateway + cached installer), `/home/ubuntu/ib-gateway/settings` →
+`/home/ibg_settings` (jts.ini, logs, ibga markers). Both owned by uid 2000
+(`ibg` inside the container).
+
+**Ports (host network):** ibga's socat listens on `IBG_PORT=14001` → gateway
+API `9000`; x11vnc `5900`; noVNC `5800`. `ralph-ibkr-portbridge.service`
+(system unit, socat `127.0.0.1:4001` → `127.0.0.1:14001`) is what the live
+executor and NinjaTrader's ssh tunnel use.
+
+**Read-only API.** `IB_READONLY=yes` — no Ralph client places IBKR orders
+(executor clientId 10 = market data, backfill 50, NinjaTrader 60 with
+`CanManageOrders=false`, certify script `readonly=True`). ibga accepts
+`y`/`yes`/`true`; any other value, *including unset*, makes it UNCHECK
+"Read-Only API" (before #2167 the API was read-write for exactly that reason).
+ibga's option check (Read-Only API, socket port, logoff time, API log) only
+runs while `settings/skip_option_check2` is absent and writes that marker after
+its first pass — so a changed option needs `run-ib-gateway.sh --reapply-options`,
+which deletes the marker before starting. Upgrade and rollback always do this.
+
+### Secrets
+
+`IB_USERNAME`, `IB_PASSWORD`, `TOTP_KEY`, `IBGA_VNC_PASSWORD` live ONLY in
+`/etc/ralph/ib-gateway.secrets` — root:root `0400`, docker env-file format
+(`KEY=value`, value literal, no quotes). It is bind-mounted read-only at
+`/run/secrets/ib-gateway.env` and loaded by `ibga-entrypoint.sh` (via
+`sudo cat`; `ibg` has passwordless sudo inside the image), so
+`docker inspect ib-gateway` shows no secret value. The entrypoint and
+`run-ib-gateway.sh` both fail closed on a missing file, loose mode, non-root
+owner, malformed or duplicate line, or a missing/empty required key — naming
+keys, never values. Create it once (values never echoed):
 
 ```bash
-# On VPS
-docker pull ghcr.io/gnzsnz/ib-gateway:latest
-
-# Run (credentials from env)
-docker run -d \
-  --name ib-gateway \
-  --restart unless-stopped \
-  -e IBKR_ACCOUNT_TYPE=live \
-  -e TWS_USERID=$IBKR_USERNAME \
-  -e TWS_PASSWORD=$IBKR_PASSWORD \
-  -p 4001:4001 \
-  ghcr.io/gnzsnz/ib-gateway:latest
+sudo install -d -m 0755 /etc/ralph
+sudo sh -c 'umask 077; grep -E "^(IB_USERNAME|IB_PASSWORD|TOTP_KEY)=" /home/ubuntu/ib-gateway.env > /etc/ralph/ib-gateway.secrets'
+# x11vnc only uses the first 8 characters of a VNC password
+sudo sh -c 'umask 077; printf "IBGA_VNC_PASSWORD=%s\n" "$(openssl rand -base64 6)" >> /etc/ralph/ib-gateway.secrets'
+sudo chown root:root /etc/ralph/ib-gateway.secrets && sudo chmod 0400 /etc/ralph/ib-gateway.secrets
+scripts/ib-gateway/run-ib-gateway.sh --preflight
+# once the new container is verified, retire the old plaintext env file:
+shred -u /home/ubuntu/ib-gateway.env
 ```
 
-**Systemd service** (`~/.config/systemd/user/ralph-ibgw.service`):
+### Firewall
 
-```ini
-[Unit]
-Description=IB Gateway (Docker)
-After=docker.service
-Requires=docker.service
+Host networking binds 14001/9000/5900/5800 on `0.0.0.0`, and ufw is inactive
+on ralph-live — before #2167 the API and an unauthenticated VNC session were
+reachable from the internet. `firewall.sh` keeps exactly this, IPv4 + IPv6:
 
-[Service]
-Type=simple
-ExecStartPre=-/usr/bin/docker stop ib-gateway
-ExecStartPre=-/usr/bin/docker rm ib-gateway
-ExecStart=/usr/bin/docker run --rm --name ib-gateway \
-  -e TWS_USERID=%E(IBKR_USERNAME) \
-  -e TWS_PASSWORD=%E(IBKR_PASSWORD) \
-  -p 4001:4001 \
-  ghcr.io/gnzsnz/ib-gateway:latest
-Restart=on-failure
-RestartSec=30
-
-[Install]
-WantedBy=default.target
 ```
+-N RALPH-IBG
+-A RALPH-IBG -i lo -j RETURN
+-A RALPH-IBG -i tailscale0 -j RETURN
+-A RALPH-IBG -j DROP
+-I INPUT 1 -p tcp -m multiport --dports 14001,9000,5900,5800,4001 -j RALPH-IBG
+```
+
+It is idempotent and repairs without an open window (builds `RALPH-IBG-NEW`,
+repoints the jump, then renames). `--check` exits 1 if the chain differs, the
+jump is missing/duplicated, or any rule other than tailscaled's `-j ts-input`
+precedes it. iptables rules do not survive a reboot, so the system unit
+`ralph-ib-gateway-firewall.service` (manifest `system:live`) applies them at
+boot before `docker.service`, and is **fail-closed**: its `[Install]` carries
+`RequiredBy=docker.service`, so if the rules cannot be applied docker does not
+start (on ralph-live docker hosts only ib-gateway and the rustdesk relay). The
+flip side of `Requires=`: `systemctl stop|restart ralph-ib-gateway-firewall`
+also stops/restarts docker — re-apply rules with `sudo bash
+scripts/ib-gateway/firewall.sh` instead. **Installed by hand, BEFORE the
+container is recreated** (`run-ib-gateway.sh` refuses to run while
+`firewall.sh --check` fails) — the autodeploy rail skips `system:*` rows:
+
+```bash
+sudo install -m 0644 scripts/systemd/ralph-ib-gateway-firewall.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now ralph-ib-gateway-firewall.service
+sudo bash scripts/ib-gateway/firewall.sh --check
+ls /etc/systemd/system/docker.service.requires/   # ralph-ib-gateway-firewall.service
+```
+
+VNC/noVNC remain reachable over Tailscale (`100.92.182.40:5900`), now with
+`IBGA_VNC_PASSWORD`.
+
+### (Re)create the container
+
+```bash
+cd ~/live/ralph-trades-v3
+scripts/ib-gateway/firewall.sh --check                    # must pass first (see § Firewall)
+scripts/ib-gateway/run-ib-gateway.sh --dry-run            # inspect the command (no secrets in it)
+scripts/ib-gateway/run-ib-gateway.sh --reapply-options    # market closed; refuses while CME Globex is open
+docker inspect ib-gateway --format '{{range .Config.Env}}{{println .}}{{end}}'   # no IB_PASSWORD/TOTP_KEY
+scripts/ib-gateway/upgrade-ib-gateway.sh --status
+```
+
+The script copies `ibga-entrypoint.sh` to `/home/ubuntu/ib-gateway/ralph-entrypoint.sh`
+(a `git pull` does not change the running gateway until the script is re-run).
+
+### Upgrade / rollback (gotcha #129)
+
+ibga installs IB Gateway into the program volume **only when
+`program/Jts/ibgateway/ibgateway` is absent** and never re-installs on a version
+change. IB desupports Build 10.48 on **2026-12-15**; the floor is **10.50**. We
+pin IB's **stable** channel (`IBG_DOWNLOAD_URL` in `ib-gateway.env`; ibga's
+default is `latest`).
+
+```bash
+scripts/ib-gateway/upgrade-ib-gateway.sh --status     # installed vs floor vs stable; exit 0/1/2
+scripts/ib-gateway/upgrade-ib-gateway.sh              # market closed only (or --allow-market-hours)
+```
+
+The upgrade preflights, refuses if the stable channel is below the floor,
+downloads the stable installer on the HOST with verified TLS (ibga's own
+download uses `curl -k`) while the old gateway still serves, then stops the
+container, backs up `program/` to `program.bak-<build>-<UTCts>` (`cp -a`,
+ownership preserved), removes `Jts/` + `ibgateway.sh`, drops the new installer
+in place, recreates with `--reapply-options`, and waits up to 15 min
+(`--timeout`) for the installed build to be readable and an IB API handshake on
+`127.0.0.1:14001` to succeed. It never auto-rolls back; on failure it prints:
+
+```bash
+scripts/ib-gateway/upgrade-ib-gateway.sh --rollback /home/ubuntu/ib-gateway/program.bak-<build>-<ts>
+```
+
+Rollback moves the current `program/` aside to `program.failed-<ts>`, copies the
+backup back (keeping it), and recreates. The live executor reconnects on its
+own after the gateway returns (exponential backoff, above); expect it to be
+blind for the duration.
+
+### Guard
+
+`ralph-ib-gateway-guard.timer` (manifest `live`, smoke-audit SAFE; installed and
+enabled by autodeploy) runs `ib-gateway-guard.sh` hourly and 5 min after boot.
+It pages WARNING via `scripts/notify.sh`, once per condition per UTC day, when
+the installed build is below 10.50, `firewall.sh --check` fails, or the
+container runs an unpinned image / exposes a secret key in `docker inspect` /
+lacks `IB_READONLY=yes`. Anything it cannot evaluate pages as UNKNOWN (exit 2).
+`RALPH_TELEGRAM_MODE` gates delivery (gotcha #125); the guard takes it from the
+unit environment, else from `engine/.env`. The once-a-day stamp is written only
+for a page notify.sh confirms delivered (2xx via `--print-http-code`), so a
+muted or credential-less run retries hourly and pages as soon as delivery is
+enabled. The guard's exit code reflects the condition either way. A hook in
+`live-trading-check.sh` was not used: that script is not scheduled on ralph-live.
 
 ---
 
@@ -258,7 +380,7 @@ When CME data subscription is confirmed:
 - [x] DORA: Edit `executor.py` to use `IBKRFeed`
 - [x] DORA: Add `ib_async` to `pyproject.toml`
 - [x] DORA: Set up IB Gateway Docker on VPS (--network host, primaryoverride)
-- [x] DORA: Create `ralph-ibgw.service` systemd unit (running as Docker container `ib-gateway`)
+- [x] DORA: Create `ralph-ibgw.service` systemd unit (running as Docker container `ib-gateway`) — superseded: the container is now `heshiming/ibga`, created by `scripts/ib-gateway/run-ib-gateway.sh` (#2167)
 - [x] DORA: Rsync + deploy code (2026-03-04)
 - [x] DORA: Verify market data — ES, NQ, GC, CL, YM all returning 500 bars
 - [x] Enable live strategies in DB and start `ralph-live` service (4 strategies enabled)

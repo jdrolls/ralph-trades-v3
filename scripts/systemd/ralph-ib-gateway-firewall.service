@@ -1,0 +1,42 @@
+# SYSTEM-scope unit (manifest system:live, #2167). Installed BY HAND on ralph-live:
+#   sudo install -m 0644 scripts/systemd/ralph-ib-gateway-firewall.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now ralph-ib-gateway-firewall.service
+# The autodeploy user-unit rail skips system:* rows; a user-scope copy could not
+# run iptables anyway.
+#
+# Applies the RALPH-IBG iptables/ip6tables rules that keep ibga's host-network
+# listeners (14001 API, 9000 gateway API, 5900 VNC, 5800 noVNC, 4001 portbridge)
+# reachable only from lo and tailscale0. iptables rules do not survive a reboot
+# and ufw is inactive on the box, so this runs at boot BEFORE docker starts the
+# restart-unless-stopped ib-gateway container. ralph-ib-gateway-guard.timer pages
+# if the rules are ever missing.
+#
+# FAIL-CLOSED: `RequiredBy=docker.service` (enable creates
+# docker.service.requires/ralph-ib-gateway-firewall.service), so if this unit
+# fails at boot docker.service does not start and the host-network ib-gateway
+# never listens unprotected. Docker on ralph-live hosts only ib-gateway and the
+# rustdesk relay, both acceptable to hold back. Consequence of Requires=: a
+# `systemctl stop|restart` of THIS unit also stops/restarts docker.service.
+# Never do that to re-apply rules — run `sudo bash .../firewall.sh` directly.
+#
+# Absolute /home/ubuntu paths, NOT %h: the system manager expands %h to /root.
+[Unit]
+Description=Ralph IB Gateway port firewall (RALPH-IBG chain, #2167)
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target docker.service
+Wants=network-pre.target
+RequiresMountsFor=/home/ubuntu/live/ralph-trades-v3
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+ExecStart=/bin/bash /home/ubuntu/live/ralph-trades-v3/scripts/ib-gateway/firewall.sh
+TimeoutStartSec=60
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=docker.service

@@ -1,0 +1,14 @@
+# IB Gateway build-floor + exposure guard (#2167).
+# Hourly so a firewall lost on reboot or a container recreated by hand without
+# the secrets wrapper is seen within the hour; OnBootSec catches the post-reboot
+# window directly. Pages are deduped per condition per UTC day in the script.
+[Unit]
+Description=Ralph IB Gateway build-floor and exposure guard (#2167)
+
+[Timer]
+OnCalendar=*-*-* *:17:00 UTC
+OnBootSec=5min
+Persistent=false
+
+[Install]
+WantedBy=timers.target
