@@ -667,3 +667,119 @@ def test_unproven_same_side_link_still_acts_as_partial_sibling(conn, kind):
               at=OPENED + timedelta(seconds=1, milliseconds=500), classification=None)
     with _cur(conn) as cur:
         assert reconciler.try_match_as_partial_fill(cur, _exec_row(conn, 50951)) == (22627, 50970)
+
+
+# ── r4: only the ORIGINATING order of THIS trip is exempt ───────────────────
+# A second same-strategy Buy order whose linked same-side fill is not this
+# position's originating entry (wrong pinned account / contract / quantity /
+# trip time / basis, a split order with a fill elsewhere, or a duplicate that
+# also qualifies) must keep counting exactly as on origin/main.
+
+UNRELATED_KINDS = ("wrong_account", "wrong_contract", "wrong_quantity", "wrong_trip",
+                   "wrong_basis", "order_fill_elsewhere", "two_qualifying_orders")
+
+
+def _unrelated_order_link(conn, kind):
+    o_account, contract, o_qty, at, price = ACCOUNT, "MNQ.v.0", 1, OPENED, 31160.5
+    if kind == "wrong_account":
+        o_account = "SimRalph-45"
+    elif kind == "wrong_contract":
+        contract = "ES.v.0"
+    elif kind == "wrong_quantity":
+        o_qty = 2
+    elif kind == "wrong_trip":
+        at = OPENED + timedelta(seconds=1)
+    elif kind == "wrong_basis":
+        price = 31161.0
+    with conn.cursor() as c:
+        c.execute("INSERT INTO live_orders (id, live_strategy_id, contract_symbol, action, quantity,"
+                  " created_at, effective_account) VALUES (25600, 416, %s, 'Buy', %s, %s, %s)",
+                  (contract, o_qty, ORDER_CREATED, o_account))
+        c.execute(
+            "INSERT INTO nt_executions (id, execution_id, order_id, account, instrument, side,"
+            " price, quantity, nt_time, matched_order_id, matched_position_id, reconciled_at,"
+            " classification) VALUES (50980, 'nt:11:x:unrelated', 'unrelated', %s, 'MNQ DEC26',"
+            " 'Long', %s, 1, %s, 25600, 22627, %s, 'matched_position_backfill')",
+            (ACCOUNT, price, at.replace(tzinfo=UTC), RECONCILED_AT),
+        )
+        if kind == "order_fill_elsewhere":
+            # Same order also has a fill on a different position -> not this trip's origin.
+            c.execute("INSERT INTO live_positions (id, live_strategy_id, contract_symbol, quantity,"
+                      " avg_entry_price, opened_at, closed_at, effective_account)"
+                      " VALUES (22700, 416, 'MNQ', 1, 31160.5, %s, %s, %s)",
+                      (OPENED - timedelta(hours=2), OPENED - timedelta(hours=1), ACCOUNT))
+            c.execute(
+                "INSERT INTO nt_executions (id, execution_id, order_id, account, instrument, side,"
+                " price, quantity, nt_time, matched_order_id, matched_position_id)"
+                " VALUES (50981, 'nt:11:x:elsewhere', 'unrelated', %s, 'MNQ DEC26', 'Long',"
+                " 31160.5, 1, %s, 25600, 22700)",
+                (ACCOUNT, OPENED.replace(tzinfo=UTC)),
+            )
+    conn.commit()
+
+
+def _proven_pairs(conn):
+    with _cur(conn) as cur:
+        cur.execute("SELECT p.id AS position_id, " + reconciler._proven_entry_order_sql("p")
+                    + " AS order_id FROM live_positions p")
+        return {(r["position_id"], r["order_id"]) for r in cur.fetchall()
+                if r["order_id"] is not None}
+
+
+def test_stamped_originating_entry_is_the_only_proven_pair(conn):
+    _stamped_settled_long(conn)
+    assert _proven_pairs(conn) == {(22627, 25465)}
+
+
+@pytest.mark.parametrize("kind", UNRELATED_KINDS)
+def test_unrelated_same_strategy_order_is_not_exempt(conn, kind):
+    _stamped_settled_long(conn)
+    _unrelated_order_link(conn, kind)
+    pairs = _proven_pairs(conn)
+    assert (22627, 25600) not in pairs
+    if kind == "two_qualifying_orders":
+        assert all(pid != 22627 for pid, _ in pairs)  # neither of two qualifying orders
+
+
+@pytest.mark.parametrize("kind", UNRELATED_KINDS)
+def test_unrelated_same_strategy_order_still_consumes_bracket_capacity(conn, kind):
+    _stamped_settled_long(conn)
+    _unrelated_order_link(conn, kind)
+    seed_exit(conn, classification=None)
+    _exit_event(conn)
+    with _cur(conn) as cur:
+        assert reconciler.try_match_to_position(cur, _exec_row(conn, 50748)) == (None, "ambiguous_order_id")
+
+
+@pytest.mark.parametrize("kind", UNRELATED_KINDS)
+def test_unrelated_same_strategy_order_still_blocks_competitor_proof(conn, kind):
+    _stamped_settled_long(conn)
+    _unrelated_order_link(conn, kind)
+    seed_exit(conn, position_id=22627, classification="matched_position")
+    _exit_event(conn)
+    entry_at = CLOSED + timedelta(seconds=20)
+    with conn.cursor() as c:
+        c.execute(
+            "INSERT INTO nt_executions (id, execution_id, order_id, account, instrument, side,"
+            " price, quantity, nt_time) VALUES (50950, 'nt:11:SimRalph-44:rev', 'rev-native', %s,"
+            " 'MNQ DEC26', 'Short', 31080, 1, %s)", (ACCOUNT, entry_at.replace(tzinfo=UTC)))
+    conn.commit()
+    with _cur(conn) as cur:
+        assert reconciler._is_proven_closed_position_exit_competitor(
+            cur, _exec_row(conn, 50950), {"created_at": entry_at - timedelta(seconds=1)},
+            {"order_id": EXIT_NATIVE}) is False
+
+
+def test_split_entry_with_one_partial_unlinked_is_not_exempt(conn):
+    # Linker linked only one of two partials of a 2-lot entry: the order is not proven.
+    t1 = datetime(2026, 10, 8, 18, 33, 6, 757515)
+    t2 = datetime(2026, 10, 8, 18, 33, 7, 452774)
+    seed_order(conn, order_id=25446, created=datetime(2026, 10, 8, 18, 33, 6, 455214),
+               quantity=2, native="4182609050e74f3988990a2a34075a3c",
+               fills=((50662, t1, 30972.25, 1), (50663, t2, 30972.5, 1)))
+    seed_position(conn, position_id=22608, quantity=2, price=30972.375, opened=t1,
+                  closed=datetime(2026, 10, 8, 19, 59, 54, 916756))
+    with conn.cursor() as c:
+        c.execute("UPDATE nt_executions SET matched_position_id = 22608 WHERE id = 50662")
+    conn.commit()
+    assert _proven_pairs(conn) == set()

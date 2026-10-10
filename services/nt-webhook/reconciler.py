@@ -140,47 +140,96 @@ def _utc_naive(value):
 # Issue #2174: a position's linked fills include its ENTRY leg — stamped by
 # link_entry_fill_positions() and, before that, by the nightly linker's
 # `matched_position_backfill` rows. Exit capacity and exit-exclusive ownership
-# must leave out ONLY the position's PROVEN originating entry legs. Every other
-# linked fill — malformed, zero/negative quantity, NULL or unknown side,
-# foreign account, same side without a source order, or a source order from a
-# different strategy — keeps counting and blocking exactly as before.
+# must leave out ONLY the position's PROVEN ORIGINATING entry legs. Every other
+# linked fill keeps counting and blocking exactly as on origin/main.
 #
-# A linked fill is a proven entry leg iff its matched_order_id is a live_orders
-# row of the position's own strategy whose action opens the position's sign,
-# the fill's side opens that sign, its quantity is positive, and its account is
-# the position's account (effective_account, else the strategy's sim account
-# name/broker name — the same resolution as POSITION_MATCH_SQL).
-# This one predicate is shared by the exit-capacity aggregate, the competitor
-# ownership proof and the partial-exit sibling matcher, so they always agree.
-def _proven_entry_leg_sql(ne: str, p: str) -> str:
-    """SQL boolean: execution alias ``ne`` is a proven entry leg of position ``p``."""
-    return f"""EXISTS (
-        SELECT 1
-          FROM live_orders pel_o
-          JOIN live_strategies pel_s ON pel_s.id = pel_o.live_strategy_id
-          LEFT JOIN sim_accounts pel_a ON pel_a.id = pel_s.sim_account_id
-         WHERE pel_o.id = {ne}.matched_order_id
-           AND pel_o.live_strategy_id = {p}.live_strategy_id
-           AND {ne}.quantity > 0
-           AND LOWER(BTRIM({ne}.side)) = CASE WHEN {p}.quantity > 0 THEN 'long'
-                                               WHEN {p}.quantity < 0 THEN 'short' END
-           AND LOWER(BTRIM(pel_o.action)) = CASE WHEN {p}.quantity > 0 THEN 'buy'
-                                                  WHEN {p}.quantity < 0 THEN 'sell' END
-           AND CASE WHEN NULLIF(BTRIM({p}.effective_account), '') IS NOT NULL
-                    THEN LOWER(BTRIM({ne}.account)) = LOWER(BTRIM({p}.effective_account))
-                    ELSE LOWER(BTRIM({ne}.account)) IN (LOWER(BTRIM(pel_a.name)),
-                                                        LOWER(BTRIM(pel_a.broker_account_name)))
-               END
+# _proven_entry_order_sql(p) is a scalar subquery: the ONE live_order that
+# provably opened THAT trip of position p, else NULL. All must hold:
+#   * every nt_executions row carrying matched_order_id = O is linked to P
+#     (none unlinked, none on another position), with no NULL columns;
+#   * those fills: quantity > 0, one side (the side that opens P's sign), one
+#     account (= P.effective_account, which must be non-empty), one instrument
+#     root (= P's root); SUM(qty) = |P.quantity|; MIN(nt_time) AT TIME ZONE
+#     'UTC' = P.opened_at exactly; VWAP = P.avg_entry_price (float epsilon);
+#   * O: same live_strategy_id as P, O.quantity = |P.quantity|, O.action opens
+#     P's sign, O.effective_account = that account, O's contract root = P's;
+#   * exactly ONE order qualifies for P (two qualifying orders exempt neither).
+# Only a fill linked to p whose matched_order_id equals that order is exempt.
+# It is evaluated per position (correlated), so a reader only pays for the
+# positions it already selected. All three exit readers (capacity, competitor
+# ownership, partial-exit sibling) use this one expression, so they agree.
+def _root_sql(expr: str) -> str:
+    return f"split_part(split_part(UPPER(BTRIM({expr})), '.', 1), ' ', 1)"
+
+
+def _proven_entry_order_sql(p: str) -> str:
+    """Scalar SQL: id of position ``p``'s proven originating live_order, else NULL."""
+    return f"""(
+        SELECT CASE WHEN COUNT(*) = 1 THEN MIN(pe_c.id) END
+          FROM (
+            SELECT pe_o.id
+              FROM (
+                -- Candidates come only from orders already linked to p (scanned
+                -- first; OFFSET 0 keeps the planner from flattening this fence).
+                SELECT DISTINCT x.matched_order_id AS id
+                  FROM nt_executions x
+                 WHERE x.matched_position_id = {p}.id
+                   AND x.matched_order_id IS NOT NULL
+                OFFSET 0
+              ) pe_k
+              JOIN live_orders pe_o ON pe_o.id = pe_k.id
+              CROSS JOIN LATERAL (
+                SELECT COUNT(*) AS n_fills,
+                       COUNT(*) FILTER (WHERE f.matched_position_id IS DISTINCT FROM {p}.id)
+                           AS n_elsewhere,
+                       COUNT(*) FILTER (
+                           WHERE f.side IS NULL OR f.account IS NULL OR f.instrument IS NULL
+                              OR f.quantity IS NULL OR f.price IS NULL OR f.nt_time IS NULL
+                              OR f.quantity <= 0
+                              OR LOWER(BTRIM(f.side)) <> CASE WHEN {p}.quantity > 0
+                                                              THEN 'long' ELSE 'short' END
+                              OR LOWER(BTRIM(f.account)) <> LOWER(BTRIM({p}.effective_account))
+                              OR {_root_sql("f.instrument")} <> {_root_sql(f"{p}.contract_symbol")}
+                       ) AS n_bad,
+                       SUM(f.quantity) AS quantity,
+                       SUM(f.price * f.quantity) AS notional,
+                       MIN(f.nt_time) AS first_fill_at
+                  FROM nt_executions f
+                 WHERE f.matched_order_id = pe_o.id
+              ) pe_f
+             WHERE {p}.quantity <> 0
+               AND NULLIF(BTRIM({p}.effective_account), '') IS NOT NULL
+               AND pe_o.live_strategy_id = {p}.live_strategy_id
+               AND pe_o.quantity = ABS({p}.quantity)
+               AND LOWER(BTRIM(pe_o.action)) = CASE WHEN {p}.quantity > 0 THEN 'buy' ELSE 'sell' END
+               AND LOWER(BTRIM(pe_o.effective_account)) = LOWER(BTRIM({p}.effective_account))
+               AND {_root_sql("pe_o.contract_symbol")} = {_root_sql(f"{p}.contract_symbol")}
+               AND pe_f.n_fills > 0
+               AND pe_f.n_elsewhere = 0
+               AND pe_f.n_bad = 0
+               AND pe_f.quantity = ABS({p}.quantity)
+               AND (pe_f.first_fill_at AT TIME ZONE 'UTC') = {p}.opened_at
+               AND ABS(pe_f.notional / pe_f.quantity - {p}.avg_entry_price)
+                   <= 1e-8 + 1e-9 * ABS({p}.avg_entry_price)
+          ) pe_c
     )"""
 
 
-_EXIT_LEG_MATCHED_QTY_SQL = """
-      SELECT ne.matched_position_id, SUM(ne.quantity) AS matched_qty
-        FROM nt_executions ne
-        JOIN live_positions leg_p ON leg_p.id = ne.matched_position_id
-       WHERE NOT """ + _proven_entry_leg_sql("ne", "leg_p") + """
-       GROUP BY ne.matched_position_id
-"""
+def _not_proven_entry_sql(ne: str, proven_order: str) -> str:
+    """SQL boolean: ``ne`` is NOT the proven entry leg (NULLs keep counting)."""
+    return f"COALESCE({ne}.matched_order_id = {proven_order}, FALSE) = FALSE"
+
+
+# Exit capacity for position alias ``p``: every linked fill except its proven
+# originating entry leg (origin/main counted every linked fill).
+def _exit_leg_matched_qty_join_sql(p: str) -> str:
+    return f"""LEFT JOIN LATERAL (
+        SELECT SUM(ne.quantity) AS matched_qty
+          FROM nt_executions ne
+          CROSS JOIN LATERAL (SELECT {_proven_entry_order_sql(p)} AS order_id) pe_cap
+         WHERE ne.matched_position_id = {p}.id
+           AND {_not_proven_entry_sql("ne", "pe_cap.order_id")}
+    ) agg ON TRUE"""
 
 
 def _native_filled_events(cur, account, native_order_id):
@@ -483,8 +532,7 @@ def _is_proven_closed_position_exit_competitor(
                p.opened_at, p.closed_at,
                COALESCE(agg.matched_qty, 0) AS already_matched
           FROM live_positions p
-          LEFT JOIN (""" + _EXIT_LEG_MATCHED_QTY_SQL + """
-          ) agg ON agg.matched_position_id = p.id
+          """ + _exit_leg_matched_qty_join_sql("p") + """
          WHERE p.id = %(position_id)s
     """, {"position_id": position_id})
     position = cur.fetchone()
@@ -500,15 +548,16 @@ def _is_proven_closed_position_exit_competitor(
     # negative linked sibling can cancel valid quantities in SUM(quantity).
     # Require every execution assigned to this position to be a valid member
     # of this exact native exit cluster. Only the position's PROVEN entry leg
-    # (#2174, _proven_entry_leg_sql) is exempt — the same predicate the
+    # (#2174, _proven_entry_order_sql) is exempt — the same expression the
     # exit-capacity aggregate above uses; any other linked row still blocks.
     cur.execute("""
         SELECT ne.id, ne.order_id, ne.account, ne.instrument, ne.side, ne.price,
                ne.quantity, ne.nt_time, ne.matched_order_id
-          FROM nt_executions ne
-          JOIN live_positions lp ON lp.id = ne.matched_position_id
-         WHERE ne.matched_position_id = %(position_id)s
-           AND NOT """ + _proven_entry_leg_sql("ne", "lp") + """
+          FROM live_positions lp
+          CROSS JOIN LATERAL (SELECT """ + _proven_entry_order_sql("lp") + """ AS order_id) pe_own
+          JOIN nt_executions ne ON ne.matched_position_id = lp.id
+         WHERE lp.id = %(position_id)s
+           AND """ + _not_proven_entry_sql("ne", "pe_own.order_id") + """
          ORDER BY ne.nt_time ASC NULLS LAST, ne.id ASC
     """, {"position_id": position_id})
     linked_executions = cur.fetchall()
@@ -746,8 +795,7 @@ SELECT p.id, p.opened_at, p.closed_at,
   FROM live_positions p
   JOIN live_strategies ls ON ls.id = p.live_strategy_id
   JOIN sim_accounts   sa ON sa.id = ls.sim_account_id
-  LEFT JOIN (""" + _EXIT_LEG_MATCHED_QTY_SQL + """
-  ) agg ON agg.matched_position_id = p.id
+  """ + _exit_leg_matched_qty_join_sql("p") + """
  WHERE (
        (NULLIF(BTRIM(p.effective_account), '') IS NOT NULL
         AND LOWER(BTRIM(p.effective_account)) = LOWER(%(account)s))
@@ -779,8 +827,7 @@ POSITION_ORDER_ID_MATCH_SQL = """
 SELECT p.id, p.quantity, p.contract_symbol, p.effective_account, p.opened_at, p.closed_at,
        COALESCE(agg.matched_qty, 0) AS already_matched
   FROM live_positions p
-  LEFT JOIN (""" + _EXIT_LEG_MATCHED_QTY_SQL + """
-  ) agg ON agg.matched_position_id = p.id
+  """ + _exit_leg_matched_qty_join_sql("p") + """
  WHERE p.stop_order_id = %(order_id)s OR p.take_profit_order_id = %(order_id)s
  ORDER BY p.id
 """
@@ -799,13 +846,13 @@ SELECT ne.matched_position_id, ne.id AS sibling_id, ne.nt_time AS sibling_nt_tim
   FROM nt_executions ne
   JOIN live_positions sib_p ON sib_p.id = ne.matched_position_id
  WHERE ne.matched_position_id IS NOT NULL
-   -- #2174: a position's PROVEN entry leg is not a bracket-exit sibling and must
-   -- not pull a same-side execution onto that position (shared predicate).
-   AND NOT """ + _proven_entry_leg_sql("ne", "sib_p") + """
    AND LOWER(ne.account) = LOWER(%(account)s)
    AND ne.instrument LIKE %(instr_like)s
    AND ne.side = %(side)s
    AND ABS(EXTRACT(EPOCH FROM (ne.nt_time - %(nt_time)s::timestamptz))) <= %(window)s
+   -- #2174: a position's PROVEN originating entry leg is not a bracket-exit
+   -- sibling and must not pull a same-side execution onto that position.
+   AND """ + _not_proven_entry_sql("ne", _proven_entry_order_sql("sib_p")) + """
  ORDER BY ABS(EXTRACT(EPOCH FROM (ne.nt_time - %(nt_time)s::timestamptz))) ASC
  LIMIT 2
 """

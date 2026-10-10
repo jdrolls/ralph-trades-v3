@@ -77,7 +77,7 @@ def pg():
                     contract_symbol text NOT NULL,
                     opened_at timestamp without time zone NOT NULL,
                     closed_at timestamp without time zone,
-                    quantity integer NOT NULL,
+                    quantity integer NOT NULL, avg_entry_price numeric,
                     stop_order_id text,
                     take_profit_order_id text
                 );

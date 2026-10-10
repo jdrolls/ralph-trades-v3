@@ -180,7 +180,7 @@ def pg():
                 CREATE TABLE live_positions (
                     id integer PRIMARY KEY, live_strategy_id integer NOT NULL, effective_account text,
                     contract_symbol text NOT NULL, opened_at timestamp without time zone NOT NULL,
-                    closed_at timestamp without time zone, quantity integer NOT NULL,
+                    closed_at timestamp without time zone, quantity integer NOT NULL, avg_entry_price numeric,
                     stop_order_id text, take_profit_order_id text
                 );
                 CREATE TABLE execution_intents (
