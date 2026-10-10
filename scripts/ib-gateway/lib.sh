@@ -29,6 +29,7 @@ IBG_SETTINGS_DIR="$IBG_BASE_DIR/settings"
 IBG_ENTRYPOINT_HOST="$IBG_BASE_DIR/ralph-entrypoint.sh"
 IBG_ENTRYPOINT_SRC="$IBG_LIB_DIR/ibga-entrypoint.sh"
 IBG_ENV_FILE="${IBG_ENV_FILE:-$IBG_LIB_DIR/ib-gateway.env}"
+IBG_FIREWALL_SCRIPT="${IBG_FIREWALL_SCRIPT:-$IBG_LIB_DIR/firewall.sh}"
 
 # Secrets live outside the repo, root-owned 0400, docker env-file format.
 IBG_SECRETS_FILE="${IBG_SECRETS_FILE:-/etc/ralph/ib-gateway.secrets}"
@@ -66,11 +67,14 @@ ibg_die() { printf '[%s] ERROR: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2;
 
 # Print the KEYS of a docker env-file read on stdin, one per line, using the
 # same rules as ibga-entrypoint.sh: blank and `#` lines are skipped, a line
-# needs `=`, and the key must be a shell identifier. Values are never printed.
+# needs `=`, the key must be a shell identifier, and a key may appear only
+# once (the entrypoint refuses duplicates, so the host preflight must too, or a
+# recreate would pass preflight and then crash-loop). Values are never printed.
 # With --nonempty, only keys whose value is non-empty are printed.
 # Returns 1 (after printing what it could) on any malformed line.
 ibg_env_keys() {
     local nonempty=0 line key value lineno=0 bad=0
+    local -A seen=()
     [[ "${1:-}" == "--nonempty" ]] && nonempty=1
     while IFS= read -r line || [[ -n "$line" ]]; do
         lineno=$((lineno + 1))
@@ -89,6 +93,12 @@ ibg_env_keys() {
             bad=1
             continue
         fi
+        if [[ -n "${seen[$key]:-}" ]]; then
+            printf 'line %d: duplicate key %s\n' "$lineno" "$key" >&2
+            bad=1
+            continue
+        fi
+        seen[$key]=1
         if [[ "$nonempty" -eq 1 && -z "$value" ]]; then
             continue
         fi

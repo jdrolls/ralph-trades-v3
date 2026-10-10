@@ -7,6 +7,9 @@
 # Jts/ + the cached installer, and recreate the container so ibga installs
 # fresh. IB desupports Build 10.48 on 2026-12-15 (minimum 10.50).
 #
+# Sibling scripts are always invoked as `bash <path>`, so a lost exec bit
+# (checkout mode, copy) cannot break the upgrade halfway through.
+#
 # Order is chosen so every failure before the stop leaves the running gateway
 # untouched:
 #   1. preflight (env, secrets, docker) + market-closed gate + disk check
@@ -45,6 +48,10 @@ ALLOW_MARKET_HOURS=0
 TIMEOUT_SEC=900
 FORCE=0
 OFFLINE=0
+# Script-global, NOT function-local: the EXIT trap runs after do_upgrade has
+# returned, when a `local` would be unbound under `set -u`.
+TMP_INSTALLER=""
+trap 'if [[ -n "$TMP_INSTALLER" ]]; then rm -f -- "$TMP_INSTALLER"; fi' EXIT
 
 usage() { sed -n '/^# Usage:/,/^# Exit (other)/p' "$0" | sed 's/^# \{0,1\}//' >&2; }
 
@@ -132,8 +139,8 @@ check_disk() {
 }
 
 do_upgrade() {
-    local current stable tmp_installer owner ts backup new_build
-    "$SCRIPT_DIR/run-ib-gateway.sh" --preflight
+    local current stable owner ts backup new_build
+    bash "$SCRIPT_DIR/run-ib-gateway.sh" --preflight
     ibg_require_market_closed "$ALLOW_MARKET_HOURS"
     check_disk
 
@@ -149,14 +156,13 @@ do_upgrade() {
     fi
 
     # Download BEFORE stopping anything; same filesystem so the final move is cheap.
-    tmp_installer="$(mktemp "$IBG_BASE_DIR/.ibgateway-installer.XXXXXX")"
-    trap 'rm -f "$tmp_installer"' EXIT
+    TMP_INSTALLER="$(mktemp "$IBG_BASE_DIR/.ibgateway-installer.XXXXXX")"
     ibg_log "downloading stable installer (verified TLS) ..."
-    curl -fSL --proto '=https' --tlsv1.2 --retry 3 --max-time 900 -o "$tmp_installer" \
+    curl -fSL --proto '=https' --tlsv1.2 --retry 3 --max-time 900 -o "$TMP_INSTALLER" \
         "$(ibg_env_value IBG_DOWNLOAD_URL)" \
         || ibg_die "installer download failed — gateway untouched"
-    [[ "$(head -c 2 "$tmp_installer")" == "#!" ]] || ibg_die "downloaded installer is not a shell script — gateway untouched"
-    [[ "$(stat -c %s "$tmp_installer")" -gt 50000000 ]] || ibg_die "downloaded installer is implausibly small — gateway untouched"
+    [[ "$(head -c 2 "$TMP_INSTALLER")" == "#!" ]] || ibg_die "downloaded installer is not a shell script — gateway untouched"
+    [[ "$(stat -c %s "$TMP_INSTALLER")" -gt 50000000 ]] || ibg_die "downloaded installer is implausibly small — gateway untouched"
 
     owner="$(stat -c '%u:%g' "$IBG_PROGRAM_DIR")"
     ts="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -170,12 +176,13 @@ do_upgrade() {
 
     ibg_log "removing old install + cached installer ..."
     "${IBG_SUDO[@]}" rm -rf -- "$IBG_PROGRAM_DIR/Jts" "$IBG_PROGRAM_DIR/ibgateway.sh"
-    "${IBG_SUDO[@]}" install -o "${owner%%:*}" -g "${owner##*:}" -m 0755 "$tmp_installer" "$IBG_PROGRAM_DIR/ibgateway.sh"
-    rm -f "$tmp_installer"
+    "${IBG_SUDO[@]}" install -o "${owner%%:*}" -g "${owner##*:}" -m 0755 "$TMP_INSTALLER" "$IBG_PROGRAM_DIR/ibgateway.sh"
+    rm -f -- "$TMP_INSTALLER"
+    TMP_INSTALLER=""
 
     # --reapply-options: a fresh install starts with IB defaults for the API
     # socket port and Read-Only API, and ibga only fixes them without the marker.
-    if ! "$SCRIPT_DIR/run-ib-gateway.sh" --reapply-options --allow-market-hours; then
+    if ! bash "$SCRIPT_DIR/run-ib-gateway.sh" --reapply-options --allow-market-hours; then
         ibg_die "recreate failed. Roll back with: $0 --rollback $backup"
     fi
 
@@ -197,7 +204,7 @@ do_rollback() {
         || ibg_die "rollback dir must be a $IBG_BASE_DIR/program.bak-* backup, got $dir" 2
     [[ -x "$dir/Jts/ibgateway/ibgateway" ]] || ibg_die "$dir has no installed gateway (Jts/ibgateway/ibgateway)" 2
 
-    "$SCRIPT_DIR/run-ib-gateway.sh" --preflight
+    bash "$SCRIPT_DIR/run-ib-gateway.sh" --preflight
     ibg_require_market_closed "$ALLOW_MARKET_HOURS"
 
     ts="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -208,7 +215,7 @@ do_rollback() {
     ibg_log "restoring $dir -> $IBG_PROGRAM_DIR (backup kept) ..."
     "${IBG_SUDO[@]}" cp -a -- "$dir" "$IBG_PROGRAM_DIR"
 
-    "$SCRIPT_DIR/run-ib-gateway.sh" --reapply-options --allow-market-hours \
+    bash "$SCRIPT_DIR/run-ib-gateway.sh" --reapply-options --allow-market-hours \
         || ibg_die "recreate after rollback failed; restored files are in place at $IBG_PROGRAM_DIR"
     build="$(wait_for_gateway)" || ibg_die "rolled-back gateway did not come up within ${TIMEOUT_SEC}s"
     ibg_log "ROLLED BACK to build $build from $dir (failed install kept at $failed)"

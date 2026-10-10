@@ -11,6 +11,14 @@
 # restart-unless-stopped ib-gateway container. ralph-ib-gateway-guard.timer pages
 # if the rules are ever missing.
 #
+# FAIL-CLOSED: `RequiredBy=docker.service` (enable creates
+# docker.service.requires/ralph-ib-gateway-firewall.service), so if this unit
+# fails at boot docker.service does not start and the host-network ib-gateway
+# never listens unprotected. Docker on ralph-live hosts only ib-gateway and the
+# rustdesk relay, both acceptable to hold back. Consequence of Requires=: a
+# `systemctl stop|restart` of THIS unit also stops/restarts docker.service.
+# Never do that to re-apply rules — run `sudo bash .../firewall.sh` directly.
+#
 # Absolute /home/ubuntu paths, NOT %h: the system manager expands %h to /root.
 [Unit]
 Description=Ralph IB Gateway port firewall (RALPH-IBG chain, #2167)
@@ -31,3 +39,4 @@ StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
+RequiredBy=docker.service

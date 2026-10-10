@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034  # variables are read inside check()'s eval'd expressions
 # ib_gateway_scripts.test.sh — hermetic harness for scripts/ib-gateway/ (#2167).
 #
 # Never touches docker, iptables, sudo, or the network. Runs the REAL scripts
@@ -15,8 +16,13 @@
 #   5. firewall.sh applies the RALPH-IBG rules idempotently against a stub
 #      iptables, tolerates a leading ts-input jump, and --check fails on drift
 #   6. ib-gateway-guard.sh pages once per condition per day through notify.sh
-#   7. units: manifest rows, system-unit absolute paths, smoke-audit SAFE on live
-set -uo pipefail
+#   7. units: manifest rows, system-unit absolute paths, smoke-audit SAFE on live,
+#      firewall unit fail-closed (RequiredBy=docker.service)
+#   8. run-ib-gateway.sh refuses before touching docker when firewall --check fails
+#   9. upgrade-ib-gateway.sh end-to-end against stubs (download, backup, swap,
+#      recreate, API handshake) exits 0 with no `set -u` trap error, and an
+#      aborted download leaves no temp installer behind
+#  10. executables carry git mode 100755 and call siblings via `bash <path>`
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 IBG="$REPO_ROOT/scripts/ib-gateway"
@@ -101,6 +107,8 @@ ibg_build_meets_floor 10.48.1c 10.50; r1=$?; ibg_build_meets_floor 10.50.1f 10.5
 ibg_build_meets_floor 10.51.1b 10.50; r3=$?; ibg_build_meets_floor 11.1 10.50; r4=$?; ibg_build_meets_floor "" 10.50; r5=$?
 check "floor compare 10.48<10.50, 10.50/10.51/11.1 ok, empty unknown" '[[ "$r1$r2$r3$r4$r5" == 10002 ]]'
 check "env key lister rejects malformed line" '! printf "A=1\nnoeq\n" | ibg_env_keys >/dev/null 2>&1'
+check "env key lister rejects duplicate keys (host preflight == entrypoint)" '! printf "A=1\nB=2\nA=3\n" | ibg_env_keys --nonempty >/dev/null 2>&1'
+check "secrets preflight uses the duplicate-rejecting lister" 'grep -q "ibg_env_keys --nonempty)\"" "$IBG/run-ib-gateway.sh"'
 check "env key lister --nonempty skips empty values" '[[ "$(printf "A=1\nB=\n#C=1\n" | ibg_env_keys --nonempty)" == A ]]'
 
 echo "── 5. firewall.sh against stub iptables"
@@ -173,7 +181,15 @@ check "no RALPH-IBG-NEW chain left behind" '! "$SCRATCH/ipt6" -S RALPH-IBG-NEW >
 
 echo "── 6. ib-gateway-guard.sh"
 NOTIFY_LOG="$SCRATCH/notify.log"
-printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> %s\n' "$NOTIFY_LOG" > "$SCRATCH/notify"; chmod +x "$SCRATCH/notify"
+# notify stub mirrors notify.sh's contract: --print-http-code prints 200 on a
+# delivery; a RALPH_TELEGRAM_MODE suppression exits 0 with empty stdout.
+cat > "$SCRATCH/notify" <<EOF
+#!/bin/bash
+printf 'mode=%s %s\n' "\${RALPH_TELEGRAM_MODE:-}" "\$*" >> "$NOTIFY_LOG"
+[[ "\${RALPH_TELEGRAM_MODE:-}" == all ]] && printf 200
+exit 0
+EOF
+chmod +x "$SCRATCH/notify"
 printf '#!/bin/bash\nexit "${FW_RC:-0}"\n' > "$SCRATCH/fwstub"; chmod +x "$SCRATCH/fwstub"
 cat > "$SCRATCH/bin/docker" <<'EOF'
 #!/bin/bash
@@ -187,7 +203,7 @@ echo '<variable name="buildInfo" value="Build 10.50.1f Oct 5, 2026" />' > "$SCRA
 guard() {
     PATH="$SCRATCH/bin:$PATH" IBG_BASE_DIR="$SCRATCH/base" IBG_GUARD_NOTIFY="$SCRATCH/notify" \
         IBG_GUARD_FIREWALL="$SCRATCH/fwstub" IBG_GUARD_STATE_DIR="$SCRATCH/gstate" IBG_GUARD_LOCK="$SCRATCH/glock" \
-        IBG_GUARD_ENV_FILE="$SCRATCH/none.env" "$@" bash "$IBG/ib-gateway-guard.sh" > "$SCRATCH/g.out" 2>&1
+        IBG_GUARD_ENV_FILE="$SCRATCH/none.env" RALPH_TELEGRAM_MODE=all "$@" bash "$IBG/ib-gateway-guard.sh" > "$SCRATCH/g.out" 2>&1
 }
 pages() { grep -c -- '--severity WARNING' "$NOTIFY_LOG" 2>/dev/null || true; }
 : > "$NOTIFY_LOG"; guard env; rc=$?
@@ -208,6 +224,18 @@ check "config drift reports read-write API and unpinned image" 'grep -q "IB_READ
 rm -f "$SCRATCH/base/program/Jts/ibgateway/.install4j/i4jparams.conf"
 : > "$NOTIFY_LOG"; guard env; rc=$?
 check "unreadable build is exit 2 + page" '[[ $rc -eq 2 ]] && grep -q "ib_gateway_guard_build_unknown" "$NOTIFY_LOG"'
+echo '<variable name="buildInfo" value="Build 10.48.1c Jun 25, 2026" />' > "$SCRATCH/base/program/Jts/ibgateway/.install4j/i4jparams.conf"
+rm -rf "$SCRATCH/gstate"
+: > "$NOTIFY_LOG"; guard env RALPH_TELEGRAM_MODE=off; rc=$?
+check "mode=off: still exit 1, page attempted with mode=off" '[[ $rc -eq 1 ]] && grep -q "^mode=off .*ib_gateway_guard_build" "$NOTIFY_LOG"'
+check "mode=off: suppressed page does NOT consume the daily stamp" '[[ ! -f "$SCRATCH/gstate/build" ]]'
+: > "$NOTIFY_LOG"; guard env RALPH_TELEGRAM_MODE=all
+check "after delivery is enabled the same condition pages and stamps" 'grep -q "ib_gateway_guard_build" "$NOTIFY_LOG" && [[ -f "$SCRATCH/gstate/build" ]]'
+rm -rf "$SCRATCH/gstate"
+printf 'TELEGRAM_BOT_TOKEN=t\nTELEGRAM_CHAT_ID=c\nRALPH_TELEGRAM_MODE=all\n' > "$SCRATCH/mode.env"
+: > "$NOTIFY_LOG"; guard env -u RALPH_TELEGRAM_MODE IBG_GUARD_ENV_FILE="$SCRATCH/mode.env"
+check "RALPH_TELEGRAM_MODE falls back to engine/.env like the creds" 'grep -q "^mode=all " "$NOTIFY_LOG" && [[ -f "$SCRATCH/gstate/build" ]]'
+check "guard does not use --silent-on-missing-creds and asks for the HTTP code" '! grep -v "^[[:space:]]*#" "$IBG/ib-gateway-guard.sh" | grep -q -- "--silent-on-missing-creds" && grep -q -- "--print-http-code" "$IBG/ib-gateway-guard.sh"'
 check "guard alerts only via notify.sh (no direct curl)" '! grep -v "^[[:space:]]*#" "$IBG/ib-gateway-guard.sh" | grep -qE "api\.telegram\.org|\bcurl\b"'
 
 echo "── 7. units"
@@ -217,7 +245,101 @@ check "firewall service manifest row is system:live" 'grep -qP "^ralph-ib-gatewa
 check "guard is SAFE on live, not on discovery" '[[ "$(bash "$REPO_ROOT/scripts/smoke-audit-timers.sh" live --list-expected | grep -P "^ralph-ib-gateway-guard\t")" == $'"'"'ralph-ib-gateway-guard\tSAFE'"'"' ]] && ! bash "$REPO_ROOT/scripts/smoke-audit-timers.sh" discovery --list-expected | grep -q ralph-ib-gateway-guard'
 FWU="$REPO_ROOT/scripts/systemd/ralph-ib-gateway-firewall.service"
 check "firewall unit: absolute /home/ubuntu path, no %h, before docker, oneshot+RemainAfterExit" 'grep -q "^ExecStart=/bin/bash /home/ubuntu/live/ralph-trades-v3/scripts/ib-gateway/firewall.sh$" "$FWU" && ! grep -v "^#" "$FWU" | grep -q "%h" && grep -q "^Before=.*docker.service" "$FWU" && grep -q "^RemainAfterExit=yes" "$FWU"'
+check "firewall unit is fail-closed for docker (RequiredBy=docker.service)" 'grep -qx "RequiredBy=docker.service" "$FWU"'
 check "guard service uses %h" 'grep -q "^ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/ib-gateway/ib-gateway-guard.sh$" "$REPO_ROOT/scripts/systemd/ralph-ib-gateway-guard.service"'
+
+echo "── 8. run-ib-gateway.sh refuses without the firewall"
+DOCKER_LOG="$SCRATCH/docker.log"
+mkdir -p "$SCRATCH/bin8"
+cat > "$SCRATCH/bin8/docker" <<EOF
+#!/bin/bash
+echo "\$*" >> "$DOCKER_LOG"
+exit 0
+EOF
+chmod +x "$SCRATCH/bin8/docker"
+printf '#!/bin/bash\necho "✗ iptables: no INPUT jump" >&2\nexit 1\n' > "$SCRATCH/fwfail"
+: > "$DOCKER_LOG"
+PATH="$SCRATCH/bin8:$PATH" IBG_FIREWALL_SCRIPT="$SCRATCH/fwfail" IBG_SECRETS_FILE="$SECRETS" IBG_BASE_DIR="$SCRATCH/base" \
+    bash "$IBG/run-ib-gateway.sh" --allow-market-hours > "$SCRATCH/r8.out" 2>&1; rc=$?
+check "recreate refused when firewall --check fails" '[[ $rc -ne 0 ]] && grep -q "RALPH-IBG firewall is not in place" "$SCRATCH/r8.out"'
+check "nothing was stopped, removed or run" '! grep -qE "^(stop|rm|run|container)" "$DOCKER_LOG"'
+PATH="$SCRATCH/bin8:$PATH" IBG_FIREWALL_SCRIPT="$SCRATCH/fwfail" IBG_SECRETS_FILE="$SECRETS" \
+    bash "$IBG/run-ib-gateway.sh" --preflight > /dev/null 2>&1; rc=$?
+check "--preflight fails on a missing firewall" '[[ $rc -ne 0 ]]'
+
+echo "── 9. upgrade-ib-gateway.sh end-to-end (stubs)"
+U="$SCRATCH/u"; UB="$U/base"; mkdir -p "$U/scripts" "$U/bin" "$UB/program/Jts/ibgateway/.install4j" "$UB/settings"
+cp "$IBG/lib.sh" "$IBG/upgrade-ib-gateway.sh" "$IBG/ib-gateway.env" "$U/scripts/"
+printf '#!/bin/sh\n' > "$UB/program/Jts/ibgateway/ibgateway"; chmod +x "$UB/program/Jts/ibgateway/ibgateway"
+echo '<variable name="buildInfo" value="Build 10.48.1c Jun 25, 2026" />' > "$UB/program/Jts/ibgateway/.install4j/i4jparams.conf"
+echo old > "$UB/program/ibgateway.sh"
+# run-ib-gateway.sh stub: records args; on recreate, "installs" 10.50.1f like ibga would.
+cat > "$U/scripts/run-ib-gateway.sh" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$IBG_BASE_DIR/run.log"
+if [[ "$*" == *--reapply-options* ]]; then
+    mkdir -p "$IBG_BASE_DIR/program/Jts/ibgateway/.install4j"
+    echo '<variable name="buildInfo" value="Build 10.50.1f Oct 5, 2026" />' > "$IBG_BASE_DIR/program/Jts/ibgateway/.install4j/i4jparams.conf"
+fi
+EOF
+chmod 0644 "$U/scripts/run-ib-gateway.sh"   # deliberately NOT executable: must be invoked via bash
+cat > "$U/bin/curl" <<'EOF'
+#!/bin/bash
+out=""; prev=""
+for a in "$@"; do [[ "$prev" == -o ]] && out="$a"; prev="$a"; done
+if [[ -n "$out" ]]; then
+    [[ "${STUB_BAD_INSTALLER:-0}" == 1 ]] && { echo nope > "$out"; exit 0; }
+    printf '#!/bin/sh\n' > "$out"; truncate -s 60M "$out"; exit 0
+fi
+echo 'ibgatewaystable_callback({"buildVersion":"10.50.1f","buildDateTime":"20261005 16:18:53"});'
+EOF
+printf '#!/bin/bash\n[[ "$1" == logs ]] && echo "Build 10.50.1f"\nexit 0\n' > "$U/bin/docker"
+printf '#!/bin/bash\n[[ "$1" == -n ]] && shift\nexec "$@"\n' > "$U/bin/sudo"
+chmod +x "$U/bin/"*
+# Minimal IB API handshake responder on an ephemeral port.
+PORT_FILE="$U/port"
+python3 -I - "$PORT_FILE" <<'EOF' &
+import socket, struct, sys
+srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(4)
+open(sys.argv[1], "w").write(str(srv.getsockname()[1]))
+srv.settimeout(60)
+while True:
+    try:
+        c, _ = srv.accept()
+    except OSError:
+        break
+    try:
+        c.recv(64); body = b"187\x0020261010 12:00:00 EST\x00"
+        c.sendall(struct.pack(">I", len(body)) + body)
+    finally:
+        c.close()
+EOF
+HS_PID=$!
+for _ in $(seq 50); do [[ -s "$PORT_FILE" ]] && break; sleep 0.1; done
+upgrade() {
+    PATH="$U/bin:$PATH" IBG_BASE_DIR="$UB" IBG_API_PORT="$(cat "$PORT_FILE")" "$@" \
+        bash "$U/scripts/upgrade-ib-gateway.sh" --allow-market-hours --timeout 30 > "$U/out" 2>&1
+}
+upgrade env STUB_BAD_INSTALLER=1; rc=$?
+check "bad download aborts before stopping anything" '[[ $rc -ne 0 ]] && grep -q "not a shell script" "$U/out" && ! grep -q -- "--reapply-options" "$UB/run.log" && [[ "$(grep -c 10.48.1c "$UB/program/Jts/ibgateway/.install4j/i4jparams.conf")" == 1 ]]'
+check "aborted download leaves no temp installer and no trap error" '! ls "$UB"/.ibgateway-installer.* >/dev/null 2>&1 && ! grep -q "unbound variable" "$U/out"'
+upgrade env; rc=$?
+check "upgrade succeeds end-to-end (exit 0, no unbound-variable trap error)" '[[ $rc -eq 0 ]] && ! grep -q "unbound variable" "$U/out" && grep -q "UPGRADED: 10.48.1c -> 10.50.1f" "$U/out"'
+check "backup holds the old build" 'ls -d "$UB"/program.bak-10.48.1c-* >/dev/null 2>&1 && grep -q "10.48.1c" "$UB"/program.bak-10.48.1c-*/Jts/ibgateway/.install4j/i4jparams.conf'
+check "new installer swapped in, temp file gone" '[[ "$(head -c 2 "$UB/program/ibgateway.sh")" == "#!" ]] && ! ls "$UB"/.ibgateway-installer.* >/dev/null 2>&1'
+check "non-executable run-ib-gateway.sh still invoked (via bash), with --reapply-options" 'grep -q -- "--preflight" "$UB/run.log" && grep -q -- "--reapply-options --allow-market-hours" "$UB/run.log"'
+kill "$HS_PID" 2>/dev/null; wait "$HS_PID" 2>/dev/null
+
+echo "── 10. modes and sibling invocation"
+for f in run-ib-gateway.sh upgrade-ib-gateway.sh firewall.sh ib-gateway-guard.sh ibga-entrypoint.sh; do
+    mode="$(git -C "$REPO_ROOT" ls-files -s "scripts/ib-gateway/$f" | awk '{print $1}')"
+    check "git mode 100755: $f" '[[ "$mode" == 100755 ]]'
+done
+unbashed_sibling_calls() {
+    grep -nE '"\$SCRIPT_DIR/[a-z-]+\.sh"' "$IBG"/*.sh | grep -vE 'bash "\$SCRIPT_DIR|source "\$SCRIPT_DIR|:[[:space:]]*#'
+}
+check "no sibling script is exec'd without bash" '[[ -z "$(unbashed_sibling_calls)" ]]'
+check "container runs the entrypoint through /bin/bash" 'grep -q -- "--entrypoint /bin/bash" <<< "$DRY"'
 
 echo
 echo "ib_gateway_scripts: $PASS passed, $FAIL failed"

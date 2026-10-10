@@ -10,6 +10,7 @@
 #   * image pinned by digest (lib.sh IBG_IMAGE)
 #   * non-secret env from scripts/ib-gateway/ib-gateway.env (repo-tracked,
 #     stable download channel, IB_READONLY=yes)
+#   * refuses to run unless firewall.sh --check passes (v4 + v6)
 #   * secrets from /etc/ralph/ib-gateway.secrets (root 0400), bind-mounted
 #     read-only and loaded INSIDE the container by ibga-entrypoint.sh, so
 #     `docker inspect ib-gateway` carries no secret value
@@ -25,6 +26,9 @@
 #   run-ib-gateway.sh --reapply-options   # also delete settings/skip_option_check2 so
 #                                         # ibga re-applies IB_READONLY/IB_LOGOFF/port/API-log
 #   run-ib-gateway.sh --allow-market-hours  # recreate even while CME Globex is open
+#
+# The entrypoint is run as `/bin/bash <mounted path>`, so its exec bit is
+# irrelevant inside the container.
 #
 # Exit: 0 ok · 1 failure · 2 usage · 3 refused (market open)
 set -euo pipefail
@@ -107,7 +111,20 @@ check_secrets_file() {
     [[ "${#missing[@]}" -eq 0 ]] || ibg_die "$IBG_SECRETS_FILE lacks required non-empty key(s): ${missing[*]}"
 }
 
+# Host networking publishes 14001/9000/5900/5800 on 0.0.0.0; never (re)create
+# the container unless RALPH-IBG is in place for v4 AND v6. Runs before
+# anything is stopped or removed.
+check_firewall() {
+    local out rc=0
+    out="$(bash "$IBG_FIREWALL_SCRIPT" --check 2>&1)" || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        printf '%s\n' "$out" >&2
+        ibg_die "RALPH-IBG firewall is not in place (firewall.sh --check exit $rc) — install/start ralph-ib-gateway-firewall.service or run: sudo bash $IBG_FIREWALL_SCRIPT"
+    fi
+}
+
 check_host() {
+    check_firewall
     command -v docker > /dev/null 2>&1 || ibg_die "docker not found"
     docker info > /dev/null 2>&1 || ibg_die "docker daemon unreachable (is $(id -un) in the docker group?)"
     [[ -f "$IBG_ENTRYPOINT_SRC" ]] || ibg_die "entrypoint wrapper missing: $IBG_ENTRYPOINT_SRC"
@@ -128,7 +145,7 @@ fi
 check_env_file
 check_host
 if [[ "$PREFLIGHT_ONLY" -eq 1 ]]; then
-    ibg_log "preflight OK: env file, secrets file ($IBG_SECRETS_FILE), docker, volumes"
+    ibg_log "preflight OK: firewall, env file, secrets file ($IBG_SECRETS_FILE), docker, volumes"
     exit 0
 fi
 
