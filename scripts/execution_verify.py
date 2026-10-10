@@ -3026,12 +3026,15 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         session = None if getattr(args, "no_session_filter", False) else keying_session
 
         ev = _import_edge_validate()
-        # The grace keeps #590's open-boundary pairing: a signal forming just before the open
-        # that the live seat executes just after it must still exist on the backtest side.
+        # No boundary grace (#2180): #590 kept pre-open signals on the backtest side because the
+        # live seat used to catch them up on its first in-session tick. Live now refuses any
+        # signal whose entry bar fails can_enter (executor._signal_entry_in_session), so a grace
+        # here would only manufacture unmatched_bt entries at the open. Keep this equal to the
+        # selection backtest's (0) so the counterfactual mirrors live.
         bt = ev.run_full_backtest(
             strategy_type_id, instrument_id, params, slippage_eta,
             entry_session=session,
-            entry_session_grace_secs=int(getattr(args, "timing_tol_secs", 0) or 0),
+            entry_session_grace_secs=0,
             trading_day_entries=trading_day_entries,
         )
         if bt is None or bt.get("error"):

@@ -881,15 +881,28 @@ def _session_bounds_utc(target_date: date, session) -> tuple[pd.Timestamp, pd.Ti
     return pd.Timestamp(start_et.astimezone(pytz.utc)), pd.Timestamp(end_et.astimezone(pytz.utc))
 
 
-def _signal_is_live_entryable(signal_time, session, base_tf: str) -> bool:
-    """Mirror executor entryability for a signal bar.
+def _signal_is_live_entryable(signal_time, session, base_tf: str, *,
+                              multi_timeframe: bool = False) -> bool:
+    """Mirror executor entryability for a signal bar — EXACTLY the executor's predicate.
 
-    The executor can only see a signal after its base-timeframe bucket completes,
-    and it checks ``SessionConfig.can_enter()`` before signal generation.
+    #2180: the executor refuses a signal whose backtest ENTRY bar is outside the
+    session (``_signal_entry_in_session``, mirroring the selection backtest's
+    ``mask_signals_to_entry_session``): ``can_enter`` at the signal's 1m scan bar
+    + 60s. This used to probe the bucket CLOSE (label + base_tf), which agrees for
+    1m but is one minute early for a single-TF HTF bucket (label + tf + 60s), so an
+    intentionally refused near-cutoff 2m/5m signal was booked as a missed entry.
+    The probe and scan-offset mapping are imported from the executor so the two
+    cannot drift. ``can_enter`` errors still raise here (the executor fails closed;
+    the audit must stay loud rather than silently dropping an expected entry).
     """
-    tf_minutes = TF_MINUTES.get(base_tf, 1)
-    eval_ts = _to_utc_timestamp(signal_time) + pd.Timedelta(minutes=tf_minutes)
-    return bool(session.can_enter(eval_ts.to_pydatetime()))
+    from src.live.executor import _signal_entry_probe, _signal_scan_offset_minutes
+
+    probe = _signal_entry_probe(
+        _to_utc_timestamp(signal_time),
+        scan_offset_minutes=_signal_scan_offset_minutes(
+            base_tf, multi_timeframe=multi_timeframe),
+    )
+    return bool(session.can_enter(probe))
 
 
 def reference_entry_prices(entries, frame_1m: pd.DataFrame, entry_offset_bars: int) -> list[dict]:
@@ -1016,9 +1029,10 @@ def generate_signals_for_strategy(
         session_end_dt = session_end_dt.tz_localize(None)
 
     # Mirror the live executor's entryability boundary, not just the broad
-    # session window: the executor checks SessionConfig.can_enter() before signal
-    # generation, and a signal is only knowable once its base-timeframe bucket has
-    # completed. A 16:00 ET RTH bar (and the final no-new-entry window before it)
+    # session window: the executor refuses a signal whose backtest entry bar
+    # (scan bar + 60s, #2180 — the same predicate as the selection mask) fails
+    # SessionConfig.can_enter(), and a signal is only knowable once its
+    # base-timeframe bucket has completed. A 16:00 ET RTH bar (and the final no-new-entry window before it)
     # is therefore not a live-tradeable missed entry; including it false-flags
     # F_BUG_EXTRA_TRADES when live correctly stops opening new positions near the
     # close (#685/#686).
@@ -1028,14 +1042,14 @@ def generate_signals_for_strategy(
     # resample), but the signal is only actionable — and the executor only enters
     # (signal_close) — once the bar CLOSES (start + base_tf). A bar that STARTS one
     # bucket before session open yet CLOSES at/after open is a legitimate live
-    # entry, which _signal_is_live_entryable (below, evaluated at bar close)
-    # already confirms. Comparing the start-label directly against session_start_dt
+    # entry, which _signal_is_live_entryable (below, evaluated at the executor's
+    # entry probe: scan bar + 60s, #2180) already confirms. Comparing the start-label directly against session_start_dt
     # dropped that boundary bar BEFORE the precise entryability check could keep
     # it, yielding a false BT=0 and mislabelling a legitimately-executed live trade
     # as F_BUG_PHANTOM_TRADES (strat 227 stoch_pop MGC 2026-07-01: the day's only
     # signal was the 13:15 UTC bar closing at 13:30 = RTH open). Pad the lower
     # bound by one base-tf bucket and let _signal_is_live_entryable make the precise
-    # bar-close decision. The UPPER bound is unchanged — the near-close trim above
+    # entry-bar decision. The UPPER bound is unchanged — the near-close trim above
     # is intentional (#685/#686).
     tf_lower_pad = pd.Timedelta(minutes=TF_MINUTES.get(base_tf, 1))
     broad_session = signals[
@@ -1043,7 +1057,8 @@ def generate_signals_for_strategy(
         & (signals.index < session_end_dt)
     ]
     entryable_mask = [
-        _signal_is_live_entryable(ts, session, base_tf) for ts in broad_session.index
+        _signal_is_live_entryable(ts, session, base_tf, multi_timeframe=is_mtf)
+        for ts in broad_session.index
     ]
     session_signals = broad_session.loc[entryable_mask]
 
@@ -1172,7 +1187,10 @@ def load_live_data(db, target_date):
                UPPER(REGEXP_REPLACE(
                    SPLIT_PART(COALESCE(NULLIF(BTRIM(lp.contract_symbol), ''), w.instrument_id), ' ', 1),
                    '(\\..*|[FGHJKMNQUVXZ][0-9]{1,2})$', '', 'i'
-               )) AS instrument_base
+               )) AS instrument_base,
+               -- #2180: durable position id, appended LAST so positional consumers
+               -- (p[0..10]) are unaffected; links a trade to its entry order chain.
+               lp.id AS position_id
         FROM live_positions lp
         LEFT JOIN live_strategies ls ON lp.live_strategy_id = ls.id
         LEFT JOIN winners w ON ls.winner_id = w.id
@@ -8959,8 +8977,98 @@ def _raw_actionable_signal_index(strategy_type_id, instrument_id, params, target
         return None
 
 
+def load_entry_signal_chains(db, strategy_id: int, position_ids) -> dict:
+    """Read-only (#2180): ``{position_id: chain}`` for one strategy's positions.
+
+    Same durable path as ``load_execution_drift_trades``: entry fills linked by
+    ``nt_executions.matched_position_id`` -> ``matched_order_id`` -> ``live_orders``
+    (this strategy only) -> ``decision_fingerprint`` -> this strategy's
+    ``live_signal_decisions`` receipts, resolved by ``fill_drift.resolve_entry_chain``
+    (which reports unresolved/ambiguous rather than guessing).
+    """
+    sid = int(strategy_id)
+    pids = sorted({int(p) for p in position_ids if p is not None})
+    if not pids:
+        return {}
+    pos_rows = db.execute(text("""
+        SELECT id, quantity FROM live_positions
+        WHERE id IN :pids AND live_strategy_id = :sid
+    """).bindparams(bindparam("pids", expanding=True)), {"pids": pids, "sid": sid}).fetchall()
+    quantity_by_pid = {int(r[0]): r[1] for r in pos_rows}
+    fills_by_pid: dict[int, list[dict]] = defaultdict(list)
+    if quantity_by_pid:
+        for r in db.execute(text("""
+            SELECT matched_position_id, side, matched_order_id
+            FROM nt_executions
+            WHERE matched_position_id IN :pids AND COALESCE(classification, '') <> 'mirror'
+            ORDER BY nt_time, id
+        """).bindparams(bindparam("pids", expanding=True)),
+                {"pids": sorted(quantity_by_pid)}).fetchall():
+            fills_by_pid[int(r[0])].append({"side": r[1], "matched_order_id": r[2]})
+    order_ids = sorted({
+        int(f["matched_order_id"]) for fills in fills_by_pid.values() for f in fills
+        if f.get("matched_order_id") not in (None, "")
+    })
+    orders_by_id: dict[int, dict] = {}
+    if order_ids:
+        for r in db.execute(text("""
+            SELECT id, created_at, decision_fingerprint FROM live_orders
+            WHERE id IN :oids AND live_strategy_id = :sid
+        """).bindparams(bindparam("oids", expanding=True)),
+                {"oids": order_ids, "sid": sid}).fetchall():
+            orders_by_id[int(r[0])] = {
+                "id": int(r[0]), "created_at": r[1],
+                "decision_fingerprint": str(r[2]).strip() if r[2] else None,
+            }
+    fingerprints = sorted({o["decision_fingerprint"] for o in orders_by_id.values()
+                           if o["decision_fingerprint"]})
+    decisions: dict[str, list[dict]] = defaultdict(list)
+    if fingerprints:
+        for r in db.execute(text("""
+            SELECT decision_fingerprint, candidate_time, action FROM live_signal_decisions
+            WHERE decision_fingerprint IN :fps AND live_strategy_id = :sid
+            ORDER BY id
+        """).bindparams(bindparam("fps", expanding=True)),
+                {"fps": fingerprints, "sid": sid}).fetchall():
+            decisions[str(r[0]).strip()].append({"candidate_time": r[1], "action": r[2]})
+    chains = {}
+    for pid in pids:
+        if pid not in quantity_by_pid:
+            chains[pid] = {"status": "unresolved", "reason": "position not found for strategy"}
+            continue
+        entry_fills, _exit = _split_legs_by_side(fills_by_pid.get(pid, []), quantity_by_pid[pid])
+        chains[pid] = fill_drift.resolve_entry_chain(entry_fills, orders_by_id, decisions)
+    return chains
+
+
+def _entry_signal_chains_readonly(strategy_id: int, position_ids):
+    """Open a short-lived session for ``load_entry_signal_chains``; None on any failure."""
+    db = SyncSessionLocal()
+    try:
+        return load_entry_signal_chains(db, strategy_id, position_ids)
+    except Exception:  # noqa: BLE001 — caller fails loud (keeps F_BUG)
+        return None
+    finally:
+        try:
+            db.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _strategy_is_multi_timeframe(strategy_type_id):
+    """True/False like generate_signals_for_strategy's ``is_mtf``; None when unresolvable."""
+    try:
+        from src.strategies import get_strategy
+
+        strategy = get_strategy(strategy_type_id)
+    except Exception:  # noqa: BLE001 — unknown → callers fail loud
+        return None
+    return bool(hasattr(strategy, "required_timeframes") and len(strategy.required_timeframes) > 1)
+
+
 def reclassify_nearopen_datasource_phantom(
-    cat, explanation, live_trades, strategy_tuple, target_date, base_tf, raw_signal_fetcher
+    cat, explanation, live_trades, strategy_tuple, target_date, base_tf, raw_signal_fetcher,
+    *, live_entry_chain_resolver=None, multi_timeframe=None,
 ):
     """#1170: reclassify a near-open F_BUG_PHANTOM_TRADES to B_DATA_SOURCE when the backtest's
     RAW (pre-session-filter) signals carried an actionable entry within ±1 base_tf bucket of the
@@ -8984,6 +9092,24 @@ def reclassify_nearopen_datasource_phantom(
     bucket of its signal bar. Any unmet gate keeps F_BUG. `raw_signal_fetcher` is a 0-arg
     callable returning a DatetimeIndex (or None → keep F_BUG); it is invoked ONLY after the cheap
     gates (a)-(d) pass, so the signal recompute is paid only for genuine near-open candidates.
+
+    #2180 (Sol r2/r3) — (f) LIVE's own signal bar must be entryable. The phase-shift premise
+    is that live entered its OWN in-session bucket (13:25 5m, entry probe 13:31) while the
+    audit's raw signal sits one bucket earlier and pre-open. Since #2180 the executor refuses a
+    signal whose backtest entry bar is outside the session; a live entry on such a bar (13:20,
+    the session-open catch-up coming back) is an executor bug and a nearby raw signal must NOT
+    excuse it. Live's signal bar is read ONLY through durable linkage, never by time proximity:
+    trade ``position_id`` -> ``nt_executions.matched_position_id`` entry fills ->
+    ``matched_order_id`` -> ``live_orders.decision_fingerprint`` -> the strategy's
+    ``live_signal_decisions`` receipt (``candidate_time`` = the executor's emitted
+    ``_bar_time``), resolved by ``execution_fill_drift.resolve_entry_chain``.
+    ``live_entry_chain_resolver(position_ids)`` returns ``{position_id: chain}`` (or None) and is
+    invoked only after the cheap gates. The receipt's action must match the trade and its bar
+    must pass the shared ``_signal_is_live_entryable`` predicate (``multi_timeframe`` selects
+    the scan offset). No position id, no resolver/chain, an unresolved or ambiguous chain
+    (missing fill/order link, NULL fingerprint, no receipt, several fingerprints), unknown
+    ``multi_timeframe``, an action mismatch, or a non-entryable live bar keeps F_BUG (fail
+    loud). The RAW audit signal is still allowed to be non-entryable — that is the phase shift.
     """
     if cat != "F_BUG_PHANTOM_TRADES" or not live_trades:
         return cat, explanation
@@ -8995,14 +9121,46 @@ def reclassify_nearopen_datasource_phantom(
         strategy_tuple[8] if len(strategy_tuple) > 8 else None,
         strategy_tuple[9] if len(strategy_tuple) > 9 else None,
         strategy_tuple[10] if len(strategy_tuple) > 10 else None,
+        # #2180 (Sol r4): instrument-aware like the executor (grain gates), so the
+        # live-signal-bar entryability check below matches what live enforces.
+        instrument=strategy_tuple[2] if len(strategy_tuple) > 2 else None,
     )
-    session_start_dt, _ = _session_bounds_utc(target_date, session)
+    try:
+        session_start_dt, _ = _session_bounds_utc(target_date, session)
+    except ValueError:
+        # Grain windows spanning closures are unauditable here → keep F_BUG (fail loud).
+        return cat, explanation
     session_start_dt = _ts_naive(session_start_dt)
     bucket = pd.Timedelta(minutes=TF_MINUTES.get(base_tf, 1))
     boundary_end = session_start_dt + bucket
     entries_ts = [_ts_naive(lt["opened_at"]) for lt in live_trades]
     if not all(session_start_dt <= ts < boundary_end for ts in entries_ts):
         return cat, explanation  # not a first-bucket near-open phantom
+
+    # (f) #2180: live's own signal bar, via durable order->receipt linkage, must be entryable.
+    position_ids = [lt.get("position_id") for lt in live_trades]
+    if multi_timeframe is None or live_entry_chain_resolver is None or any(
+        pid is None for pid in position_ids
+    ):
+        return cat, explanation  # live signal bar unprovable -> keep F_BUG (fail loud)
+    try:
+        chains = live_entry_chain_resolver(position_ids)
+    except Exception:  # noqa: BLE001 — an unreadable chain is not evidence
+        chains = None
+    if not chains:
+        return cat, explanation
+    for trade, pid in zip(live_trades, position_ids):
+        chain = chains.get(pid) or {}
+        if chain.get("status") != "resolved" or chain.get("candidate_time") is None:
+            return cat, explanation  # unresolved / ambiguous linkage -> F_BUG
+        action = trade.get("action")
+        if action and chain.get("action") != action:
+            return cat, explanation
+        if not _signal_is_live_entryable(
+            _ts_naive(chain["candidate_time"]), session, base_tf,
+            multi_timeframe=bool(multi_timeframe),
+        ):
+            return cat, explanation  # live entered a non-entryable bar -> F_BUG
 
     raw_idx = raw_signal_fetcher()
     if raw_idx is None or len(raw_idx) == 0:
@@ -11446,6 +11604,8 @@ def main() -> int:
             # LAST in load_live_data's SELECT so positional consumers (cross_check_nt
             # reads p[0..6]) are unaffected.
             "entry_suspect": bool(p[7]),
+            # #2180: durable link to the entry order chain (None on legacy tuples).
+            "position_id": int(p[11]) if len(p) > 11 and p[11] is not None else None,
         })
 
     db_copy = SyncSessionLocal()
@@ -11859,6 +12019,8 @@ def main() -> int:
                 cat, explanation, live_trades, s, target_date,
                 params.get("base_timeframe", "1m"),
                 lambda: _raw_actionable_signal_index(stype, instr, params, target_date),
+                live_entry_chain_resolver=lambda pids, _sid=sid: _entry_signal_chains_readonly(_sid, pids),
+                multi_timeframe=_strategy_is_multi_timeframe(stype),
             )
 
         # A timeout-originated candidate is material even when the broker was
