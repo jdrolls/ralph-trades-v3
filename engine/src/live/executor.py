@@ -8469,12 +8469,21 @@ class StrategyExecutor:
             and _dispatch_sl_ticks > 0
             and not _is_stop_through_market_error(_reject_error)
         )
+        _reject_cross_close_risk = True  # unknown exclusivity is never exclusive
+        if _unclassified_bracket_reject:
+            try:
+                _reject_cross_close_risk = self._flatten_cross_close_risk(
+                    getattr(strategy, "broker_account_name", "") or "",
+                    instrument,  # #2177 r4: the DISPATCHED instrument (mini/micro-translated)
+                )
+            except Exception as _risk_exc:  # noqa: BLE001 — fail closed to pending reconciliation
+                log.critical(
+                    "sl_reject_unclassified_exclusivity_unknown: strategy_id=%d error_type=%s",
+                    strategy.id, type(_risk_exc).__name__,
+                )
         if _unclassified_bracket_reject and not _sl_reject_exclusive_owner(
             pre_send_flat=_pre_send_flat,
-            cross_close_risk=self._flatten_cross_close_risk(
-                getattr(strategy, "broker_account_name", "") or "",
-                instrument,  # #2177 r4: the DISPATCHED instrument (mini/micro-translated)
-            ),
+            cross_close_risk=_reject_cross_close_risk,
         ):
             _unclassified_bracket_reject = False
             log.critical(

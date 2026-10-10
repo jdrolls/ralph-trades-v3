@@ -661,3 +661,16 @@ async def test_r5_newer_dispatch_guard_still_blocks_real_close(monkeypatch):
     ex.ct_trader.flatten_position_with_status.assert_not_awaited()
     assert claim_db.calls == []
     assert ex._notify_naked_bracket.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_unevaluable_exclusivity_fails_closed_to_pending_reconciliation(fast_window):
+    """If the sibling guard cannot be evaluated, the seat is never treated as
+    exclusive: no account-wide close, the send is tracked as UNKNOWN."""
+    ex = _rejecting_executor(_UNCLASSIFIED, nt_fill=5001.0, positions=[_SHORT_POS])
+    strat = _make_strategy()
+    ex._flatten_cross_close_risk = MagicMock(side_effect=RuntimeError("seat registry unavailable"))
+
+    await _send_and_drain(ex, strat)
+
+    _assert_routed_to_pending_reconciliation(ex, strat)
