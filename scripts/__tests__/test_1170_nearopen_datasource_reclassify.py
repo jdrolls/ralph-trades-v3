@@ -189,6 +189,26 @@ def test_missing_linkage_inputs_stay_fbug():
     assert cat == "F_BUG_PHANTOM_TRADES"
 
 
+def test_sol_r4_grain_session_gate_applies_to_live_signal_bar():
+    """Sol r4: ZC.v.0, 09:00-16:00 ET session, 5m receipt at 08:55 ET, fill 09:00:21 ET, nearby
+    raw 08:55 signal. The grain-aware entryability is False, so the reclassifier must keep F_BUG.
+    (With the instrument supplied, this 09:00 ET window spans the grain closure before the 09:30 ET
+    open, so the session itself is unauditable and the reclassifier fails loud before excusing.)"""
+    from src.live.session import get_session_config
+    from datetime import time
+
+    zc = (900, "bb_squeeze", "ZC.v.0", "{}", "SimRalph-33", 1.0, 500.0, 2500.0,
+          time(9, 0), time(16, 0), None)
+    session = get_session_config(time(9, 0), time(16, 0), None, instrument="ZC.v.0")
+    receipt = pd.Timestamp("2026-07-21 12:55:00")  # 08:55 ET
+    assert not pma._signal_is_live_entryable(receipt, session, "5m")
+    cat, _ = pma.reclassify_nearopen_datasource_phantom(
+        "F_BUG_PHANTOM_TRADES", "x", [_trade("2026-07-21 13:00:21")], zc, DATE, "5m",
+        _raw("2026-07-21 12:55:00"),
+        live_entry_chain_resolver=_resolver({7: _chain("2026-07-21 12:55:00")}), multi_timeframe=False)
+    assert cat == "F_BUG_PHANTOM_TRADES"
+
+
 def test_linked_receipt_action_mismatch_stays_fbug():
     trade = dict(_trade("2026-07-21 13:30:21"), action="Buy")
     cat, _ = _call("F_BUG_PHANTOM_TRADES", "x", [trade], _boom,

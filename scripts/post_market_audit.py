@@ -9121,8 +9121,15 @@ def reclassify_nearopen_datasource_phantom(
         strategy_tuple[8] if len(strategy_tuple) > 8 else None,
         strategy_tuple[9] if len(strategy_tuple) > 9 else None,
         strategy_tuple[10] if len(strategy_tuple) > 10 else None,
+        # #2180 (Sol r4): instrument-aware like the executor (grain gates), so the
+        # live-signal-bar entryability check below matches what live enforces.
+        instrument=strategy_tuple[2] if len(strategy_tuple) > 2 else None,
     )
-    session_start_dt, _ = _session_bounds_utc(target_date, session)
+    try:
+        session_start_dt, _ = _session_bounds_utc(target_date, session)
+    except ValueError:
+        # Grain windows spanning closures are unauditable here → keep F_BUG (fail loud).
+        return cat, explanation
     session_start_dt = _ts_naive(session_start_dt)
     bucket = pd.Timedelta(minutes=TF_MINUTES.get(base_tf, 1))
     boundary_end = session_start_dt + bucket
