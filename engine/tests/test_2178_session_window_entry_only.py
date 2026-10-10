@@ -58,11 +58,11 @@ def _executor(faithful: bool, *, opened_at=None, early_close=None):
     return ex
 
 
-def _seat(start=time(9, 30), end=time(16, 0), position=1):
+def _seat(start=time(9, 30), end=time(16, 0), position=1, firms=()):
     session = get_session_config(start, end, "Mon,Tue,Wed,Thu,Fri", instrument="NQ.v.0")
     return SimpleNamespace(
         id=7, session=session, current_position=position, last_signal_time=None,
-        instrument_id="NQ.v.0", live_instrument_id="NQ.v.0",
+        instrument_id="NQ.v.0", live_instrument_id="NQ.v.0", follower_firms=list(firms),
     )
 
 
@@ -202,3 +202,68 @@ def test_flat_or_pending_seat_never_swept(monkeypatch):
     seat = _seat()
     ex._flatten_pending.add(seat.id)
     assert not ex._post_session_sweep_due(seat)
+
+
+# --- per-firm flat-by deadlines (#2178 follow-up) ---------------------------
+
+from src.core.firm_configs import FIRM_FLAT_BY_ET  # noqa: E402
+from src.live.session import firm_flatten_at  # noqa: E402
+
+
+def test_firm_flatten_at_resolution():
+    assert firm_flatten_at((), FIRM_FLAT_BY_ET) == time(16, 59)
+    assert firm_flatten_at(["Tradeify"], FIRM_FLAT_BY_ET) == time(16, 44)
+    assert firm_flatten_at(["goat"], FIRM_FLAT_BY_ET) == time(16, 54)
+    assert firm_flatten_at(["bulenox"], FIRM_FLAT_BY_ET) == time(16, 59)
+    assert firm_flatten_at(["apex"], FIRM_FLAT_BY_ET) == time(16, 59)
+    assert firm_flatten_at(["bulenox", "goat"], FIRM_FLAT_BY_ET) == time(16, 54)
+    assert firm_flatten_at(["mffu"], FIRM_FLAT_BY_ET) is None
+    assert firm_flatten_at(["apex", "mffu"], FIRM_FLAT_BY_ET) is None
+    # Never later than the backtest close, even if a firm allowed it.
+    assert firm_flatten_at(["x"], {"x": time(16, 59, 30)}) == time(16, 59)
+
+
+@pytest.mark.parametrize("firms,before,at", [
+    (("tradeify",), (16, 43), (16, 44)),
+    (("goat",), (16, 53), (16, 54)),
+    (("bulenox",), (16, 58), (16, 59)),
+    (("apex",), (16, 58), (16, 59)),
+    ((), (16, 58), (16, 59)),                    # sim / bench seat: backtest close
+])
+def test_faithful_firm_flat_by(monkeypatch, firms, before, at):
+    ex, seat = _executor(True), _seat(firms=firms)
+    assert not _due(ex, seat, monkeypatch, _et(THU, 15, 59))
+    assert not _due(ex, seat, monkeypatch, _et(THU, *before))
+    assert _due(ex, seat, monkeypatch, _et(THU, *at))
+
+
+def test_unknown_firm_keeps_legacy_1559(monkeypatch, caplog):
+    ex, seat = _executor(True), _seat(firms=("mffu",))
+    assert _due(ex, seat, monkeypatch, _et(THU, 15, 59))
+    assert not _due(ex, seat, monkeypatch, _et(THU, 16, 30))
+    _clock(monkeypatch, _et(THU, 16, 30))
+    assert ex._post_session_sweep_due(seat)          # legacy sweep after session_end
+    assert caplog.text.count("faithful_exit_firm_close_undeclared") == 1  # logged once
+
+
+def test_holiday_early_close_beats_firm_close(monkeypatch):
+    early = _et(THU, 13, 0, 0)
+    ex, seat = _executor(True, early_close=early), _seat(firms=("tradeify",))
+    assert _due(ex, seat, monkeypatch, _et(THU, 12, 59))
+    assert not _due(ex, seat, monkeypatch, _et(THU, 12, 58))
+
+
+def test_goat_seat_swept_after_firm_close(monkeypatch):
+    # Missed the 16:54 flatten: the sweep catches it while CME is still open.
+    seat = _seat(firms=("goat",))
+    ex = _executor(True, opened_at=_et(THU, 15, 0))
+    _clock(monkeypatch, _et(THU, 16, 50))
+    assert not ex._post_session_sweep_due(seat)
+    _clock(monkeypatch, _et(THU, 16, 56))
+    assert ex._post_session_sweep_due(seat)
+    assert ex._session_flatten_missed_close(seat) is not None
+
+
+def test_non_faithful_ignores_firm(monkeypatch):
+    ex, seat = _executor(False), _seat(firms=("goat",))
+    assert _due(ex, seat, monkeypatch, _et(THU, 15, 59))

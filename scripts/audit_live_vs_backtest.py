@@ -53,7 +53,17 @@ def get_live_strategies(db):
         SELECT ls.id, ls.winner_id, w.strategy_type_id, w.instrument_id,
                w.parameters, sa.name as account, ls.contract_size,
                ls.session_start, ls.session_end, ls.daily_pnl, ls.total_pnl,
-               st.name as strategy_name
+               st.name as strategy_name,
+               -- #2178: same firm resolution as the executor's follower_firms
+               -- (non-terminal prop_farm_accounts rows on the seat's sim account).
+               COALESCE((
+                   SELECT array_agg(DISTINCT pfa.firm)
+                   FROM prop_farm_accounts pfa
+                   WHERE pfa.sim_account_id = sa.id
+                     AND pfa.account_name IS NOT NULL
+                     AND pfa.status IN ('eval', 'eval_passed', 'pa_pending',
+                                        'pa_active', 'funded', 'payout_received')
+               ), ARRAY[]::text[]) AS follower_firms
         FROM live_strategies ls
         JOIN winners w ON ls.winner_id = w.id
         JOIN sim_accounts sa ON ls.sim_account_id = sa.id
@@ -148,14 +158,21 @@ def run_backtest_for_strategy(strategy_info: dict, target_date: date):
     session_end_et = eastern.localize(datetime.combine(target_date, dtime(16, 0)))
     session_start_utc = session_start_et.astimezone(pytz.utc).replace(tzinfo=None)
     session_end_utc = session_end_et.astimezone(pytz.utc).replace(tzinfo=None)
-    # #2178: the RTH window is ENTRY-ONLY in faithful mode; positions are held to
-    # the executor's forced-exit session close (16:59 ET flatten), so the backtest
-    # needs bars through that close. Same helper the executor uses.
+    # #2178: the window is ENTRY-ONLY in faithful mode; positions are held to the
+    # executor's forced-exit close (16:59 ET, or the seat's prop-firm flat-by
+    # deadline, or the legacy session_end for an undeclared firm), so the backtest
+    # needs bars through that close. Same helper and firm table the executor uses.
     from src.config import get_settings
+    from src.core.firm_configs import FIRM_FLAT_BY_ET
     from src.live.session import exit_session_for, get_session_config
     exit_session = exit_session_for(
-        get_session_config(dtime(9, 30), dtime(16, 0)),
+        get_session_config(
+            strategy_info.get("session_start") or dtime(9, 30),
+            strategy_info.get("session_end") or dtime(16, 0),
+        ),
         backtest_faithful=getattr(get_settings(), "ralph_live_backtest_faithful", False) is True,
+        firms=[f.lower() for f in (strategy_info.get("follower_firms") or []) if f],
+        declared_flat_by_et=FIRM_FLAT_BY_ET,
     )
     data_end_et = eastern.localize(datetime.combine(target_date, exit_session.end_time))
     data_end_utc = data_end_et.astimezone(pytz.utc).replace(tzinfo=None)
