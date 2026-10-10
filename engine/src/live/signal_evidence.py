@@ -20,6 +20,11 @@ from sqlalchemy import text
 MAX_SOURCE_BARS = 64
 EVIDENCE_RETENTION_DAYS = 90
 EVIDENCE_RETENTION_PURGE_BATCH = 1000
+# #2191: receipt writes run on a small dedicated thread pool with retries. A
+# wedged DB must fail the attempt (and let the retry loop back off) rather than
+# pin a writer thread forever. One-row insert + bounded purge: 3s is ample.
+EVIDENCE_WRITE_STATEMENT_TIMEOUT = "3s"
+EVIDENCE_WRITE_LOCK_TIMEOUT = "1s"
 
 
 def _canonical_json(value: Any) -> str:
@@ -191,10 +196,24 @@ def persist_candidate_decision_evidence(
 
     A missing migration, DB outage, or serialization failure is logged and
     returns ``False``.  The supplied factory must not be the order transaction.
+    Idempotent: ``ON CONFLICT DO NOTHING`` makes a retry of an already-committed
+    receipt a successful no-op (#2191 retries rely on this).
     """
     logger = logger or logging.getLogger(__name__)
     try:
         with session_factory() as session:
+            # set_config(..., true) == SET LOCAL: scoped to this transaction so
+            # it cannot leak onto the next checkout of a pooled connection.
+            session.execute(
+                text(
+                    "SELECT set_config('statement_timeout', :statement_timeout, true), "
+                    "set_config('lock_timeout', :lock_timeout, true)"
+                ),
+                {
+                    "statement_timeout": EVIDENCE_WRITE_STATEMENT_TIMEOUT,
+                    "lock_timeout": EVIDENCE_WRITE_LOCK_TIMEOUT,
+                },
+            )
             session.execute(text("""
                 INSERT INTO live_signal_decisions (
                     live_strategy_id, candidate_time, action, signal_reason,

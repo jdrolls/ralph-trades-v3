@@ -227,11 +227,17 @@ def test_evidence_retention_purge_is_bounded_and_failure_isolated(caplog):
     assert persist_candidate_decision_evidence(lambda: session, _receipt())
     assert session.commits == 1
     assert session.nested_transactions == 1
-    assert len(session.calls) == 3
-    lock_sql, lock_params = session.calls[1]
+    assert len(session.calls) == 4
+    # #2191: the whole receipt transaction is time-bounded before the INSERT.
+    timeout_sql, timeout_params = session.calls[0]
+    assert "set_config('statement_timeout'" in timeout_sql
+    assert "set_config('lock_timeout'" in timeout_sql
+    assert timeout_params == {"statement_timeout": "3s", "lock_timeout": "1s"}
+    assert "INSERT INTO live_signal_decisions" in session.calls[1][0]
+    lock_sql, lock_params = session.calls[2]
     assert "SET LOCAL lock_timeout" in lock_sql
     assert lock_params == {}
-    purge_sql, purge_params = session.calls[2]
+    purge_sql, purge_params = session.calls[3]
     assert "captured_at" in purge_sql
     assert "LIMIT :purge_batch_size" in purge_sql
     assert "FOR UPDATE SKIP LOCKED" in purge_sql
@@ -609,8 +615,17 @@ def _runtime_candidate(executor):
     return subject, strategy, frame, candidate_time
 
 
+# #2143/#2151 dispatch gates read the real-prop-account fields directly.
+_NOT_APEX_EVAL = dict(
+    has_real_prop_account=False, follower_accounts=[], real_firm=None,
+    real_account_status=None, real_apex_trail_type=None,
+)
+
+
 def _zero_quantity_strategy():
-    return SimpleNamespace(id=913, live_quantity=0, contract_size=0)
+    return SimpleNamespace(
+        id=913, live_quantity=0, contract_size=0, **_NOT_APEX_EVAL
+    )
 
 
 def _dispatch_strategy():
@@ -623,6 +638,10 @@ def _dispatch_strategy():
         broker_account_name="SimCT-Bulenox-2",
         follower_accounts=[],
         follower_firms=[],
+        has_real_prop_account=False,
+        real_firm=None,
+        real_account_status=None,
+        real_apex_trail_type=None,
         tick_size=0.1,
         contract_size=1,
         live_quantity=None,
@@ -708,8 +727,11 @@ def test_generate_signal_evidence_build_failure_returns_normal_candidate(monkeyp
 async def test_send_order_now_hands_receipt_to_background_writer_without_waiting(
     monkeypatch,
 ):
+    """#2191: fire-and-forget on the dedicated writer pool; never awaited."""
+    import threading
+
     executor = _executor_module()
-    assert executor.CANDIDATE_EVIDENCE_MAX_IN_FLIGHT <= 2
+    assert not hasattr(executor, "CANDIDATE_EVIDENCE_MAX_IN_FLIGHT")
     subject = executor.StrategyExecutor.__new__(executor.StrategyExecutor)
     subject._in_cme_maintenance_halt = lambda: False
     subject._candidate_evidence_tasks = set()
@@ -728,35 +750,37 @@ async def test_send_order_now_hands_receipt_to_background_writer_without_waiting
         "reason": "entry_short",
         "_candidate_decision_evidence": evidence,
     }
-    release_writer = asyncio.Event()
-    writer_started = asyncio.Event()
+    release_writer = threading.Event()
+    writer_started = threading.Event()
     calls = []
 
-    async def controlled_to_thread(function, *args, **kwargs):
-        writer_started.set()
-        await release_writer.wait()
-        return function(*args, **kwargs)
-
     def persist(factory, candidate_evidence, *, logger):
+        writer_started.set()
+        assert threading.current_thread().name.startswith("candidate-evidence")
+        release_writer.wait(timeout=5)
         calls.append((factory, candidate_evidence, logger))
         return True
 
-    monkeypatch.setattr(asyncio, "to_thread", controlled_to_thread)
     monkeypatch.setattr(executor, "persist_candidate_decision_evidence", persist)
 
-    await asyncio.wait_for(
-        subject._send_order_now(_zero_quantity_strategy(), signal), timeout=0.1
-    )
-    await asyncio.wait_for(writer_started.wait(), timeout=0.1)
-
-    assert schedule_results == [None]
-    assert calls == []
-    assert len(subject._candidate_evidence_tasks) == 1
-    assert "_candidate_decision_evidence" not in signal
-
-    task = next(iter(subject._candidate_evidence_tasks))
-    release_writer.set()
-    await task
+    try:
+        await asyncio.wait_for(
+            subject._send_order_now(_zero_quantity_strategy(), signal), timeout=0.1
+        )
+        for _ in range(200):  # yield to the loop; never block it
+            if writer_started.is_set():
+                break
+            await asyncio.sleep(0.005)
+        assert writer_started.is_set()
+        assert len(schedule_results) == 1
+        task = schedule_results[0]
+        assert isinstance(task, asyncio.Task)
+        assert not task.done()
+        assert calls == []
+        assert "_candidate_decision_evidence" not in signal
+    finally:
+        release_writer.set()
+    assert await asyncio.wait_for(task, timeout=2.0) is True
     await asyncio.sleep(0)
 
     assert calls == [
@@ -770,6 +794,8 @@ async def test_background_writer_exception_is_isolated_and_task_is_cleaned(
     monkeypatch, caplog,
 ):
     executor = _executor_module()
+    monkeypatch.setattr(executor, "CANDIDATE_EVIDENCE_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(executor, "CANDIDATE_EVIDENCE_RETRY_BASE_S", 0.001)
     subject = executor.StrategyExecutor.__new__(executor.StrategyExecutor)
     subject._in_cme_maintenance_halt = lambda: False
     subject._candidate_evidence_tasks = set()
@@ -786,17 +812,18 @@ async def test_background_writer_exception_is_isolated_and_task_is_cleaned(
 
     await subject._send_order_now(_zero_quantity_strategy(), signal)
     tasks = list(subject._candidate_evidence_tasks)
-    assert len(tasks) == 1
     await asyncio.gather(*tasks, return_exceptions=True)
     await asyncio.sleep(0)
 
-    assert "candidate_decision_evidence_write_task_failed" in caplog.text
+    assert "candidate_decision_evidence_write_attempt_error" in caplog.text
+    assert "candidate_decision_evidence_abandoned" in caplog.text
+    assert "reason=retries_exhausted" in caplog.text
     assert "zero_quantity" in caplog.text
     assert subject._candidate_evidence_tasks == set()
 
 
 @pytest.mark.asyncio
-async def test_full_writer_queue_loud_drops_receipt_but_preserves_order_link(
+async def test_backlog_ceiling_loudly_abandons_receipt_but_preserves_order_link(
     monkeypatch, caplog,
 ):
     executor = _executor_module()
@@ -819,11 +846,11 @@ async def test_full_writer_queue_loud_drops_receipt_but_preserves_order_link(
         return result
 
     subject._schedule_candidate_evidence_write = record_schedule_result
-    monkeypatch.setattr(executor, "CANDIDATE_EVIDENCE_MAX_IN_FLIGHT", 1)
+    monkeypatch.setattr(executor, "CANDIDATE_EVIDENCE_MAX_PENDING", 1)
     monkeypatch.setattr(
         executor,
         "persist_candidate_decision_evidence",
-        lambda *_args, **_kwargs: pytest.fail("full queue must not launch a writer"),
+        lambda *_args, **_kwargs: pytest.fail("full backlog must not launch a writer"),
     )
 
     try:
@@ -838,7 +865,9 @@ async def test_full_writer_queue_loud_drops_receipt_but_preserves_order_link(
     assert subject._record_order.call_count == 1
     _, kwargs = subject._record_order.call_args
     assert kwargs["decision_fingerprint"] == evidence["decision_fingerprint"]
-    assert "candidate_decision_evidence_dropped_inflight_full" in caplog.text
+    assert "candidate_decision_evidence_abandoned" in caplog.text
+    assert "reason=backlog_full" in caplog.text
+    assert "candidate_decision_evidence_dropped_inflight_full" not in caplog.text
 
 
 @pytest.mark.asyncio
