@@ -137,6 +137,31 @@ def _utc_naive(value):
     return value
 
 
+# Issue #2174: a position's linked fills include its ENTRY leg — stamped by
+# link_entry_fill_positions() and, before that, by the nightly linker's
+# `matched_position_backfill` rows. Exit capacity and exit-exclusive ownership
+# must count EXIT legs only. An entry leg is the fill whose side opens the
+# position's signed direction (Long for a long, Short for a short); every other
+# linked fill keeps counting, so an unrecognized side can only tighten capacity.
+_EXIT_LEG_MATCHED_QTY_SQL = """
+      SELECT ne.matched_position_id, SUM(ne.quantity) AS matched_qty
+        FROM nt_executions ne
+        JOIN live_positions leg_p ON leg_p.id = ne.matched_position_id
+       WHERE LOWER(BTRIM(ne.side))
+             <> CASE WHEN leg_p.quantity > 0 THEN 'long' ELSE 'short' END
+       GROUP BY ne.matched_position_id
+"""
+
+
+def _is_entry_leg(side, position_quantity) -> bool:
+    """True when a fill on this side opens (not closes) the signed position."""
+    try:
+        quantity = int(position_quantity)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return str(side or "").strip().casefold() == ("long" if quantity > 0 else "short")
+
+
 def _native_filled_events(cur, account, native_order_id):
     """Return every normalized Filled/Fill lifecycle event for an account/id."""
     cur.execute("""
@@ -437,11 +462,7 @@ def _is_proven_closed_position_exit_competitor(
                p.opened_at, p.closed_at,
                COALESCE(agg.matched_qty, 0) AS already_matched
           FROM live_positions p
-          LEFT JOIN (
-              SELECT matched_position_id, SUM(quantity) AS matched_qty
-                FROM nt_executions
-               WHERE matched_position_id IS NOT NULL
-               GROUP BY matched_position_id
+          LEFT JOIN (""" + _EXIT_LEG_MATCHED_QTY_SQL + """
           ) agg ON agg.matched_position_id = p.id
          WHERE p.id = %(position_id)s
     """, {"position_id": position_id})
@@ -457,7 +478,9 @@ def _is_proven_closed_position_exit_competitor(
     # Aggregate capacity alone is not proof of exclusive ownership: a zero or
     # negative linked sibling can cancel valid quantities in SUM(quantity).
     # Require every execution assigned to this position to be a valid member
-    # of this exact native exit cluster.
+    # of this exact native exit cluster. The position's own entry leg (#2174)
+    # is linked too but is not an exit and is excluded from both this check
+    # and the exit-capacity aggregate above, so it cannot cancel exit quantity.
     cur.execute("""
         SELECT id, order_id, account, instrument, side, price, quantity,
                nt_time, matched_order_id
@@ -465,7 +488,10 @@ def _is_proven_closed_position_exit_competitor(
          WHERE matched_position_id = %(position_id)s
          ORDER BY nt_time ASC NULLS LAST, id ASC
     """, {"position_id": position_id})
-    linked_executions = cur.fetchall()
+    linked_executions = [
+        row for row in cur.fetchall()
+        if not _is_entry_leg(row["side"], position["quantity"])
+    ]
     if not linked_executions or {
         row["id"] for row in linked_executions
     } != native_exit_ids:
@@ -700,11 +726,7 @@ SELECT p.id, p.opened_at, p.closed_at,
   FROM live_positions p
   JOIN live_strategies ls ON ls.id = p.live_strategy_id
   JOIN sim_accounts   sa ON sa.id = ls.sim_account_id
-  LEFT JOIN (
-      SELECT matched_position_id, SUM(quantity) AS matched_qty
-        FROM nt_executions
-       WHERE matched_position_id IS NOT NULL
-       GROUP BY matched_position_id
+  LEFT JOIN (""" + _EXIT_LEG_MATCHED_QTY_SQL + """
   ) agg ON agg.matched_position_id = p.id
  WHERE (
        (NULLIF(BTRIM(p.effective_account), '') IS NOT NULL
@@ -737,11 +759,7 @@ POSITION_ORDER_ID_MATCH_SQL = """
 SELECT p.id, p.quantity, p.contract_symbol, p.effective_account, p.opened_at, p.closed_at,
        COALESCE(agg.matched_qty, 0) AS already_matched
   FROM live_positions p
-  LEFT JOIN (
-      SELECT matched_position_id, SUM(quantity) AS matched_qty
-        FROM nt_executions
-       WHERE matched_position_id IS NOT NULL
-       GROUP BY matched_position_id
+  LEFT JOIN (""" + _EXIT_LEG_MATCHED_QTY_SQL + """
   ) agg ON agg.matched_position_id = p.id
  WHERE p.stop_order_id = %(order_id)s OR p.take_profit_order_id = %(order_id)s
  ORDER BY p.id
@@ -759,7 +777,11 @@ SELECT p.id, p.quantity, p.contract_symbol, p.effective_account, p.opened_at, p.
 PARTIAL_FILL_SIBLING_SQL = """
 SELECT ne.matched_position_id, ne.id AS sibling_id, ne.nt_time AS sibling_nt_time
   FROM nt_executions ne
+  JOIN live_positions sib_p ON sib_p.id = ne.matched_position_id
  WHERE ne.matched_position_id IS NOT NULL
+   -- #2174: only an EXIT leg can be a bracket-exit sibling; a position's linked
+   -- entry leg must not pull a same-side execution onto that position.
+   AND LOWER(BTRIM(ne.side)) <> CASE WHEN sib_p.quantity > 0 THEN 'long' ELSE 'short' END
    AND LOWER(ne.account) = LOWER(%(account)s)
    AND ne.instrument LIKE %(instr_like)s
    AND ne.side = %(side)s

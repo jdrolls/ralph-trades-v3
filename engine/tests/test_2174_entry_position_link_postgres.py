@@ -491,3 +491,96 @@ def test_backfill_dry_run_rolls_back_and_apply_commits(conn):
     finally:
         work.close()
     assert fill_row(conn, 50724)["matched_position_id"] == 22627
+
+
+# ── exit readers must not count a stamped ENTRY leg as exit (Sol review) ───
+
+def _exit_event(conn, *, native=EXIT_NATIVE, action="Sell", qty=1, at=CLOSED - timedelta(seconds=6)):
+    with conn.cursor() as c:
+        c.execute(
+            "INSERT INTO nt_order_events (order_id, account, instrument, order_name, order_action,"
+            " order_state, quantity, nt_time) VALUES (%s,%s,'MNQ DEC26','',%s,'Filled',%s,%s)",
+            (native, ACCOUNT, action, qty, at.replace(tzinfo=UTC)),
+        )
+    conn.commit()
+
+
+def _exec_row(conn, fill_id):
+    with _cur(conn) as cur:
+        cur.execute("SELECT id, execution_id, order_id, account, instrument, side, price, quantity,"
+                    " nt_time, received_at, matched_order_id, matched_position_id"
+                    " FROM nt_executions WHERE id = %s", (fill_id,))
+        return dict(cur.fetchone())
+
+
+def _stamped_settled_long(conn, **position_kwargs):
+    seed_order(conn)
+    seed_position(conn, **position_kwargs)
+    run_link(conn)
+    assert fill_row(conn, 50724)["matched_position_id"] == 22627
+
+
+def test_delayed_bracket_exit_after_stamped_entry_still_links(conn):
+    _stamped_settled_long(conn)
+    # The bracket exit's /fills POST lands after the settle margin.
+    seed_exit(conn, classification=None)
+    _exit_event(conn)
+    with _cur(conn) as cur:
+        assert reconciler.try_match_to_position(cur, _exec_row(conn, 50748)) == (22627, "order_id")
+
+
+def test_delayed_time_window_exit_after_stamped_entry_still_links(conn):
+    _stamped_settled_long(conn)
+    seed_exit(conn, classification=None, native="", at=CLOSED + timedelta(seconds=2))
+    with _cur(conn) as cur:
+        position_id, match_type = reconciler.try_match_to_position(cur, _exec_row(conn, 50748))
+    assert (position_id, match_type) == (22627, "exact")
+
+
+def test_partial_bracket_exits_after_stamped_split_entry(conn):
+    t1 = datetime(2026, 10, 8, 18, 33, 6, 757515)
+    t2 = datetime(2026, 10, 8, 18, 33, 7, 452774)
+    closed = datetime(2026, 10, 8, 19, 59, 54, 916756)
+    seed_order(conn, order_id=25446, created=datetime(2026, 10, 8, 18, 33, 6, 455214),
+               quantity=2, native="4182609050e74f3988990a2a34075a3c",
+               fills=((50662, t1, 30972.25, 1), (50663, t2, 30972.5, 1)))
+    seed_position(conn, position_id=22608, quantity=2, price=30972.375, opened=t1, closed=closed)
+    run_link(conn)
+    assert fill_row(conn, 50662)["matched_position_id"] == 22608
+    seed_exit(conn, fill_id=50900, at=closed - timedelta(seconds=1), classification=None)
+    seed_exit(conn, fill_id=50901, at=closed - timedelta(milliseconds=400), classification=None)
+    _exit_event(conn, qty=2, at=closed - timedelta(milliseconds=300))
+    for fill_id in (50900, 50901):
+        with _cur(conn) as cur:
+            assert reconciler.try_match_to_position(cur, _exec_row(conn, fill_id)) == (22608, "order_id")
+            cur.execute("UPDATE nt_executions SET matched_position_id = 22608,"
+                        " classification = 'matched_position' WHERE id = %s", (fill_id,))
+        conn.commit()
+
+
+def test_prior_exit_competitor_proof_survives_stamped_entry(conn):
+    _stamped_settled_long(conn)
+    seed_exit(conn, position_id=22627, classification="matched_position")
+    _exit_event(conn)
+    # Reverse short entry 20 s after the prior long fully closed.
+    entry_at = CLOSED + timedelta(seconds=20)
+    with conn.cursor() as c:
+        c.execute(
+            "INSERT INTO nt_executions (id, execution_id, order_id, account, instrument, side,"
+            " price, quantity, nt_time) VALUES (50950, 'nt:11:SimRalph-44:rev', 'rev-native', %s,"
+            " 'MNQ DEC26', 'Short', 31080, 1, %s)", (ACCOUNT, entry_at.replace(tzinfo=UTC)))
+    conn.commit()
+    competing = {"order_id": EXIT_NATIVE}
+    current_order = {"created_at": entry_at - timedelta(seconds=1)}
+    with _cur(conn) as cur:
+        assert reconciler._is_proven_closed_position_exit_competitor(
+            cur, _exec_row(conn, 50950), current_order, competing) is True
+
+
+def test_partial_fill_sibling_ignores_stamped_entry_leg(conn):
+    _stamped_settled_long(conn)
+    # A late same-side (Long) execution 1 s from the stamped entry is not an exit partial.
+    seed_exit(conn, fill_id=50951, side="Long", native="", at=OPENED + timedelta(seconds=1),
+              classification=None)
+    with _cur(conn) as cur:
+        assert reconciler.try_match_as_partial_fill(cur, _exec_row(conn, 50951)) == (None, None)
