@@ -116,7 +116,7 @@ from src.tradovate.trading import TradovateTrader
 # CrossTrade imports
 from src.crosstrade.auth import CrossTradeAuth
 from src.crosstrade.client import CrossTradeAPIError, CrossTradeClient
-from src.crosstrade.trading import CrossTradeTrader
+from src.crosstrade.trading import BracketOrderResult, CrossTradeTrader
 
 # V4.1.37 (issue #221): Post-quarantine auto-recovery + structured retry log.
 from src.live._flatten_recovery import (
@@ -1647,6 +1647,36 @@ _CLOSE_REASON_NAKED_BRACKET = "naked_bracket_remediation"
 #     async via the #752 OrderUpdate webhook) and the open entry was flattened.
 _CLOSE_REASON_SL_OVERLAP = "sl_overlap_flatten"
 _CLOSE_REASON_SL_REJECT = "sl_reject_flatten"
+
+
+def _sl_overlap_strips_bracket(*, overlaps_sl: bool, backtest_faithful: object) -> bool:
+    """#1854 / #2177: does a signal-bar SL overlap strip the entry's bracket?
+
+    Only outside backtest-faithful mode. The overlap is measured on the SIGNAL
+    bar's range against the signal close, but the backtest's declared fill model
+    enters at the NEXT bar's open with the stop at ``fill ± sl_ticks`` and only
+    exits when the entry bar (or a later one) reaches that stop. A signal-bar
+    overlap therefore has no backtest counterpart, so faithful mode sends the
+    designed bracket and holds the trade. A stop already through the market at
+    placement is a broker rejection, contained by the #658/#1854 SL-reject
+    flatten and the #1337 poll. Faithful mode requires the literal ``True``
+    flag (``RiskManager.backtest_faithful``); anything else keeps #1854.
+    """
+    return bool(overlaps_sl) and backtest_faithful is not True
+
+
+def _sl_reject_exclusive_owner(*, pre_send_flat: Optional[bool], cross_close_risk: bool) -> bool:
+    """#2177: may an unclassified bracketed-entry rejection be contained by
+    flattening whatever appears on the seat's account+instrument?
+
+    Only when the seat EXCLUSIVELY owns that account+instrument (no sibling
+    seat, so ``_flatten_cross_close_risk`` is False) AND it was provably flat at
+    send time. Then any broker position appearing there inside the containment
+    window can only be this send's entry; exclusivity is the attribution. Any
+    other state (sibling present, pre-send state unknown or not flat) must not
+    be closed account-wide and is routed to pending reconciliation instead.
+    """
+    return pre_send_flat is True and not cross_close_risk
 
 # #2186: durable, row-scoped marker on an OPEN live_positions row whose broker
 # position contradicted it (OCO double fill seen as a reversal / over-size). While
@@ -3404,6 +3434,10 @@ class StrategyExecutor:
         # fill lands. Also suppresses the #1337 naked-bracket poll for these
         # (no bracket was placed, so "no Working STOP" is expected, not naked).
         self._sl_overlap_flatten_pending: set[int] = set()
+        # #2177 (Sol r5): per-seat CrossTrade entry-dispatch counter, keyed by
+        # seat id (never on LiveStrategy, which reload replaces). Background
+        # reject containment refuses any close once a newer dispatch exists.
+        self._entry_dispatch_seq: dict[int, int] = {}
         # #1854: strong references for the overlap flatten-after-fill tasks and
         # the async SL-reject watchers (GC guard, same pattern as #658).
         self._sl_overlap_tasks: set["asyncio.Task[None]"] = set()
@@ -7980,7 +8014,20 @@ class StrategyExecutor:
                 # still proceeds — #313's skip-on-overlap is NOT restored.
                 # (CrossTrade only — the Tradovate fallback keeps its designed
                 # bracket and its existing #658/#1337 semantics.)
-                _sl_overlap_exit = True
+                # #2177: backtest-faithful mode keeps the designed bracket and
+                # holds the trade, as the backtest does (_sl_overlap_strips_bracket).
+                _sl_overlap_exit = _sl_overlap_strips_bracket(
+                    overlaps_sl=True,
+                    backtest_faithful=getattr(getattr(self, "risk", None), "backtest_faithful", False),
+                )
+            if _overlaps_sl and not _sl_overlap_exit:
+                log.info(
+                    "sl_bar_overlap_bracket_kept: strategy_id=%d instrument=%s action=%s "
+                    "sl_ticks=%d — backtest-faithful: designed bracket dispatched and held; "
+                    "a stop-through-market reject is contained by the SL-reject flatten (issue #2177)",
+                    strategy.id, instrument, action, sl_ticks,
+                )
+            elif _overlaps_sl:
                 log.error(
                     "sl_bar_overlap_flatten_planned: strategy_id=%d instrument=%s "
                     "action=%s entry=%.4f sl_ticks=%d broker=%s — dispatching entry "
@@ -8041,6 +8088,9 @@ class StrategyExecutor:
         # with no replacement.
         _dispatch_tp_ticks = tp_ticks
         _dispatch_sl_ticks = sl_ticks
+        # #2177: seat flat-state snapshot taken at the CT send (None = unknown).
+        _pre_send_flat: Optional[bool] = None
+        _dispatch_seq: Optional[int] = None
         if _sl_overlap_exit and self.broker == "crosstrade":
             _dispatch_tp_ticks = 0
             _dispatch_sl_ticks = 0
@@ -8261,6 +8311,8 @@ class StrategyExecutor:
                             return _TransientEntryRefusal("reservation_refused")
                         return
 
+                    _pre_send_flat = self._seat_flat_at_dispatch(strategy)
+                    _dispatch_seq = StrategyExecutor._next_entry_dispatch_seq(self, strategy)
                     _crosstrade_send_started = True
                     # Never hold the seat's gate lock across the HTTP send.
                     _gate_hold.release()
@@ -8399,10 +8451,65 @@ class StrategyExecutor:
             if _gate_hold is not None:
                 _gate_hold.release()
 
+        # #2177 (Sol r1-r3): CrossTrade's synchronous reply is one error string
+        # with zeroed leg ids, so an unrecognized rejection of a BRACKETED send
+        # may be a filled entry whose stop leg failed. Two fail-closed routes:
+        #  - exclusive owner (no sibling seat on account+instrument AND the seat
+        #    was flat at send): keep the Rejected outcome and arm
+        #    _contain_unclassified_sync_reject, which flattens any position that
+        #    appears (exclusivity is the attribution);
+        #  - otherwise: the send is an UNKNOWN outcome (#1379 path), recorded
+        #    as 'Unknown' so the reconciler's ORDER_MATCH_SQL can attribute a
+        #    fill to it, registered for pending fill reconciliation with the
+        #    entry quarantine held and the post-send watchers armed; paged.
+        _reject_error = getattr(result, "error", "") or ""
+        _unclassified_bracket_reject = (
+            self.broker == "crosstrade"
+            and getattr(result, "status", "") == "Rejected"
+            and _dispatch_sl_ticks > 0
+            and not _is_stop_through_market_error(_reject_error)
+        )
+        if _unclassified_bracket_reject and not _sl_reject_exclusive_owner(
+            pre_send_flat=_pre_send_flat,
+            cross_close_risk=self._flatten_cross_close_risk(
+                getattr(strategy, "broker_account_name", "") or "",
+                instrument,  # #2177 r4: the DISPATCHED instrument (mini/micro-translated)
+            ),
+        ):
+            _unclassified_bracket_reject = False
+            log.critical(
+                "sl_reject_unclassified_shared_or_unknown: strategy_id=%d instrument=%s "
+                "pre_send_flat=%s error=%s — treating as UNKNOWN outcome: pending fill "
+                "reconciliation, quarantine held, watchers armed (issue #2177)",
+                strategy.id, instrument,
+                _pre_send_flat, _reject_error,
+            )
+            result = BracketOrderResult(
+                entry_order_id=0, tp_order_id=0, sl_order_id=0, status="Unknown",
+                error=f"unclassified_bracket_reject: {_reject_error}",
+            )
+            _page = asyncio.create_task(self._notify_naked_bracket(
+                strategy, instrument,
+                f"Bracketed entry rejected ({_reject_error}); seat shares its account+instrument "
+                "or was not provably flat, so the rejected stop leg cannot be attributed. "
+                "Pending fill reconciliation armed; seat quarantined",
+                False,
+                "NOT SENT — verify broker exposure and entry identity manually",
+                force_safety_page=True,
+            ))
+            self._sl_reject_tasks.add(_page)
+            _page.add_done_callback(self._sl_reject_tasks.discard)
+
         # A synchronous rejection is terminal at the broker, so it releases the
         # pre-dispatch outcome gate. Unknown and successful acknowledgements remain
         # quarantined until actual fill evidence resolves them.
-        if self.broker == "crosstrade" and getattr(result, "status", "") == "Rejected":
+        # #2177 (Sol r5): an exclusive-path unclassified reject KEEPS the entry
+        # gate held; its containment releases it only on "entry rejected".
+        if (
+            self.broker == "crosstrade"
+            and getattr(result, "status", "") == "Rejected"
+            and not _unclassified_bracket_reject
+        ):
             self._clear_orphan_state(strategy)
 
         # Check for rejection
@@ -8467,6 +8574,38 @@ class StrategyExecutor:
                 )
                 self._sl_reject_tasks.add(_task)
                 _task.add_done_callback(self._sl_reject_tasks.discard)
+            # #2177: only the exclusive-owner case reaches here as Rejected (see
+            # the routing above); its containment is armed in the finally below.
+            if _unclassified_bracket_reject:
+                _st = sent_time
+                try:
+                    _reject_since = (
+                        _st.astimezone(timezone.utc).replace(tzinfo=None)
+                        if _st.tzinfo is not None else _st
+                    )
+                except Exception:  # noqa: BLE001 — tz edge must not skip containment
+                    _reject_since = datetime.utcnow() - timedelta(seconds=30)
+                # Sol r5: the entry gate stays HELD for the whole containment
+                # window (bounded technical-fault entry pause), so no newer
+                # entry can fill on the account while the old reject is still
+                # being attributed. The pre-send claim normally holds it.
+                if getattr(strategy, "orphan_quarantined_at", None) is None:
+                    try:
+                        self._quarantine_unconfirmed_entry(strategy, instrument, 0)
+                    except Exception as _q_exc:  # noqa: BLE001 — dispatch-seq guard still applies
+                        log.critical(
+                            "sl_reject_unclassified_gate_hold_failed: strategy_id=%d error_type=%s",
+                            strategy.id, type(_q_exc).__name__,
+                        )
+                _reject_gate = (
+                    StrategyExecutor._orphan_gate_generation(strategy),
+                    getattr(strategy, "orphan_quarantined_at", None),
+                )
+                log.warning(
+                    "sl_reject_unclassified_entry_pause: strategy_id=%d instrument=%s "
+                    "window_s=%.1f — entry gate held until containment concludes (issue #2177)",
+                    strategy.id, instrument, _SL_OVERLAP_FILL_WAIT_S,
+                )
             rejected_order_db_id = None
             try:
                 # v5.2.3 / issue #320: pass the entry_timing_mode the order was
@@ -8483,6 +8622,16 @@ class StrategyExecutor:
             except Exception as e:
                 log.error("record_order_failed: strategy_id=%d error=%s", strategy.id, str(e))
             finally:
+                # Armed first, so a ledger failure below cannot skip containment.
+                if _unclassified_bracket_reject:
+                    _task = asyncio.create_task(
+                        self._contain_unclassified_sync_reject(
+                            strategy, instrument, action, _reject_since, _reject_error,
+                            dispatch_seq=_dispatch_seq, gate_snapshot=_reject_gate,
+                        )
+                    )
+                    self._sl_reject_tasks.add(_task)
+                    _task.add_done_callback(self._sl_reject_tasks.discard)
                 if execution_ledger is not None and shadow_intent is not None:
                     execution_ledger.resolve_live_order(shadow_intent, rejected_order_db_id)
             return
@@ -9003,8 +9152,16 @@ class StrategyExecutor:
 
     async def _sl_reject_emergency_flatten(
         self, strategy: LiveStrategy, instrument: str, error_msg: str,
+        *, allow_unconfirmed_entry_quarantine: bool = False,
     ) -> None:
         """Issue #658: emergency flatten after a stop-through-market SL rejection.
+
+        #2177 (Sol r6): a caller that still HOLDS this send's unconfirmed-entry
+        quarantine (the unclassified-reject containment) passes
+        ``allow_unconfirmed_entry_quarantine=True`` so the close-intent claim
+        transfers that gate into the close (CAS on the held quarantine stamp),
+        exactly as the #1854 overlap flatten does. The gate is never dropped
+        first, so no entry can slip in before the close.
 
         Runs in its own asyncio task via ensure_future — never blocks the caller.
         The entry leg filled but the SL stop was rejected (stop landed on the wrong
@@ -9027,7 +9184,12 @@ class StrategyExecutor:
                 "sl_reject_flatten_triggered: strategy_id=%d instrument=%s error=%s",
                 strategy.id, instrument, error_msg,
             )
-            ok = await self._flatten_with_verify(strategy, instrument)
+            if allow_unconfirmed_entry_quarantine:
+                ok = await self._flatten_with_verify(
+                    strategy, instrument, allow_unconfirmed_entry_quarantine=True,
+                )
+            else:
+                ok = await self._flatten_with_verify(strategy, instrument)
             # Re-stamp: the live_positions row may only have been created while
             # the flatten ran (first-writer-wins keeps the earliest stamp; this
             # catches the late-row race on the sync-reject path).
@@ -9109,6 +9271,229 @@ class StrategyExecutor:
                 "sl_reject_flatten_notify_failed: strategy_id=%d instrument=%s error=%s",
                 strategy.id, instrument, str(e),
             )
+
+    @staticmethod
+    def _next_entry_dispatch_seq(executor: Any, strategy: Any) -> int:
+        """#2177 (Sol r5): bump and return the seat's CrossTrade entry-dispatch
+        counter. Executor-level, keyed by seat id; reached through the class so
+        lightweight harnesses need no extra attributes."""
+        seqs = vars(executor).setdefault("_entry_dispatch_seq", {})
+        key = int(strategy.id)
+        seqs[key] = int(seqs.get(key, 0)) + 1
+        return seqs[key]
+
+    @staticmethod
+    def _entry_dispatch_seq_for(executor: Any, strategy: Any) -> Optional[int]:
+        return vars(executor).get("_entry_dispatch_seq", {}).get(int(strategy.id))
+
+    async def _release_after_unclassified_reject(
+        self, strategy: LiveStrategy, dispatch_seq: Optional[int],
+        gate_snapshot: Optional[tuple],
+    ) -> bool:
+        """#2177 (Sol r5): release the entry gate held through an exclusive
+        unclassified-reject containment, once it concluded "entry rejected".
+
+        Same discipline as the #2113/#2134 native-rejection release: under the
+        seat's gate lock, refused on any gate disturbance since the rejection
+        (generation bump, requarantine, suppression, nonzero position) or any
+        newer dispatch, cleared through ``_clear_orphan_state_offloaded``, and
+        an attempted-but-unconfirmed clear is reconciled before the lock drops.
+        """
+        if not gate_snapshot or gate_snapshot[1] is None:
+            return False
+        gate_generation, quarantined_before = gate_snapshot
+        lock = StrategyExecutor._orphan_gate_lock_for(self, strategy)
+        async with lock:
+            if (
+                dispatch_seq is None
+                or StrategyExecutor._entry_dispatch_seq_for(self, strategy) != dispatch_seq
+                or self._orphan_gate_disturbed(strategy, gate_generation, quarantined_before) is not None
+            ):
+                return False
+            ctx: dict = {"clear_attempted": False}
+            released = False
+            try:
+                cleared = await self._clear_orphan_state_offloaded(
+                    strategy, gate_generation=gate_generation,
+                    quarantined_before=quarantined_before, ctx=ctx,
+                )
+                released = (
+                    cleared is True
+                    and getattr(strategy, "orphan_quarantined_at", None) is None
+                    and self._orphan_gate_disturbed(strategy, gate_generation, quarantined_before) is None
+                )
+                return released
+            finally:
+                if not released and ctx.get("clear_attempted"):
+                    await StrategyExecutor._reconcile_unreleased_exit(
+                        self, strategy, gate_generation, quarantined_before,
+                    )
+
+    def _seat_flat_at_dispatch(self, strategy: LiveStrategy) -> Optional[bool]:
+        """#2177: was the seat provably flat when this entry was sent?
+
+        Snapshot of the runtime position (the in-memory mirror of the seat's
+        open live_positions row) and the in-flight entry ledger (pending orders
+        for the seat). True only when both are empty; False when either is not;
+        None when the state cannot be read. Used by _sl_reject_exclusive_owner.
+        """
+        try:
+            if int(getattr(strategy, "current_position", 0) or 0) != 0:
+                return False
+            sid = getattr(strategy, "id", None)
+            for pending in list(getattr(self, "_pending_orders", None) or []):
+                owner = pending.get("strategy") if isinstance(pending, dict) else None
+                if owner is strategy or (sid is not None and getattr(owner, "id", None) == sid):
+                    return False
+            return True
+        except Exception:  # noqa: BLE001 — unknown is not flat
+            return None
+
+    async def _contain_unclassified_sync_reject(
+        self,
+        strategy: LiveStrategy,
+        instrument: str,
+        action: str,
+        since_ts: datetime,
+        error_msg: str,
+        *,
+        dispatch_seq: Optional[int] = None,
+        gate_snapshot: Optional[tuple] = None,
+    ) -> None:
+        """#2177 (Sol r1-r5): containment for an unclassified synchronous
+        rejection of a bracketed CrossTrade entry on an EXCLUSIVE seat.
+
+        Sol r5: the seat's entry gate is HELD for the whole window (the caller
+        keeps the pre-send quarantine instead of releasing it), so no newer
+        entry can fill here meanwhile. It is released only when this task
+        concludes "entry rejected" (no fill, broker flat), through the #2134
+        gate-locked, generation-checked clear. Every other outcome keeps it
+        held for the operator. As a second guard, any close is refused (page
+        only) once a newer CrossTrade dispatch exists for the seat
+        (``dispatch_seq`` vs ``_entry_dispatch_seq``).
+
+        Reached only when ``_sl_reject_exclusive_owner`` held at the rejection:
+        no sibling seat shares the account+instrument and the seat was flat at
+        send. Exclusivity is the attribution, so any position that appears on
+        the account+instrument is this send's entry with a rejected stop:
+
+        - a forward entry fill in ``nt_executions`` (account/root/side) within
+          the window → #658 emergency flatten (``sl_reject_flatten``);
+        - otherwise one strict CT positions read: a matching position → #658
+          flatten; flat → the entry itself was rejected, nothing to do; a read
+          error → #658 flatten anyway (a close on an exclusive, flat-before
+          account cannot hit anything else; the flatten verifies and pages
+          naked if it cannot prove flat).
+
+        A sibling seat may join the account during the window; the cross-close
+        guard is re-checked immediately before any close, and if it now fires
+        the seat is paged with no close (the routing to pending reconciliation
+        only applies at the rejection instant).
+        """
+        account = getattr(strategy, "broker_account_name", "") or ""
+        base_symbol = instrument  # #2177 r4: the dispatched (translated) instrument, not the base
+        log.error(
+            "sl_reject_unclassified_sync: strategy_id=%d instrument=%s error=%s "
+            "— exclusive seat; watching for a filled entry (issue #2177)",
+            strategy.id, instrument, error_msg,
+        )
+
+        async def _close(why: str) -> None:
+            current_seq = StrategyExecutor._entry_dispatch_seq_for(self, strategy)
+            if dispatch_seq is None or current_seq != dispatch_seq:
+                log.critical(
+                    "sl_reject_unclassified_newer_dispatch: strategy_id=%d instrument=%s why=%s "
+                    "reject_seq=%s current_seq=%s — no close sent (issue #2177)",
+                    strategy.id, instrument, why, dispatch_seq, current_seq,
+                )
+                await self._notify_naked_bracket(
+                    strategy, instrument,
+                    f"Bracketed entry rejected ({error_msg}); {why}, but a newer entry was "
+                    "dispatched on the seat, so the exposure cannot be attributed",
+                    False,
+                    "NOT SENT — verify broker exposure and entry identity manually",
+                    force_safety_page=True,
+                )
+                return
+            if self._flatten_cross_close_risk(account, instrument):
+                log.critical(
+                    "sl_reject_unclassified_sibling_appeared: strategy_id=%d instrument=%s why=%s "
+                    "— no close sent (issue #2177)",
+                    strategy.id, instrument, why,
+                )
+                await self._notify_naked_bracket(
+                    strategy, instrument,
+                    f"Bracketed entry rejected ({error_msg}); {why}, but a sibling seat now "
+                    "shares the account+instrument",
+                    False,
+                    "NOT SENT — verify broker exposure and entry identity manually",
+                    force_safety_page=True,
+                )
+                return
+            log.critical(
+                "sl_reject_unclassified_entry_filled: strategy_id=%d instrument=%s why=%s "
+                "— emergency flatten (issue #2177)",
+                strategy.id, instrument, why,
+            )
+            # Sol r6: hand the HELD entry gate to the close (transfer, never a
+            # drop-then-close); the r5 newer-dispatch guard above already ran.
+            await self._sl_reject_emergency_flatten(
+                strategy, instrument, error_msg, allow_unconfirmed_entry_quarantine=True,
+            )
+
+        try:
+            deadline = _time_mod.monotonic() + _SL_OVERLAP_FILL_WAIT_S
+            while True:
+                price = await asyncio.to_thread(
+                    self._lookup_broker_fill_price_since_root,
+                    account, base_symbol, action, since_ts,
+                )
+                if price and price > 0:
+                    await _close(f"entry fill at {price:.4f} on the exclusive account")
+                    return
+                if _time_mod.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(_SL_OVERLAP_POLL_INTERVAL_S)
+            try:
+                ct_positions = await self.ct_trader.get_positions(
+                    account, raise_on_degraded=True,
+                )
+            except Exception as e:  # noqa: BLE001
+                await _close(f"CT positions unavailable ({type(e).__name__})")
+                return
+            if any(
+                _ct_position_matches_symbol(p, base_symbol)
+                for p in ct_positions
+                if getattr(p, "net_pos", 0) != 0
+            ):
+                await _close("broker position on the exclusive account")
+                return
+            log.warning(
+                "sl_reject_unclassified_entry_not_filled: strategy_id=%d instrument=%s "
+                "— no fill and no broker position; entry rejection (issue #2177)",
+                strategy.id, instrument,
+            )
+            released = await self._release_after_unclassified_reject(
+                strategy, dispatch_seq, gate_snapshot,
+            )
+            log.warning(
+                "sl_reject_unclassified_entry_pause_%s: strategy_id=%d instrument=%s (issue #2177)",
+                "released" if released else "held", strategy.id, instrument,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 — background task must fail toward containment
+            log.critical(
+                "sl_reject_unclassified_containment_error: strategy_id=%d instrument=%s error_type=%s",
+                strategy.id, instrument, type(e).__name__,
+            )
+            try:
+                await _close(f"containment error ({type(e).__name__})")
+            except Exception:  # noqa: BLE001
+                log.critical(
+                    "sl_reject_unclassified_escalation_failed: strategy_id=%d instrument=%s",
+                    strategy.id, instrument,
+                )
 
     async def _notify_sl_reject_flatten(
         self,

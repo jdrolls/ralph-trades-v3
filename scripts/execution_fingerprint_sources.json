@@ -77,7 +77,7 @@
       "engine/src/live/copy_episode.py": "sha256:320517b346551e14281834d2cacaa5b9741f540d5056c8b2ed74ee1135e7e00c",
       "engine/src/live/execution_contract.py": "sha256:334cc1cf587f91e98bd86d4f4e4a1cabd556798888ee16f9b83eab0017308d37",
       "engine/src/live/execution_ledger.py": "sha256:b0f9a15bc588289a5bc660d336119d0a9b73c2c918d99629416716c677095528",
-      "engine/src/live/executor.py": "sha256:f5a982f0026630712005bff5e7adabb60c354e639a2c58f4df50f9eb03e505a5",
+      "engine/src/live/executor.py": "sha256:fff149da35ff8ccbbafaaf07cdae4150289268efa263e8008198fc61cdfd4fa2",
       "engine/src/live/feature_router.py": "sha256:dbd9af58eeb1518e095ca5ecd5429e3b0230b0ee1c155539efb26dfeb4dd9885",
       "engine/src/live/risk.py": "sha256:94442d03fb5e77ac5d9432f4aafac02a85959802b6e8af28731d349a9fa8b1d5",
       "engine/src/live/session.py": "sha256:6378e9ad48ed28e0f10236c7c4761ddc8d7b109b62a0e5b8f4174c2fe5b0c6b6",
@@ -519,7 +519,7 @@
   ],
   "components": {
     "executor_order_translation": {
-      "recorded_version": "cross_trade_executor/v4.4",
+      "recorded_version": "cross_trade_executor/v4.5",
       "sources": [
         {
           "path": "engine/src/live/executor.py",
@@ -539,7 +539,42 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._send_order_now",
-          "sha256": "sha256:e59c204ccb219684dde63eb6b26635b883d8314e3f81aeff0ef6ff878383beb7"
+          "sha256": "sha256:b713316584101cac12543e4bd57fa5796b5eb78c5cc184696269dd5824947f42"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_sl_overlap_strips_bracket",
+          "sha256": "sha256:de88435c6d3880c23507f45ca742e9584cdbc4fc6c2183e2e7feaba651f971e0"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_sl_reject_exclusive_owner",
+          "sha256": "sha256:194a272e800dd10d7dd9ada23374a91caecaca811997bfc0ec3eca8e4267b1ef"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._seat_flat_at_dispatch",
+          "sha256": "sha256:38a1eb444044ef28f9b87d466e11c2d7fd90dba25fe5f3653814b2d254a943a1"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._contain_unclassified_sync_reject",
+          "sha256": "sha256:8cd960d94b21341e9f37c2a5fde76337cd005494beef00748c3deaaf024f164a"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._next_entry_dispatch_seq",
+          "sha256": "sha256:d287213763c88228e0e54ce62445b39acb82257ef105c2bb5415120b74caa43f"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._entry_dispatch_seq_for",
+          "sha256": "sha256:26473183ed5ea88c4fa2fac6657bbf80e4584e17157303f2ea69e95d74083289"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._release_after_unclassified_reject",
+          "sha256": "sha256:c26fce6329e8299070dc09cd1b3ef22c5833750a5976c149bc4c43ed7fc9ebd7"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -1454,7 +1489,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._sl_reject_emergency_flatten",
-          "sha256": "sha256:cadc603452eefbc5f5f9b54ee0ed09dfdd3eac3361c4d92b7174e9cfcf9d9bec"
+          "sha256": "sha256:e67b617fc1a5ea1e975dce1c3ba3f0473bdc1e19d3425c2fea04d46da3e3174d"
         },
         {
           "path": "engine/src/live/executor.py",
