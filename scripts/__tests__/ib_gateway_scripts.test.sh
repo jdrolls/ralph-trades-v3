@@ -152,7 +152,7 @@ export IPT_STATE_DIR="$SCRATCH/fw"; mkdir -p "$IPT_STATE_DIR"
 fw() { IBG_IPTABLES="$SCRATCH/ipt4" IBG_IP6TABLES="$SCRATCH/ipt6" fakeroot_fw "$@"; }
 # firewall.sh escalates with `sudo -n` when not root; run it with a sudo shim on PATH.
 mkdir -p "$SCRATCH/bin"; printf '#!/bin/bash\n[[ "$1" == -n ]] && shift\nexec "$@"\n' > "$SCRATCH/bin/sudo"; chmod +x "$SCRATCH/bin/sudo"
-fakeroot_fw() { PATH="$SCRATCH/bin:$PATH" bash "$IBG/firewall.sh" "$@"; }
+fakeroot_fw() { PATH="$SCRATCH/bin:$PATH" IBG_FIREWALL_LOCK="$SCRATCH/fw.lock" bash "$IBG/firewall.sh" "$@"; }
 set_input() { python3 - "$IPT_STATE_DIR/$1.json" "${@:2}" <<'EOF'
 import json, sys
 st = json.load(open(sys.argv[1])); st["rules"]["INPUT"] = sys.argv[2:]; json.dump(st, open(sys.argv[1], "w"))
@@ -205,6 +205,10 @@ IPT_FAIL_N=1 fw > /dev/null 2>&1; rc=$?
 check "replacement-create failure keeps existing protection" '[[ $rc -ne 0 ]] && "$SCRATCH/ipt4" -S INPUT | grep -qx -- "-A INPUT $NEWJUMP" && [[ "$("$SCRATCH/ipt4" -S RALPH-IBG-NEW | tail -1)" == "-A RALPH-IBG-NEW -j DROP" ]]'
 fw > /dev/null 2>&1; fw --check > /dev/null 2>&1; rc=$?
 check "...and the next run recovers" '[[ $rc -eq 0 ]] && ! "$SCRATCH/ipt4" -S RALPH-IBG-NEW >/dev/null 2>&1'
+exec 8>>"$SCRATCH/fw.lock"; flock 8
+IBG_FW_LOCK_TEST=1 timeout 5 bash -c 'PATH="'"$SCRATCH/bin"':$PATH" IBG_FIREWALL_LOCK="'"$SCRATCH/fw.lock"'" IBG_IPTABLES="'"$SCRATCH/ipt4"'" IBG_IP6TABLES="'"$SCRATCH/ipt6"'" bash "'"$IBG/firewall.sh"'"' > /dev/null 2>&1; rc=$?
+exec 8>&-
+check "apply waits on a held lock instead of racing" '[[ $rc -eq 124 ]]'
 # Incomplete NEW still referenced by INPUT: torn down, then rebuilt complete.
 set_state v4 "{\"order\":[\"INPUT\"],\"rules\":{\"INPUT\":[\"$NEWJUMP\"],\"RALPH-IBG-NEW\":[\"-i lo -j RETURN\"]}}"
 fw > /dev/null 2>&1; fw --check > /dev/null 2>&1; rc=$?

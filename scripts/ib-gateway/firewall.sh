@@ -146,6 +146,17 @@ apply_family() {
     return 0
 }
 
+# Serialize whole applies: `iptables -w` only locks single commands, and two
+# overlapping rebuilds would each retire the other's replacement chain.
+if [[ "$CHECK_ONLY" -eq 0 ]]; then
+    LOCK="${IBG_FIREWALL_LOCK:-/run/lock/ralph-ib-gateway-firewall.lock}"
+    # Root (boot unit) and ubuntu (manual runs) share the lock: create it
+    # world-readable and lock a READ-only fd, so either can open it later.
+    [[ -e "$LOCK" ]] || (umask 022 && : >> "$LOCK") 2>/dev/null || true
+    exec 9<"$LOCK" || { echo "✗ cannot open lock $LOCK" >&2; exit 2; }
+    flock -w 60 9 || { echo "✗ another firewall apply holds $LOCK" >&2; exit 2; }
+fi
+
 rc=0
 for IPT in "$IPT4" "$IPT6"; do
     if ! ipt -S INPUT > /dev/null 2>&1; then
