@@ -51,8 +51,17 @@ def _boom():  # a fetcher that must never be invoked when the cheap gates fail
     raise AssertionError("raw_signal_fetcher must not be called when cheap gates fail")
 
 
-def _call(cat, expl, trades, fetcher):
-    return pma.reclassify_nearopen_datasource_phantom(cat, expl, trades, STRAT_RTH, DATE, BASE_TF, fetcher)
+# #2180: live's own signal bar comes from its live_signal_decisions receipt (candidate_time =
+# the executor's emitted _bar_time). Default: the in-session 13:25 bucket (entry probe 13:31).
+_LIVE_1325 = [{"candidate_time": pd.Timestamp("2026-07-21 13:25:00"), "action": "Buy"}]
+_DEFAULT = object()
+
+
+def _call(cat, expl, trades, fetcher, receipts=_DEFAULT, mtf=False):
+    receipts = _LIVE_1325 if receipts is _DEFAULT else receipts
+    return pma.reclassify_nearopen_datasource_phantom(
+        cat, expl, trades, STRAT_RTH, DATE, BASE_TF, fetcher,
+        live_signal_receipts=receipts, multi_timeframe=mtf)
 
 
 def test_nearopen_with_nearby_raw_reclassified():
@@ -135,3 +144,53 @@ def test_non_phantom_category_untouched():
 def test_empty_live_trades_untouched():
     cat, expl = _call("F_BUG_PHANTOM_TRADES", "note", [], _boom)
     assert cat == "F_BUG_PHANTOM_TRADES" and expl == "note"
+
+
+# ---------------------------------------------------------------------------
+# #2180 (Sol r2): live's OWN signal bar must be entryable; unknown → fail loud.
+# ---------------------------------------------------------------------------
+
+
+def test_sol_live_entered_masked_pre_session_bar_stays_fbug():
+    """Live entered ON the pre-session 13:20 bar (the catch-up came back): a nearby raw 13:20
+    signal must not excuse it."""
+    from src.live.session import get_session_config
+
+    assert not pma._signal_is_live_entryable(pd.Timestamp("2026-07-21 13:20"), get_session_config(), "5m")
+    cat, expl = _call("F_BUG_PHANTOM_TRADES", "phantom", [_trade("2026-07-21 13:30:21")],
+                      _raw("2026-07-21 13:20:00"),
+                      receipts=[{"candidate_time": pd.Timestamp("2026-07-21 13:20:00"), "action": "Buy"}])
+    assert cat == "F_BUG_PHANTOM_TRADES" and expl == "phantom"
+
+
+def test_no_receipt_stays_fbug():
+    for receipts in (None, []):
+        cat, _ = _call("F_BUG_PHANTOM_TRADES", "x", [_trade("2026-07-21 13:30:21")], _boom, receipts=receipts)
+        assert cat == "F_BUG_PHANTOM_TRADES"
+
+
+def test_unknown_multi_timeframe_stays_fbug():
+    cat, _ = _call("F_BUG_PHANTOM_TRADES", "x", [_trade("2026-07-21 13:30:21")], _boom, mtf=None)
+    assert cat == "F_BUG_PHANTOM_TRADES"
+
+
+def test_receipt_after_fill_or_too_old_is_not_live_evidence():
+    late = [{"candidate_time": pd.Timestamp("2026-07-21 13:31:00"), "action": "Buy"}]
+    old = [{"candidate_time": pd.Timestamp("2026-07-21 12:40:00"), "action": "Buy"}]
+    for receipts in (late, old):
+        cat, _ = _call("F_BUG_PHANTOM_TRADES", "x", [_trade("2026-07-21 13:30:21")], _boom, receipts=receipts)
+        assert cat == "F_BUG_PHANTOM_TRADES"
+
+
+def test_latest_matching_receipt_is_the_live_signal_bar():
+    """The latest same-action receipt at/before the fill wins: an older masked receipt does not
+    taint an in-session one, and an opposite-action in-session receipt is not evidence."""
+    trade = dict(_trade("2026-07-21 13:30:21"), action="Buy")
+    mixed = [{"candidate_time": pd.Timestamp("2026-07-21 13:20:00"), "action": "Buy"},
+             {"candidate_time": pd.Timestamp("2026-07-21 13:25:00"), "action": "Buy"}]
+    cat, _ = _call("F_BUG_PHANTOM_TRADES", "x", [trade], _raw("2026-07-21 13:20:00"), receipts=mixed)
+    assert cat == "B_DATA_SOURCE"
+    wrong_side = [{"candidate_time": pd.Timestamp("2026-07-21 13:20:00"), "action": "Buy"},
+                  {"candidate_time": pd.Timestamp("2026-07-21 13:25:00"), "action": "Sell"}]
+    cat, _ = _call("F_BUG_PHANTOM_TRADES", "x", [trade], _boom, receipts=wrong_side)
+    assert cat == "F_BUG_PHANTOM_TRADES"

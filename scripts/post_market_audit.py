@@ -8974,8 +8974,20 @@ def _raw_actionable_signal_index(strategy_type_id, instrument_id, params, target
         return None
 
 
+def _strategy_is_multi_timeframe(strategy_type_id):
+    """True/False like generate_signals_for_strategy's ``is_mtf``; None when unresolvable."""
+    try:
+        from src.strategies import get_strategy
+
+        strategy = get_strategy(strategy_type_id)
+    except Exception:  # noqa: BLE001 — unknown → callers fail loud
+        return None
+    return bool(hasattr(strategy, "required_timeframes") and len(strategy.required_timeframes) > 1)
+
+
 def reclassify_nearopen_datasource_phantom(
-    cat, explanation, live_trades, strategy_tuple, target_date, base_tf, raw_signal_fetcher
+    cat, explanation, live_trades, strategy_tuple, target_date, base_tf, raw_signal_fetcher,
+    *, live_signal_receipts=None, multi_timeframe=None,
 ):
     """#1170: reclassify a near-open F_BUG_PHANTOM_TRADES to B_DATA_SOURCE when the backtest's
     RAW (pre-session-filter) signals carried an actionable entry within ±1 base_tf bucket of the
@@ -8999,6 +9011,21 @@ def reclassify_nearopen_datasource_phantom(
     bucket of its signal bar. Any unmet gate keeps F_BUG. `raw_signal_fetcher` is a 0-arg
     callable returning a DatetimeIndex (or None → keep F_BUG); it is invoked ONLY after the cheap
     gates (a)-(d) pass, so the signal recompute is paid only for genuine near-open candidates.
+
+    #2180 (Sol r2) — (f) LIVE's own signal bar must be entryable. The phase-shift premise is
+    that live entered its OWN in-session bucket (13:25 5m, entry probe 13:31) while the audit's
+    raw signal sits one bucket earlier and pre-open. Since #2180 the executor refuses a signal
+    whose backtest entry bar is outside the session; a live entry on such a bar (13:20, the
+    session-open catch-up coming back) is an executor bug and a nearby raw signal must NOT
+    excuse it. Live's signal bar is read from POSITIVE evidence — the executor's
+    ``live_signal_decisions`` receipt (``candidate_time`` = the emitted ``_bar_time``): the
+    latest receipt at/before the fill, same action when the trade carries one, no older than
+    the executor's 30-min lookback ceiling + 2 buckets. It must pass the shared
+    ``_signal_is_live_entryable`` predicate (``multi_timeframe`` selects the scan offset).
+    Inference from the fill time cannot tell the two apart (a 13:30:21 fill infers 13:25 either
+    way), so NO receipt, an unknown ``multi_timeframe``, or a non-entryable live bar keeps
+    F_BUG (fail loud). The RAW audit signal is still allowed to be non-entryable — that is the
+    phase shift.
     """
     if cat != "F_BUG_PHANTOM_TRADES" or not live_trades:
         return cat, explanation
@@ -9018,6 +9045,34 @@ def reclassify_nearopen_datasource_phantom(
     entries_ts = [_ts_naive(lt["opened_at"]) for lt in live_trades]
     if not all(session_start_dt <= ts < boundary_end for ts in entries_ts):
         return cat, explanation  # not a first-bucket near-open phantom
+
+    # (f) #2180: live's own signal bar (from its decision receipt) must be entryable.
+    if multi_timeframe is None or not live_signal_receipts:
+        return cat, explanation  # live signal bar unprovable → keep F_BUG (fail loud)
+    max_receipt_age = pd.Timedelta(minutes=30) + 2 * bucket
+
+    def _live_signal_bar(trade, entry_ts):
+        action = trade.get("action")
+        best = None
+        for receipt in live_signal_receipts:
+            if action and receipt.get("action") and receipt.get("action") != action:
+                continue
+            ct = receipt.get("candidate_time")
+            if ct is None:
+                continue
+            ct = _ts_naive(ct)
+            if pd.isna(ct) or ct > entry_ts or entry_ts - ct > max_receipt_age:
+                continue
+            if best is None or ct > best:
+                best = ct
+        return best
+
+    for trade, entry_ts in zip(live_trades, entries_ts):
+        live_bar = _live_signal_bar(trade, entry_ts)
+        if live_bar is None or not _signal_is_live_entryable(
+            live_bar, session, base_tf, multi_timeframe=bool(multi_timeframe)
+        ):
+            return cat, explanation  # live entered a non-entryable (or unknown) bar → F_BUG
 
     raw_idx = raw_signal_fetcher()
     if raw_idx is None or len(raw_idx) == 0:
@@ -11874,6 +11929,8 @@ def main() -> int:
                 cat, explanation, live_trades, s, target_date,
                 params.get("base_timeframe", "1m"),
                 lambda: _raw_actionable_signal_index(stype, instr, params, target_date),
+                live_signal_receipts=candidate_decisions_by_strategy.get(sid),
+                multi_timeframe=_strategy_is_multi_timeframe(stype),
             )
 
         # A timeout-originated candidate is material even when the broker was
