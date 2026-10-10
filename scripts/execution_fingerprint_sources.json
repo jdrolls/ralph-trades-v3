@@ -77,7 +77,7 @@
       "engine/src/live/copy_episode.py": "sha256:320517b346551e14281834d2cacaa5b9741f540d5056c8b2ed74ee1135e7e00c",
       "engine/src/live/execution_contract.py": "sha256:7c555e8c8ce099106b59d248d2122f033020a5c333fea04c7e26f7b1fc991895",
       "engine/src/live/execution_ledger.py": "sha256:b0f9a15bc588289a5bc660d336119d0a9b73c2c918d99629416716c677095528",
-      "engine/src/live/executor.py": "sha256:1f97e62f4908240f7e4969815fd7d1d7a99dba3ba8d6d56cb23f8d9cf2213dd8",
+      "engine/src/live/executor.py": "sha256:328481f433d293aa539b9df576bed8f6683d8b1ef1fd77e2665a87b4e94156dd",
       "engine/src/live/feature_router.py": "sha256:dbd9af58eeb1518e095ca5ecd5429e3b0230b0ee1c155539efb26dfeb4dd9885",
       "engine/src/live/risk.py": "sha256:94442d03fb5e77ac5d9432f4aafac02a85959802b6e8af28731d349a9fa8b1d5",
       "engine/src/live/session.py": "sha256:8bb2c6e4c7f9ab377e8d3141841f7581c11b5a8e7df7c5a145d14a36a791bc21",
@@ -3419,12 +3419,12 @@
       ]
     },
     "strategy_signal_adapter": {
-      "recorded_version": "strategy_signal_adapter/v2",
+      "recorded_version": "strategy_signal_adapter/v3",
       "sources": [
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor.generate_signal",
-          "sha256": "sha256:7b9c1aab99a11e698a51eaf7d2a63652e9cc586aea8e5b758f19c99c9cec9a0d"
+          "sha256": "sha256:28e8f62ee0dc77efdd7401be02d63a278e94475770687c087f177aed776ec733"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -3620,6 +3620,16 @@
           "path": "engine/src/live/executor.py",
           "symbol": "_signal_scan_bar_after_exit",
           "sha256": "sha256:caf8aeed7b5a728ecebfe3582d542121ffd4a11f941003967bce385c4ecd0853"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_signal_entry_in_session",
+          "sha256": "sha256:9afcaff0acf57baacefd67cdf22c672bcbeeb4f7db0eb010e05685ece33fecff"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_SESSION_MASK_ENTRY_OFFSET_SECS",
+          "sha256": "sha256:e147f5e0c81e765bbcd22d8e54ec2c5dd4e2e83ff9ed2021df3967345d00bbeb"
         },
         {
           "path": "engine/src/live/executor.py",

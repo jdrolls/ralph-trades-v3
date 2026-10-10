@@ -21,10 +21,6 @@ D4  RTH session flatten at 15:59 ET (flatten_minutes_before_close=1 before the s
 D5  entry_timing_mode='next_bar_open' dispatches after the NEXT 1m bar is final, so the
     fill lands one bar after the backtest's opens[i+1]. Dormant: no enabled seat uses
     this mode (prod query 2026-10-09).
-D6  Session-open catch-up. Before the window opens can_enter() is False so
-    generate_signal never runs and the watermark stays put; on the first in-session
-    tick the widened lookback (≤30 bars, ≤30 min) enters a signal formed BEFORE the
-    session. The backtest masks that signal (entry bar outside the session).
 D7  #750 marketable-limit A/B entry (``RALPH_CROSSTRADE_LIMIT_FORMAT_SEATS`` /
     ``RALPH_CROSSTRADE_ORDER_FORMAT=limit``): the webhook carries
     ``order_type=limit`` + ``limit_price`` (signal close ± buffer) where the
@@ -32,13 +28,14 @@ D7  #750 marketable-limit A/B entry (``RALPH_CROSSTRADE_LIMIT_FORMAT_SEATS`` /
     configured; see test_broker_adverse_1901.py for the detection proof.
 (D8, OCO over-fill observed as a net reversal, was fixed by #2186 and now runs as
 a normal parity test in test_broker_adverse_1901.py.)
+(D6, session-open catch-up of a pre-session signal, was fixed by #2180 and now runs as
+a normal parity test in test_session_open_catch_up_2180.py.)
 """
 from __future__ import annotations
 
 import pytest
 
-from tests.parity import harness as H
-from tests.parity.cases import DONCHIAN_5M, MR_1M, NY_EXT, Case, replay, week_bars
+from tests.parity.cases import MR_1M, NY_EXT, Case, replay, week_bars
 
 pytestmark = pytest.mark.divergence_open
 
@@ -71,23 +68,6 @@ async def test_D5_next_bar_open_fills_one_bar_late(monkeypatch):
     case = Case("D5", "mr", "NQ.v.0", MR_1M, week_bars(), warmup_bars=900, entry_timing_mode="next_bar_open",
                 session_start=NY_EXT[0], session_end=NY_EXT[1])
     _bt, _result, diffs = await replay(case, monkeypatch)
-    assert diffs == [], _fmt(diffs)
-
-
-@pytest.mark.asyncio
-async def test_D6_session_open_catch_up_of_pre_session_signal(monkeypatch):
-    df = H.synthetic_bars(
-        "2026-10-05 12:00", "2026-10-09 20:00", seed=11, start_price=20000.0, tick_size=0.25, vol_ticks=6,
-        regimes=[("2026-10-05 12:00", 0, 1.0), ("2026-10-06 14:00", 1.2, 1.0), ("2026-10-06 18:00", -1.2, 1.2),
-                 ("2026-10-07 15:00", 0, 0.8), ("2026-10-08 14:00", 1.0, 1.0), ("2026-10-09 14:00", -1.0, 1.0)],
-    )  # no flat pre-session tape
-    case = Case("D6", "donchian", "MNQ.v.0", DONCHIAN_5M, df, warmup_bars=900,
-                expected_contract_prefix="MNQ")  # RTH
-    _bt, result, diffs = await replay(case, monkeypatch)
-    open_entries = [t for t in result.trades if t.signal_bar is not None
-                    and t.entry_bar.tz_localize("UTC").tz_convert("America/New_York").strftime("%H:%M") == "09:30"
-                    and t.signal_bar < t.entry_bar - __import__("pandas").Timedelta(minutes=10)]
-    assert open_entries, "fixture must contain a pre-session signal caught up at the open"
     assert diffs == [], _fmt(diffs)
 
 

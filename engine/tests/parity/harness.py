@@ -145,7 +145,8 @@ def synthetic_bars(
         elif quiet:
             # Flat tape (e.g. the pre-session hour): no strategy can signal, so the
             # session-open catch-up divergence (#1901 D6) cannot leak into archetype
-            # fixtures. D6 has its own repro in test_divergences_open.py.
+            # fixtures. D6 (fixed by #2180) has its own regression test in
+            # test_session_open_catch_up_2180.py.
             o = h = l = c = close
         else:
             o = close
