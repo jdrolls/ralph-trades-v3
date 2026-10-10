@@ -246,6 +246,8 @@ These are routed, not fixed. "Active in faithful mode" means the control fires o
   - `firm_configs.FIRM_FLAT_BY_ET` declares, with sources and dates: apex 16:59, bulenox 16:59, tradeify 16:44, goat 16:54, lucid 16:44.
   - The remaining live-vs-backtest divergence is a few minutes before 16:59 for Tradeify, Goat and Lucid seats.
   - Firms without a declared value (mffu, blusky, tradeday, blueguardian) keep the legacy `session_end` flatten, logged once per seat.
+  - Fail closed: firms resolve from every non-terminal prop row (`LiveStrategy.prop_firms`, same predicate as `has_real_prop_account`, no `account_name` filter). A prop seat with no resolvable firm, a NULL firm, or an undeclared firm keeps the legacy flatten. Only a seat with no prop account at all holds to 16:59.
+  - FL-08 companion: while the next trading day is active, the deadline monitor pages (`daily_close_unverified`, deduped per forced-exit close) a held faithful seat whose durable ledger row proves it crossed the close, or whose ledger evidence stays unknown for 60 s (`_daily_close_unverified_hold`).
   - **Follow-up:** the selection backtest does not model per-firm closes; a firm-aware forced exit in `vectorized.session_close_mask` would remove F9.
 
 ### Non-discretionary observations

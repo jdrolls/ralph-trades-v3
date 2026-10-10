@@ -65,11 +65,16 @@ def _executor(faithful: bool, *, opened_at=None, early_close=None):
     return ex
 
 
-def _seat(start=time(9, 30), end=time(16, 0), position=1, firms=()):
+def _seat(start=time(9, 30), end=time(16, 0), position=1, firms=(), has_prop=None,
+          follower_firms=None):
     session = get_session_config(start, end, "Mon,Tue,Wed,Thu,Fri", instrument="NQ.v.0")
     return SimpleNamespace(
         id=7, session=session, current_position=position, last_signal_time=None,
-        instrument_id="NQ.v.0", live_instrument_id="NQ.v.0", follower_firms=list(firms),
+        instrument_id="NQ.v.0", live_instrument_id="NQ.v.0",
+        prop_firms=list(firms),
+        has_real_prop_account=bool(firms) if has_prop is None else has_prop,
+        follower_firms=list(firms if follower_firms is None else follower_firms),
+        broker_account_name="SimCT-Test",
     )
 
 
@@ -250,7 +255,7 @@ def test_unknown_firm_keeps_legacy_1559(monkeypatch, caplog):
     assert not _due(ex, seat, monkeypatch, _et(THU, 16, 30))
     _clock(monkeypatch, _et(THU, 16, 30))
     assert ex._post_session_sweep_due(seat)          # legacy sweep after session_end
-    assert caplog.text.count("faithful_exit_firm_close_undeclared") == 1  # logged once
+    assert caplog.text.count("faithful_exit_firm_close_unresolved") == 1  # logged once
 
 
 def test_holiday_early_close_beats_firm_close(monkeypatch):
@@ -396,3 +401,91 @@ def test_audit_truncates_at_the_live_flatten_minute(firms, expect_et):
     end_utc = mod.audit_data_end_utc(THU, x)
     want = datetime.combine(THU, time(*expect_et), tzinfo=ET).astimezone(timezone.utc).replace(tzinfo=None)
     assert end_utc == want
+
+
+# --- Sol round 2: fail-closed firm resolution, unverified-hold page -----------
+
+
+def test_firm_flatten_at_fails_closed_for_unresolved_prop_seat():
+    assert firm_flatten_at((), FIRM_FLAT_BY_ET, has_prop_account=True) is None
+    assert firm_flatten_at([None], FIRM_FLAT_BY_ET, has_prop_account=True) is None
+    assert firm_flatten_at(["tradeify", None], FIRM_FLAT_BY_ET, has_prop_account=True) is None
+    assert firm_flatten_at(["  "], FIRM_FLAT_BY_ET, has_prop_account=True) is None
+    assert firm_flatten_at((), FIRM_FLAT_BY_ET, has_prop_account=False) == time(16, 59)
+
+
+def test_sol_probe_funded_tradeify_null_account_name_flattens_at_1644(monkeypatch):
+    # A funded Tradeify row with NULL account_name: follower_firms (account_name
+    # filtered) is empty, but prop_firms (has_real_prop_account predicate) is not.
+    ex = _executor(True)
+    seat = _seat(firms=("tradeify",), has_prop=True, follower_firms=())
+    assert not _due(ex, seat, monkeypatch, _et(THU, 16, 43))
+    assert _due(ex, seat, monkeypatch, _et(THU, 16, 44))
+
+
+@pytest.mark.parametrize("firms", [(), (None,)])
+def test_unresolvable_firm_on_prop_seat_keeps_legacy_1559(monkeypatch, firms):
+    ex = _executor(True)
+    seat = _seat(firms=firms, has_prop=True)
+    assert _due(ex, seat, monkeypatch, _et(THU, 15, 59))
+    assert not _due(ex, seat, monkeypatch, _et(THU, 16, 30))
+
+
+def test_load_query_resolves_prop_firms_without_account_name_filter():
+    import inspect
+    import re
+
+    src = inspect.getsource(ex_mod.StrategyExecutor.load_strategies)
+    block = src[src.index("SELECT array_agg(DISTINCT pfa_firm.firm)"):src.index("AS prop_firms")]
+    assert "account_name" not in block
+    assert re.search(r"pfa_firm\.sim_account_id = sa\.id", block)
+    for status in ("'eval'", "'eval_passed'", "'pa_pending'", "'pa_active'", "'funded'", "'payout_received'"):
+        assert status in block
+    assert "prop_firms=list(" in src
+
+
+def _run_monitor_once(monkeypatch, ex):
+    pages = []
+
+    async def _notify(strategy, instrument, reason, alert_class=None, **_):
+        pages.append((strategy.id, alert_class, reason))
+        return True
+
+    async def _stop_sleep(_s):
+        ex.running = False
+
+    ex._notify_flatten_deadline_missed = _notify
+    ex._flatten_session_snapshot = lambda due: asyncio.sleep(0)
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _stop_sleep)
+    ex.running = True
+    asyncio.run(ex._session_flatten_deadline_monitor())
+    return pages
+
+
+def test_unknown_ledger_after_next_day_restart_pages_once(monkeypatch):
+    # Sol r2 probe: restart next day with a timed-out ledger read -> must page.
+    seat = _seat()
+    ex = _executor(True)                       # no ledger snapshot (SELECT timed out)
+    ex.strategies = [seat]
+    ex._flatten_pending = set()
+    _clock(monkeypatch, _et(FRI, 10, 0))
+    clock = [1000.0]
+    monkeypatch.setattr(ex_mod._time_mod, "monotonic", lambda: clock[0])
+    assert _run_monitor_once(monkeypatch, ex) == []                 # inside the grace
+    clock[0] += ex_mod._DAILY_CLOSE_UNVERIFIED_PAGE_SECONDS + 1
+    pages = _run_monitor_once(monkeypatch, ex)
+    assert [(sid, cls) for sid, cls, _ in pages] == [(seat.id, "daily_close_unverified")]
+    clock[0] += 120
+    assert _run_monitor_once(monkeypatch, ex) == []                 # deduped per close
+
+
+def test_proven_cross_pages_and_fresh_position_does_not(monkeypatch):
+    seat = _seat()
+    _clock(monkeypatch, _et(FRI, 10, 0))
+    ex = _executor(True, opened_at=_et(THU, 15, 0))                 # crossed Thu 16:59
+    ex.strategies = [seat]
+    pages = _run_monitor_once(monkeypatch, ex)
+    assert [(sid, cls) for sid, cls, _ in pages] == [(seat.id, "daily_close_unverified")]
+    ex2 = _executor(True, opened_at=_et(FRI, 9, 45))                # opened today
+    ex2.strategies = [seat]
+    assert _run_monitor_once(monkeypatch, ex2) == []
