@@ -53,7 +53,23 @@ def get_live_strategies(db):
         SELECT ls.id, ls.winner_id, w.strategy_type_id, w.instrument_id,
                w.parameters, sa.name as account, ls.contract_size,
                ls.session_start, ls.session_end, ls.daily_pnl, ls.total_pnl,
-               st.name as strategy_name
+               st.name as strategy_name,
+               -- #2178: same firm resolution as the executor's prop_firms /
+               -- has_real_prop_account (every non-terminal prop row, no
+               -- account_name filter; a NULL firm is kept as unresolvable).
+               COALESCE((
+                   SELECT array_agg(DISTINCT pfa.firm)
+                   FROM prop_farm_accounts pfa
+                   WHERE pfa.sim_account_id = sa.id
+                     AND pfa.status IN ('eval', 'eval_passed', 'pa_pending',
+                                        'pa_active', 'funded', 'payout_received')
+               ), ARRAY[]::text[]) AS prop_firms,
+               EXISTS (
+                   SELECT 1 FROM prop_farm_accounts pfa
+                   WHERE pfa.sim_account_id = sa.id
+                     AND pfa.status IN ('eval', 'eval_passed', 'pa_pending',
+                                        'pa_active', 'funded', 'payout_received')
+               ) AS has_real_prop_account
         FROM live_strategies ls
         JOIN winners w ON ls.winner_id = w.id
         JOIN sim_accounts sa ON ls.sim_account_id = sa.id
@@ -98,6 +114,21 @@ def get_live_orders(db, strategy_id: int, target_date: date):
     rows = result.fetchall()
     columns = result.keys()
     return [dict(zip(columns, row)) for row in rows]
+
+
+def audit_data_end_utc(target_date: date, exit_session) -> datetime:
+    """#2178: last 1m bar label fed to the audit backtest (naive UTC).
+
+    Bars stop AT the live forced-flatten minute (``forced_exit_flatten_time``),
+    not the session close one minute later, so the backtest's DATA_END exit
+    lands on the same bar as the live flatten (e.g. 16:44 for Tradeify).
+    """
+    import pytz
+    from src.live.session import forced_exit_flatten_time
+
+    eastern = pytz.timezone("America/New_York")
+    end_et = eastern.localize(datetime.combine(target_date, forced_exit_flatten_time(exit_session)))
+    return end_et.astimezone(pytz.utc).replace(tzinfo=None)
 
 
 def run_backtest_for_strategy(strategy_info: dict, target_date: date):
@@ -148,6 +179,24 @@ def run_backtest_for_strategy(strategy_info: dict, target_date: date):
     session_end_et = eastern.localize(datetime.combine(target_date, dtime(16, 0)))
     session_start_utc = session_start_et.astimezone(pytz.utc).replace(tzinfo=None)
     session_end_utc = session_end_et.astimezone(pytz.utc).replace(tzinfo=None)
+    # #2178: the window is ENTRY-ONLY in faithful mode; positions are held to the
+    # executor's forced-exit close (16:59 ET, or the seat's prop-firm flat-by
+    # deadline, or the legacy session_end for an undeclared firm), so the backtest
+    # needs bars through that close. Same helper and firm table the executor uses.
+    from src.config import get_settings
+    from src.core.firm_configs import FIRM_FLAT_BY_ET
+    from src.live.session import exit_session_for, get_session_config
+    exit_session = exit_session_for(
+        get_session_config(
+            strategy_info.get("session_start") or dtime(9, 30),
+            strategy_info.get("session_end") or dtime(16, 0),
+        ),
+        backtest_faithful=getattr(get_settings(), "ralph_live_backtest_faithful", False) is True,
+        firms=list(strategy_info.get("prop_firms") or []),
+        declared_flat_by_et=FIRM_FLAT_BY_ET,
+        has_prop_account=bool(strategy_info.get("has_real_prop_account")),
+    )
+    data_end_utc = audit_data_end_utc(target_date, exit_session)
 
     # For signal generation we need warmup data before the session
     # Use last 5 days for indicator warmup
@@ -165,13 +214,13 @@ def run_backtest_for_strategy(strategy_info: dict, target_date: date):
         data_filtered = {}
         for tf, df in data.items():
             ts_start = make_ts(data_start, df.index)
-            ts_end = make_ts(session_end_utc, df.index)
+            ts_end = make_ts(data_end_utc, df.index)
             mask = (df.index >= ts_start) & (df.index <= ts_end)
             data_filtered[tf] = df.loc[mask]
         df_1m_filtered = data_filtered.get("1m", pd.DataFrame())
     else:
         ts_start = make_ts(data_start, df_1m.index)
-        ts_end = make_ts(session_end_utc, df_1m.index)
+        ts_end = make_ts(data_end_utc, df_1m.index)
         mask = (df_1m.index >= ts_start) & (df_1m.index <= ts_end)
         df_1m_filtered = df_1m.loc[mask]
         data_filtered = df_1m_filtered

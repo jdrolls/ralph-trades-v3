@@ -55,7 +55,7 @@
     ],
     "files": {
       "engine/src/config.py": "sha256:eff9de34e19627fbbc0281bfff2ced683ccdd819445181d1058ebc7b64b742fb",
-      "engine/src/core/firm_configs.py": "sha256:3b3a2559eb663ca3d0d990f8bdd7adabf8e83e6747824a702c692db4134f60c6",
+      "engine/src/core/firm_configs.py": "sha256:23d1a5695b328ec8f09c2eaa3de99fbcef07271936cb8208ba71df75d44b8dcf",
       "engine/src/core/firm_news_calendar.py": "sha256:bf7d6b67a1293f3d1997cc62e5c30f1e07e622328f461d45550f94d3cf814c9c",
       "engine/src/crosstrade/__init__.py": "sha256:4f5ed7c7eeae92d4af60592d0bdec2c5847f9a3a229adf0117c7c59eede3680b",
       "engine/src/crosstrade/auth.py": "sha256:549401d750146b0427e2735f063e3f864dcc55cd2bcbe486ae4f1fe4d2b185b9",
@@ -77,10 +77,10 @@
       "engine/src/live/copy_episode.py": "sha256:320517b346551e14281834d2cacaa5b9741f540d5056c8b2ed74ee1135e7e00c",
       "engine/src/live/execution_contract.py": "sha256:7c555e8c8ce099106b59d248d2122f033020a5c333fea04c7e26f7b1fc991895",
       "engine/src/live/execution_ledger.py": "sha256:b0f9a15bc588289a5bc660d336119d0a9b73c2c918d99629416716c677095528",
-      "engine/src/live/executor.py": "sha256:f5abd9cd3a5e21a75af850554e457e89fd30f848462cb84e180bf8f4d04eb441",
+      "engine/src/live/executor.py": "sha256:0140b9c5ce457e104bff1da5e657f2a0b91f4819dce1408d7d40a18be085bb6c",
       "engine/src/live/feature_router.py": "sha256:dbd9af58eeb1518e095ca5ecd5429e3b0230b0ee1c155539efb26dfeb4dd9885",
       "engine/src/live/risk.py": "sha256:94442d03fb5e77ac5d9432f4aafac02a85959802b6e8af28731d349a9fa8b1d5",
-      "engine/src/live/session.py": "sha256:8bb2c6e4c7f9ab377e8d3141841f7581c11b5a8e7df7c5a145d14a36a791bc21",
+      "engine/src/live/session.py": "sha256:6378e9ad48ed28e0f10236c7c4761ddc8d7b109b62a0e5b8f4174c2fe5b0c6b6",
       "engine/src/live/signal_evidence.py": "sha256:646a6b16aba251362b4efe0891ea657ee089521955a1e6f6795f1e0c98556cfe",
       "engine/src/live/stale_tick_detector.py": "sha256:fe90cbd95785e2ae98b3739d14840caee414e923b6ec08e724b7bc0ba0c1714d",
       "engine/src/strategies/__init__.py": "sha256:ea2288a76567b2cbddee0bf6a8272d41ea84becec1636027fb6c559843bdeb8a",
@@ -133,6 +133,24 @@
         "file": "scripts/execution_verify.py",
         "status": "changed",
         "reason": "#2180: execution_verify audit counterfactual drops the #590 entry-session grace (180s->0) to match live's new pre-session refusal; verifier-only, cannot alter live orders/fills/brackets/sizing/timing"
+      },
+      {
+        "date": "2026-10-10",
+        "file": "engine/src/core/firm_configs.py",
+        "status": "changed",
+        "reason": "#2178: SEMANTIC change, versioned by bumps timing_session session_gate/v2 and executor_order_translation cross_trade_executor/v4.3. session.py and firm_configs.py add only NEW symbols (DailyCloseExitSession, exit_session_for, firm_flatten_at, forced_exit_flatten_time, previous_forced_exit_close, held_across_daily_close, BACKTEST_FLATTEN_AT_ET, GLOBEX_DAILY_*, FIRM_FLAT_BY_ET), all mapped; the backstop attributes only previously-hashed symbols, so this ack covers that attribution gap, not a non-semantic edit."
+      },
+      {
+        "date": "2026-10-10",
+        "file": "engine/src/live/executor.py",
+        "status": "changed",
+        "reason": "#2178: SEMANTIC change, versioned by bumps timing_session session_gate/v2 and executor_order_translation cross_trade_executor/v4.3. session.py and firm_configs.py add only NEW symbols (DailyCloseExitSession, exit_session_for, firm_flatten_at, forced_exit_flatten_time, previous_forced_exit_close, held_across_daily_close, BACKTEST_FLATTEN_AT_ET, GLOBEX_DAILY_*, FIRM_FLAT_BY_ET), all mapped; the backstop attributes only previously-hashed symbols, so this ack covers that attribution gap, not a non-semantic edit."
+      },
+      {
+        "date": "2026-10-10",
+        "file": "engine/src/live/session.py",
+        "status": "changed",
+        "reason": "#2178: SEMANTIC change, versioned by bumps timing_session session_gate/v2 and executor_order_translation cross_trade_executor/v4.3. session.py and firm_configs.py add only NEW symbols (DailyCloseExitSession, exit_session_for, firm_flatten_at, forced_exit_flatten_time, previous_forced_exit_close, held_across_daily_close, BACKTEST_FLATTEN_AT_ET, GLOBEX_DAILY_*, FIRM_FLAT_BY_ET), all mapped; the backstop attributes only previously-hashed symbols, so this ack covers that attribution gap, not a non-semantic edit."
       }
     ],
     "hash_rule": "sha256 over {detected source encoding, normalized AST}; source is parsed from raw bytes with compile(..., PyCF_ONLY_AST) so PEP 263 / BOM detection matches the interpreter; files must be plain UTF-8 (no BOM, no non-UTF-8 coding cookie) or check fails with unsupported_source_encoding."
@@ -479,7 +497,7 @@
   ],
   "components": {
     "executor_order_translation": {
-      "recorded_version": "cross_trade_executor/v4.2",
+      "recorded_version": "cross_trade_executor/v4.3",
       "sources": [
         {
           "path": "engine/src/live/executor.py",
@@ -764,7 +782,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._close_position",
-          "sha256": "sha256:14ad77179f55d52f1c5ab79b69f85b7a14a9f9d133195ef1fb50d74e539f8955"
+          "sha256": "sha256:6d8d660c395e09e5972735480942bda952e7ddd999c5099980c8b5250df3faf6"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -1129,7 +1147,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor.run",
-          "sha256": "sha256:54fd928ddbccb891e30e960de84af943e0573488fb69996d1920ce8d54245b82"
+          "sha256": "sha256:faee919d2cd62272055147b790d9f47c72d9c43adfc43a61dea5d20393ce1fa2"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -1369,7 +1387,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._reconcile_deferred_for_session_flatten",
-          "sha256": "sha256:f2d3387cdc0209c692cbbf2133e2d67ac1edc13ecaa542449ced3a56c3bfad79"
+          "sha256": "sha256:16bd51594d263ded262ac968c987c96259f8d14007a4d01600aa3fc07d65aa3c"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -1409,7 +1427,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._session_flatten_deadline_monitor",
-          "sha256": "sha256:e012be541fc61f05139f69e4920f5735f23ae93548bd101dddbb362222f411f5"
+          "sha256": "sha256:8ab4490271f416b8a330d960a62a219133c56db824b13a7c82a3313472b9fb2a"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -2049,12 +2067,12 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._session_flatten_due",
-          "sha256": "sha256:a9c5fbb659c6bc70ee79696052cbe03b45628cbc048751669df344500c083ed0"
+          "sha256": "sha256:89ce628f9b6fada9dbe9e8fa11b1372ed9794b16c6dd07119274ffd92537f252"
         },
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._session_flatten_missed_close",
-          "sha256": "sha256:c4688aafa260beaf1bd058f7edf6745791ffa3f9e33b2a667aa8a657686722a9"
+          "sha256": "sha256:79ac0ed0ea1e5653e70b1d105cc832c48d9c7f8db55e1b3867e9c86a6dfac27e"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -2104,7 +2122,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._update_position_prices",
-          "sha256": "sha256:6e4e2cf0a267596c1060c289650dc148dfb4035c8a320c86b3d597aac65dce2b"
+          "sha256": "sha256:18b87e1100f26ce98e8b78ed0d0bf44ef1f7ffd67dd75b4b7d42c9148ffb5d85"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -2909,7 +2927,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._session_flatten_scheduled_close",
-          "sha256": "sha256:ec6ecbb9eeac7738ea181e490735441a3f0f982050546bec89c7be9c98305928"
+          "sha256": "sha256:7cde3aa1f4fa95938c193eb13d7f1282d31cee763d84cf40cba5ae0801d0748f"
         },
         {
           "path": "engine/src/live/executor.py",
@@ -3410,6 +3428,51 @@
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor._record_order",
           "sha256": "sha256:cc71a1430dc62d4f26e3ce56e9bd2e959bb41309e4ba1c1f0d02573027e3c401"
+        },
+        {
+          "path": "engine/src/core/firm_configs.py",
+          "symbol": "FIRM_FLAT_BY_ET",
+          "sha256": "sha256:e9ef7db3dc266bf3b4ab8cfa019fcc3b7298592f9f32abdcf7d20c00cb92f520"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_invalidate_daily_close_ledger",
+          "sha256": "sha256:3a48d66b086d94654db1310c46a531fd6bbd27948c2c33319e0fe8b2d5d05faf"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._record_daily_close_ledger",
+          "sha256": "sha256:ea0688f41789a4595a37f11775097629eec7707e9c5b9cd139b3e2e9abc86972"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._exit_session",
+          "sha256": "sha256:42597bc4aa359ad5c117bfeff6f8cf6e148557b579e85e0ef915bc5ef122638d"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "_DAILY_CLOSE_UNVERIFIED_PAGE_SECONDS",
+          "sha256": "sha256:b2acd17617c5bddb65cc6cc34bf0e5908822e3ba71b628c3f04e64e4a7b335fa"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._daily_close_unverified_hold",
+          "sha256": "sha256:096861182a36fed6a20d16c36f64ff8d401947fbac948034229e28774e5c0668"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._post_session_sweep_due",
+          "sha256": "sha256:9e0cfbe409bf53917ca26f8a709036de94bcdbaa64e54f3f6795b39e0d28bd08"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._held_across_daily_close",
+          "sha256": "sha256:bde1e0e16f3fc811a2a9fd7f733163de584b7c7b1e254a63ae61dfcbbcf3dc19"
+        },
+        {
+          "path": "engine/src/live/executor.py",
+          "symbol": "StrategyExecutor._periodic_reconcile_session_open",
+          "sha256": "sha256:447a1509910a9aa573e1f054d020c013bbf6029842789cb8055dab13f9550c9e"
         }
       ],
       "acknowledgments": [
@@ -4062,7 +4125,7 @@
         {
           "path": "engine/src/live/executor.py",
           "symbol": "StrategyExecutor.load_strategies",
-          "sha256": "sha256:d2e0eceafc49820a8c33ea2a615aae323d35aa3942d9e35d13a48676a8823f41"
+          "sha256": "sha256:4968bab50d891352dbfc2dcd2f3bafe54e95f4a80311e5ab60b6a9b9c8a8793d"
         },
         {
           "path": "engine/src/config.py",
@@ -4111,11 +4174,19 @@
           "symbols": [
             "engine/src/live/executor.py::StrategyExecutor.load_strategies"
           ]
+        },
+        {
+          "date": "2026-10-10",
+          "version": "bracket_sizing/v1",
+          "reason": "#2178: SEMANTIC change, versioned by bumps timing_session session_gate/v2 and executor_order_translation cross_trade_executor/v4.3. session.py and firm_configs.py add only NEW symbols (DailyCloseExitSession, exit_session_for, firm_flatten_at, forced_exit_flatten_time, previous_forced_exit_close, held_across_daily_close, BACKTEST_FLATTEN_AT_ET, GLOBEX_DAILY_*, FIRM_FLAT_BY_ET), all mapped; the backstop attributes only previously-hashed symbols, so this ack covers that attribution gap, not a non-semantic edit.",
+          "symbols": [
+            "engine/src/live/executor.py::StrategyExecutor.load_strategies"
+          ]
         }
       ]
     },
     "timing_session": {
-      "recorded_version": "session_gate/v1",
+      "recorded_version": "session_gate/v2",
       "sources": [
         {
           "path": "engine/src/live/session.py",
@@ -4311,6 +4382,56 @@
           "path": "engine/src/utils/trading_calendar.py",
           "symbol": "_REGULAR_CLOSE_ET",
           "sha256": "sha256:fac9b9942c5217aef68aff5275b0c22d37c9da4e66cfe2e0092d6ef25c94bf14"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "GLOBEX_DAILY_CLOSE",
+          "sha256": "sha256:ee205e6c0f04fe4e7e33a73e5ef4ffea94767be6eb9cc4b7b3611ad57f2cebc0"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "GLOBEX_DAILY_REOPEN",
+          "sha256": "sha256:1f2589b60892c0c2f724926ca5f86965baef83d2d7557ed0ba901c81f04f628e"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "DailyCloseExitSession.is_active",
+          "sha256": "sha256:1bc69f7702ece135fae935dc46a72b3801347fdbc22011f1e88ddf51f8332413"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "DailyCloseExitSession.should_flatten",
+          "sha256": "sha256:ae36ef70075f4dfc5e28b712430e258d035629be0ecadaa76700265aa6367e40"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "exit_session_for",
+          "sha256": "sha256:bacd8c608721a49123b4836c6366d4177051e201aa1ca2e9f6b19c89e5309f83"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "held_across_daily_close",
+          "sha256": "sha256:d50e126a7970ff9afc29885997363a959579769ea72b188a110e1e06cbba3486"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "BACKTEST_FLATTEN_AT_ET",
+          "sha256": "sha256:192e747c5ee1a21c61a72d921ad8cf449a465ab2216d52653514ae0702ce9a8d"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "firm_flatten_at",
+          "sha256": "sha256:f1d2c23af447643a9897aa7d854f15386eb38293bfaee432ab4c54d23d19a738"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "forced_exit_flatten_time",
+          "sha256": "sha256:562e5feb6049e257de3084197cdd3841e6fdf2aa00112b90c7c46b24f33bafcd"
+        },
+        {
+          "path": "engine/src/live/session.py",
+          "symbol": "previous_forced_exit_close",
+          "sha256": "sha256:6c2b9fa1fb085f333d4f46f2df37b22970646e66a24d47c86b86af055cd71851"
         }
       ],
       "acknowledgments": []

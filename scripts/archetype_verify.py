@@ -128,11 +128,11 @@ GOLD_GATED_ROOTS = frozenset({"GC", "MGC", "SI", "SIL"})
 ARCHETYPE_KEY_SCHEMA_VERSION = "archetype-key/v1"
 EXECUTION_FINGERPRINT_SCHEMA_VERSION = "execution-fingerprint/v1"
 EXECUTION_FINGERPRINT_COMPONENTS = {
-    "executor_order_translation": "cross_trade_executor/v4.2",
+    "executor_order_translation": "cross_trade_executor/v4.3",
     "strategy_signal_adapter": "strategy_signal_adapter/v3",
     "crosstrade_route_protocol_order_type": "crosstrade_webhook/v4.1:json:market_limit_stop",
     "bracket_sizing_quantity": "bracket_sizing/v1",
-    "timing_session": "session_gate/v1",
+    "timing_session": "session_gate/v2",
     "instrument_contract_mapping_roll": "instrument_roll_mapping/v1",
     "fill_reconstruction_pnl_comparison": "execution_verify_reconstruction/v1",
 }

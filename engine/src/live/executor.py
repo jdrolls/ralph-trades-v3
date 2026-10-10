@@ -88,9 +88,13 @@ from src.live.session import (
     cme_globex_open,
     cme_exit_market_status,
     cme_exit_send_status,
+    DailyCloseExitSession,
+    exit_session_for,
     grain_can_enter,
     get_session_config,
+    held_across_daily_close,
     instrument_market_open,
+    previous_forced_exit_close,
     in_cme_maintenance_halt,
     session_date,
 )
@@ -1015,6 +1019,23 @@ _FLATTEN_VERIFY_TRANSIENT_READ_ERRORS: tuple[type[BaseException], ...] = tuple(
     for exc_type in (CrossTradeAPIError, asyncio.TimeoutError, TimeoutError, httpx.HTTPError)
     if isinstance(exc_type, type) and issubclass(exc_type, BaseException)
 )
+
+
+# #2178: how long the durable ledger evidence may stay unknown for a held
+# faithful seat before the deadline monitor pages (a normal snapshot lag is ~1 s).
+_DAILY_CLOSE_UNVERIFIED_PAGE_SECONDS = 60.0
+
+
+def _invalidate_daily_close_ledger(executor, strategy_id: int) -> None:
+    """#2178: drop a seat's daily-close ledger snapshot and fence any in-flight
+    open-positions SELECT (generation bump). Module-level so method-bound test
+    harnesses of ``_close_position`` need no extra wiring."""
+    state = getattr(executor, "__dict__", None)
+    if not isinstance(state, dict):
+        return
+    state.setdefault("_daily_close_ledger", {}).pop(strategy_id, None)
+    gens = state.setdefault("_daily_close_ledger_gen", {})
+    gens[strategy_id] = gens.get(strategy_id, 0) + 1
 
 
 def _session_flatten_jitter(low: float, high: float) -> float:
@@ -2505,6 +2526,11 @@ class LiveStrategy:
     # phantom .v.0 path the #550 family exists to kill. Defaults False so bench /
     # SimRalph seats (no prop row) keep byte-identical phantom-path behavior.
     has_real_prop_account: bool = False
+    # #2178: firms of every non-terminal prop_farm_accounts row on this sim
+    # account (same predicate as has_real_prop_account; NOT account_name
+    # filtered). A None entry is a prop row with no firm. Load-time, like
+    # has_real_prop_account. Drives the faithful forced-exit deadline.
+    prop_firms: list = field(default_factory=list)
 
 
 class StrategyExecutor:
@@ -3695,7 +3721,20 @@ class StrategyExecutor:
                                      'eval', 'eval_passed', 'pa_pending',
                                      'pa_active', 'funded', 'payout_received'
                                  )
-                           ) AS has_real_prop_account
+                           ) AS has_real_prop_account,
+                           -- #2178: firms of EVERY non-terminal prop row (same
+                           -- predicate as has_real_prop_account, no account_name
+                           -- filter; a NULL firm is kept as an unresolvable
+                           -- marker) for the faithful forced-exit deadline.
+                           COALESCE((
+                               SELECT array_agg(DISTINCT pfa_firm.firm)
+                               FROM prop_farm_accounts pfa_firm
+                               WHERE pfa_firm.sim_account_id = sa.id
+                                 AND pfa_firm.status IN (
+                                     'eval', 'eval_passed', 'pa_pending',
+                                     'pa_active', 'funded', 'payout_received'
+                                 )
+                           ), ARRAY[]::text[]) AS prop_firms
                     FROM live_strategies ls
                     JOIN winners w ON w.id = ls.winner_id
                     JOIN strategy_types st ON st.id = w.strategy_type_id
@@ -3941,6 +3980,8 @@ class StrategyExecutor:
                 ),
                 # #553: balance/account_name-independent real-account flag.
                 has_real_prop_account=bool(row.has_real_prop_account),
+                # #2178: every non-terminal prop row's firm (None = unresolvable).
+                prop_firms=list(getattr(row, "prop_firms", None) or []),
             )
 
             if strat.follower_accounts:
@@ -14918,7 +14959,7 @@ class StrategyExecutor:
         in the final two-minute guard (``minutes_until_close() <= 1``).
         """
         for strategy in self.strategies:
-            session = getattr(strategy, "session", None)
+            session = self._exit_session(strategy)
             if getattr(strategy, "current_position", 0) == 0 or session is None:
                 continue
             now = self._session_flatten_now(session)
@@ -14950,6 +14991,157 @@ class StrategyExecutor:
         """Deadline-monitor clock seam; SessionConfig owns timezone conversion."""
         return datetime.now(ZoneInfo(session.timezone))
 
+    def _exit_session(self, strategy: LiveStrategy) -> Optional[SessionConfig]:
+        """#2178: the session that governs this seat's FORCED session exits.
+
+        Faithful mode makes the configured window entry-only (as the selection
+        backtest does) and exits at the 16:59 ET daily close; otherwise this is
+        the seat's own session, unchanged. Entry gating keeps ``strategy.session``.
+        """
+        risk = getattr(self, "risk", None)
+        faithful = getattr(risk, "backtest_faithful", False) is True
+        session = getattr(strategy, "session", None)
+        if not faithful or session is None:
+            return session
+        from src.core.firm_configs import FIRM_FLAT_BY_ET
+
+        # prop_firms / has_real_prop_account: every non-terminal
+        # prop_farm_accounts row on the seat's sim account, loaded at
+        # load_strategies (no hot-path query). Fails closed to the legacy
+        # session_end flatten when a prop seat's firm is unresolved/undeclared.
+        firms = tuple(getattr(strategy, "prop_firms", None) or ())
+        exit_session = exit_session_for(
+            session,
+            backtest_faithful=True,
+            firms=firms,
+            declared_flat_by_et=FIRM_FLAT_BY_ET,
+            has_prop_account=getattr(strategy, "has_real_prop_account", False) is True,
+        )
+        if exit_session is session:
+            logged = self.__dict__.setdefault("_undeclared_firm_close_logged", set())
+            key = (strategy.id, firms)
+            if key not in logged:
+                logged.add(key)
+                log.warning(
+                    "faithful_exit_firm_close_unresolved: strategy_id=%d firms=%s "
+                    "has_prop_account=%s; keeping the legacy session_end flatten (%s)",
+                    strategy.id, ",".join(str(f) for f in firms),
+                    getattr(strategy, "has_real_prop_account", False), session.end_time,
+                )
+        return exit_session
+
+    def _post_session_sweep_due(self, strategy: LiveStrategy) -> bool:
+        """FL-10: an open position outside its forced-exit session (#2178).
+
+        Faithful mode also sweeps a position that survived a missed 16:59 ET
+        daily close into the next trading day, which the backtest never holds.
+        """
+        session = self._exit_session(strategy)
+        if (
+            session is None
+            or strategy.current_position == 0
+            or strategy.id in self._flatten_pending
+        ):
+            return False
+        if not session.is_active():
+            return True
+        if not isinstance(session, DailyCloseExitSession):
+            return False
+        return self._held_across_daily_close(strategy, session, self._session_flatten_now(session))
+
+    def _held_across_daily_close(
+        self, strategy: LiveStrategy, session: SessionConfig, now: datetime,
+    ) -> bool:
+        """Faithful missed-daily-close check from the durable ledger (#2178).
+
+        No DB I/O on the event loop: the evidence is the open ``live_positions``
+        row (durable ``id``, ``opened_at``, ``quantity``) snapshotted by the
+        offloaded, bounded ``_select_open_positions`` in
+        ``_update_position_prices``. A missing snapshot, more than one open row,
+        or a snapshot whose quantity differs from the seat's is UNKNOWN: no sweep
+        this cycle (the missed-close monitor pages instead).
+        """
+        if int(getattr(strategy, "current_position", 0) or 0) == 0:
+            _invalidate_daily_close_ledger(self, strategy.id)
+            return False
+        entry = self.__dict__.get("_daily_close_ledger", {}).get(strategy.id)
+        if entry is None:
+            return False
+        _pos_id, opened_at, quantity = entry
+        if opened_at is None or int(quantity) != int(strategy.current_position):
+            return False
+        return held_across_daily_close(opened_at, now, session)
+
+    def _daily_close_unverified_hold(self, strategy: LiveStrategy) -> Optional[datetime]:
+        """Faithful missed-close page while the next trading day is active (#2178).
+
+        ``_session_flatten_missed_close`` sees an active ``DailyCloseExitSession``
+        as "not missed", so this owns the page for a held seat whose durable
+        ledger row proves it crossed the last forced-exit close, or whose ledger
+        evidence stays unknown (missing, ambiguous, quantity mismatch, failed or
+        timed-out SELECT) for ``_DAILY_CLOSE_UNVERIFIED_PAGE_SECONDS``. Returns
+        the dedup close key, else None. Never sends an order; the sweep owns the
+        close once the evidence is proven.
+        """
+        unknown_since = self.__dict__.setdefault("_daily_close_unknown_since", {})
+        session = self._exit_session(strategy)
+        if (
+            not isinstance(session, DailyCloseExitSession)
+            or int(getattr(strategy, "current_position", 0) or 0) == 0
+        ):
+            unknown_since.pop(strategy.id, None)
+            return None
+        now = self._session_flatten_now(session)
+        if not session.is_active(now):
+            unknown_since.pop(strategy.id, None)
+            return None  # the close->reopen gap belongs to _session_flatten_missed_close
+        entry = self.__dict__.get("_daily_close_ledger", {}).get(strategy.id)
+        known = (
+            entry is not None
+            and entry[1] is not None
+            and int(entry[2]) == int(strategy.current_position)
+        )
+        if known:
+            unknown_since.pop(strategy.id, None)
+            if held_across_daily_close(entry[1], now, session):
+                return previous_forced_exit_close(session, now)
+            return None
+        since = unknown_since.setdefault(strategy.id, _time_mod.monotonic())
+        if _time_mod.monotonic() - since < _DAILY_CLOSE_UNVERIFIED_PAGE_SECONDS:
+            return None
+        return previous_forced_exit_close(session, now)
+
+    def _record_daily_close_ledger(self, open_positions, gens_before: dict) -> None:
+        """Snapshot each seat's open ledger row after a successful SELECT (#2178).
+
+        A seat whose generation moved while the SELECT was in flight (it went
+        flat, or its position was replaced) is left without a snapshot, so a
+        stale row can never date a newer position.
+        """
+        gens = self.__dict__.setdefault("_daily_close_ledger_gen", {})
+        rows: dict[int, list] = {}
+        for pos in open_positions or []:
+            rows.setdefault(pos.live_strategy_id, []).append(pos)
+        ledger: dict[int, tuple] = {}
+        for sid, positions in rows.items():
+            if gens.get(sid, 0) != gens_before.get(sid, 0) or len(positions) != 1:
+                continue
+            pos = positions[0]
+            ledger[sid] = (pos.id, getattr(pos, "opened_at", None), int(pos.quantity or 0))
+        self._daily_close_ledger = ledger
+
+    def _periodic_reconcile_session_open(self) -> bool:
+        """run()'s periodic-reconcile window: any seat in session, or holding
+        a position inside its forced-exit session (#2178 faithful hold)."""
+        for s in self.strategies:
+            if s.session and s.session.is_active():
+                return True
+            if getattr(s, "current_position", 0) != 0:
+                exit_session = self._exit_session(s)
+                if exit_session is not None and exit_session.is_active():
+                    return True
+        return False
+
     def _session_product_early_close(
         self, strategy: LiveStrategy, now: datetime,
     ) -> Optional[datetime]:
@@ -14969,7 +15161,7 @@ class StrategyExecutor:
 
     def _session_flatten_due(self, strategy: LiveStrategy) -> bool:
         """Return whether this seat is inside its active pre-close window."""
-        session = getattr(strategy, "session", None)
+        session = self._exit_session(strategy)
         if session is None or getattr(strategy, "current_position", 0) == 0:
             return False
         now = self._session_flatten_now(session)
@@ -14996,7 +15188,7 @@ class StrategyExecutor:
         self, strategy: LiveStrategy, now: datetime,
     ) -> Optional[datetime]:
         """Resolve the upcoming session's actual close for alert deduplication."""
-        session = getattr(strategy, "session", None)
+        session = self._exit_session(strategy)
         if session is None:
             return None
         if session.start_time < session.end_time:
@@ -15031,7 +15223,7 @@ class StrategyExecutor:
         and a Friday-started overnight session's close owned by Saturday, giving
         the monitor a stable dedup key in either intersession gap.
         """
-        session = getattr(strategy, "session", None)
+        session = self._exit_session(strategy)
         if session is None or getattr(strategy, "current_position", 0) == 0:
             return None
         now = self._session_flatten_now(session)
@@ -15988,6 +16180,24 @@ class StrategyExecutor:
                                 log.critical(
                                     "session_flatten_calendar_unavailable: strategy_id=%d account=%s instrument=%s date=%s",
                                     strategy.id, strategy.broker_account_name, instrument, failure_date,
+                                )
+
+                    unverified_close = self._daily_close_unverified_hold(strategy)
+                    if unverified_close is not None:
+                        paged = self.__dict__.setdefault("_daily_close_unverified_paged", {})
+                        unverified_key = unverified_close.astimezone(timezone.utc)
+                        if paged.get(strategy.id) != unverified_key:
+                            delivered = await self._notify_flatten_deadline_missed(
+                                strategy, instrument,
+                                "position may have been held across the forced-exit close; "
+                                "the ledger proves it or cannot verify its open time",
+                                alert_class="daily_close_unverified",
+                            )
+                            if delivered:
+                                paged[strategy.id] = unverified_key
+                                log.critical(
+                                    "session_flatten_daily_close_unverified: strategy_id=%d account=%s instrument=%s close=%s",
+                                    strategy.id, strategy.broker_account_name, instrument, unverified_key,
                                 )
 
                     if missed_close is None:
@@ -22730,6 +22940,7 @@ class StrategyExecutor:
 
     async def _update_position_prices(self) -> None:
         """Update current prices and P&L for all open positions using IBKR market data."""
+        _ledger_gens_before = dict(self.__dict__.get("_daily_close_ledger_gen", {}))
         try:
             open_positions = await asyncio.to_thread(self._select_open_positions)
         except Exception as e:
@@ -22737,6 +22948,8 @@ class StrategyExecutor:
             # not zero unrealized P&L (that would hide a real daily-loss).
             log.warning("position_price_select_failed: error=%s", e)
             return
+        # #2178: durable open-row snapshot for the faithful missed-close sweep.
+        self._record_daily_close_ledger(open_positions, _ledger_gens_before)
 
         # V4.1.14: Reset unrealized P&L for all strategies before recomputing.
         # This ensures closed positions don't leave stale unrealized values that
@@ -22890,7 +23103,7 @@ class StrategyExecutor:
                         pos.avg_entry_price,
                         strategy.point_value,
                         getattr(pos, "opened_at", None),
-                        strategy.session,
+                        self._exit_session(strategy),
                     )
                 ):
                     _now_m = _time_mod.monotonic()
@@ -26747,6 +26960,9 @@ class StrategyExecutor:
     ) -> bool:
         """Durably close one open position and its matching strategy state.
 
+        #2178: the seat's daily-close ledger snapshot is invalidated first, so a
+        replacement position is never dated by the closed row.
+
         Returns ``True`` only after the position row and strategy P&L/flat state
         commit together and the committed rows are verified.  Callers must leave
         their runtime state retryable when this returns ``False``.
@@ -26778,6 +26994,7 @@ class StrategyExecutor:
         in ``nt_executions`` yet), so it can only improve fidelity, never block a
         close.
         """
+        _invalidate_daily_close_ledger(self, strategy.id)
         from sqlalchemy import text
 
         # A verified close receipt is a one-call capability. Consume it before
@@ -29389,7 +29606,7 @@ class StrategyExecutor:
                 _reconcile_due = (
                     self.broker == "crosstrade"
                     and now - self._last_reconcile_check > 300
-                    and any(s.session and s.session.is_active() for s in self.strategies)
+                    and self._periodic_reconcile_session_open()
                 )
                 if _reconcile_due and self._reconcile_deferred_for_session_flatten():
                     log.warning("periodic_reconcile_deferred_for_session_flatten")
@@ -29953,12 +30170,7 @@ class StrategyExecutor:
                         log.info("post_session_sweep_shutdown_interrupted: before_next_strategy")
                         break
 
-                    if not (
-                        strategy.session
-                        and not strategy.session.is_active()
-                        and strategy.current_position != 0
-                        and strategy.id not in self._flatten_pending
-                    ):
+                    if not self._post_session_sweep_due(strategy):
                         continue
                     # A recovery cannot succeed while the standard CME market
                     # is closed. Do not issue futile closeposition calls or

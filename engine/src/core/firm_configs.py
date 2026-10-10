@@ -21,7 +21,7 @@ Architecture:
 """
 
 from dataclasses import asdict, dataclass, field, replace
-from datetime import timedelta
+from datetime import time as _dtime, timedelta
 from typing import Mapping, Optional
 
 import numpy as np
@@ -858,6 +858,33 @@ def _lifecycle_contract_compatibility_error(
 
 
 # ==============================================================================
+# #2178: declared per-firm "flat by" deadline, ET wall clock. In faithful mode
+# a seat's session window is entry-only and its forced exit is
+# min(16:59 ET backtest close, flat_by_et) for every prop firm the seat's
+# non-terminal prop_farm_accounts rows belong to (session.firm_flatten_at). A
+# firm NOT listed here keeps the legacy session_end flatten — only add a value
+# with a source and a date. Each value is one minute BEFORE the firm's stated
+# close/auto-flatten so the executor's 1-minute flatten window ends at it.
+FIRM_FLAT_BY_ET: dict[str, _dtime] = {
+    # Apex: flat by 4:59 PM ET (the rule vectorized.session_close_mask models).
+    # Source: Apex EOD rule, repo backtest close; checked 2026-10-10.
+    "apex": _dtime(16, 59),
+    # Bulenox: flat by 3:59 PM CT = 4:59 PM ET. Source: Bulenox rules (owner
+    # prop-firm check for #2178); checked 2026-10-10.
+    "bulenox": _dtime(16, 59),
+    # Tradeify: sources conflict — 4:59 PM ET (Tradeify blog) vs 4:45 PM ET
+    # (Propvator). Conservative 4:45 PM ET close -> 16:44. Checked 2026-10-10.
+    "tradeify": _dtime(16, 44),
+    # Goat Funded Futures: auto-flattens at 3:55 PM CT = 4:55 PM ET -> 16:54.
+    # Source: Goat rules (owner check for #2178); checked 2026-10-10.
+    "goat": _dtime(16, 54),
+    # Lucid (LucidFlex): "Session end 4:45pm ET — all positions must close".
+    # Source: docs/prop-farming/03-FIRM-COMPARISON.md (added 2026-04-17) -> 16:44.
+    "lucid": _dtime(16, 44),
+    # Not declared (no sourced close): mffu, blusky, tradeday, blueguardian.
+}
+
+
 # Pre-market rules — used by PreMarketCheck skill to catch firm-specific
 # rejections before market open. Apex is NOT in the firm-scoring system
 # (it's the native discovery target) so its pre-market rules live here.
