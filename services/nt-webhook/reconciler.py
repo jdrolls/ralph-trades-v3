@@ -137,6 +137,101 @@ def _utc_naive(value):
     return value
 
 
+# Issue #2174: a position's linked fills include its ENTRY leg — stamped by
+# link_entry_fill_positions() and, before that, by the nightly linker's
+# `matched_position_backfill` rows. Exit capacity and exit-exclusive ownership
+# must leave out ONLY the position's PROVEN ORIGINATING entry legs. Every other
+# linked fill keeps counting and blocking exactly as on origin/main.
+#
+# _proven_entry_order_sql(p) is a scalar subquery: the ONE live_order that
+# provably opened THAT trip of position p, else NULL. All must hold:
+#   * every nt_executions row carrying matched_order_id = O is linked to P
+#     (none unlinked, none on another position), with no NULL columns;
+#   * those fills: quantity > 0, one side (the side that opens P's sign), one
+#     account (= P.effective_account, which must be non-empty), one instrument
+#     root (= P's root); SUM(qty) = |P.quantity|; MIN(nt_time) AT TIME ZONE
+#     'UTC' = P.opened_at exactly; VWAP = P.avg_entry_price (float epsilon);
+#   * O: same live_strategy_id as P, O.quantity = |P.quantity|, O.action opens
+#     P's sign, O.effective_account = that account, O's contract root = P's;
+#   * exactly ONE order qualifies for P (two qualifying orders exempt neither).
+# Only a fill linked to p whose matched_order_id equals that order is exempt.
+# It is evaluated per position (correlated), so a reader only pays for the
+# positions it already selected. All three exit readers (capacity, competitor
+# ownership, partial-exit sibling) use this one expression, so they agree.
+def _root_sql(expr: str) -> str:
+    return f"split_part(split_part(UPPER(BTRIM({expr})), '.', 1), ' ', 1)"
+
+
+def _proven_entry_order_sql(p: str) -> str:
+    """Scalar SQL: id of position ``p``'s proven originating live_order, else NULL."""
+    return f"""(
+        SELECT CASE WHEN COUNT(*) = 1 THEN MIN(pe_c.id) END
+          FROM (
+            SELECT pe_o.id
+              FROM (
+                -- Candidates come only from orders already linked to p (scanned
+                -- first; OFFSET 0 keeps the planner from flattening this fence).
+                SELECT DISTINCT x.matched_order_id AS id
+                  FROM nt_executions x
+                 WHERE x.matched_position_id = {p}.id
+                   AND x.matched_order_id IS NOT NULL
+                OFFSET 0
+              ) pe_k
+              JOIN live_orders pe_o ON pe_o.id = pe_k.id
+              CROSS JOIN LATERAL (
+                SELECT COUNT(*) AS n_fills,
+                       COUNT(*) FILTER (WHERE f.matched_position_id IS DISTINCT FROM {p}.id)
+                           AS n_elsewhere,
+                       COUNT(*) FILTER (
+                           WHERE f.side IS NULL OR f.account IS NULL OR f.instrument IS NULL
+                              OR f.quantity IS NULL OR f.price IS NULL OR f.nt_time IS NULL
+                              OR f.quantity <= 0
+                              OR LOWER(BTRIM(f.side)) <> CASE WHEN {p}.quantity > 0
+                                                              THEN 'long' ELSE 'short' END
+                              OR LOWER(BTRIM(f.account)) <> LOWER(BTRIM({p}.effective_account))
+                              OR {_root_sql("f.instrument")} <> {_root_sql(f"{p}.contract_symbol")}
+                       ) AS n_bad,
+                       SUM(f.quantity) AS quantity,
+                       SUM(f.price * f.quantity) AS notional,
+                       MIN(f.nt_time) AS first_fill_at
+                  FROM nt_executions f
+                 WHERE f.matched_order_id = pe_o.id
+              ) pe_f
+             WHERE {p}.quantity <> 0
+               AND NULLIF(BTRIM({p}.effective_account), '') IS NOT NULL
+               AND pe_o.live_strategy_id = {p}.live_strategy_id
+               AND pe_o.quantity = ABS({p}.quantity)
+               AND LOWER(BTRIM(pe_o.action)) = CASE WHEN {p}.quantity > 0 THEN 'buy' ELSE 'sell' END
+               AND LOWER(BTRIM(pe_o.effective_account)) = LOWER(BTRIM({p}.effective_account))
+               AND {_root_sql("pe_o.contract_symbol")} = {_root_sql(f"{p}.contract_symbol")}
+               AND pe_f.n_fills > 0
+               AND pe_f.n_elsewhere = 0
+               AND pe_f.n_bad = 0
+               AND pe_f.quantity = ABS({p}.quantity)
+               AND (pe_f.first_fill_at AT TIME ZONE 'UTC') = {p}.opened_at
+               AND ABS(pe_f.notional / pe_f.quantity - {p}.avg_entry_price)
+                   <= 1e-8 + 1e-9 * ABS({p}.avg_entry_price)
+          ) pe_c
+    )"""
+
+
+def _not_proven_entry_sql(ne: str, proven_order: str) -> str:
+    """SQL boolean: ``ne`` is NOT the proven entry leg (NULLs keep counting)."""
+    return f"COALESCE({ne}.matched_order_id = {proven_order}, FALSE) = FALSE"
+
+
+# Exit capacity for position alias ``p``: every linked fill except its proven
+# originating entry leg (origin/main counted every linked fill).
+def _exit_leg_matched_qty_join_sql(p: str) -> str:
+    return f"""LEFT JOIN LATERAL (
+        SELECT SUM(ne.quantity) AS matched_qty
+          FROM nt_executions ne
+          CROSS JOIN LATERAL (SELECT {_proven_entry_order_sql(p)} AS order_id) pe_cap
+         WHERE ne.matched_position_id = {p}.id
+           AND {_not_proven_entry_sql("ne", "pe_cap.order_id")}
+    ) agg ON TRUE"""
+
+
 def _native_filled_events(cur, account, native_order_id):
     """Return every normalized Filled/Fill lifecycle event for an account/id."""
     cur.execute("""
@@ -437,12 +532,7 @@ def _is_proven_closed_position_exit_competitor(
                p.opened_at, p.closed_at,
                COALESCE(agg.matched_qty, 0) AS already_matched
           FROM live_positions p
-          LEFT JOIN (
-              SELECT matched_position_id, SUM(quantity) AS matched_qty
-                FROM nt_executions
-               WHERE matched_position_id IS NOT NULL
-               GROUP BY matched_position_id
-          ) agg ON agg.matched_position_id = p.id
+          """ + _exit_leg_matched_qty_join_sql("p") + """
          WHERE p.id = %(position_id)s
     """, {"position_id": position_id})
     position = cur.fetchone()
@@ -457,13 +547,18 @@ def _is_proven_closed_position_exit_competitor(
     # Aggregate capacity alone is not proof of exclusive ownership: a zero or
     # negative linked sibling can cancel valid quantities in SUM(quantity).
     # Require every execution assigned to this position to be a valid member
-    # of this exact native exit cluster.
+    # of this exact native exit cluster. Only the position's PROVEN entry leg
+    # (#2174, _proven_entry_order_sql) is exempt — the same expression the
+    # exit-capacity aggregate above uses; any other linked row still blocks.
     cur.execute("""
-        SELECT id, order_id, account, instrument, side, price, quantity,
-               nt_time, matched_order_id
-          FROM nt_executions
-         WHERE matched_position_id = %(position_id)s
-         ORDER BY nt_time ASC NULLS LAST, id ASC
+        SELECT ne.id, ne.order_id, ne.account, ne.instrument, ne.side, ne.price,
+               ne.quantity, ne.nt_time, ne.matched_order_id
+          FROM live_positions lp
+          CROSS JOIN LATERAL (SELECT """ + _proven_entry_order_sql("lp") + """ AS order_id) pe_own
+          JOIN nt_executions ne ON ne.matched_position_id = lp.id
+         WHERE lp.id = %(position_id)s
+           AND """ + _not_proven_entry_sql("ne", "pe_own.order_id") + """
+         ORDER BY ne.nt_time ASC NULLS LAST, ne.id ASC
     """, {"position_id": position_id})
     linked_executions = cur.fetchall()
     if not linked_executions or {
@@ -700,12 +795,7 @@ SELECT p.id, p.opened_at, p.closed_at,
   FROM live_positions p
   JOIN live_strategies ls ON ls.id = p.live_strategy_id
   JOIN sim_accounts   sa ON sa.id = ls.sim_account_id
-  LEFT JOIN (
-      SELECT matched_position_id, SUM(quantity) AS matched_qty
-        FROM nt_executions
-       WHERE matched_position_id IS NOT NULL
-       GROUP BY matched_position_id
-  ) agg ON agg.matched_position_id = p.id
+  """ + _exit_leg_matched_qty_join_sql("p") + """
  WHERE (
        (NULLIF(BTRIM(p.effective_account), '') IS NOT NULL
         AND LOWER(BTRIM(p.effective_account)) = LOWER(%(account)s))
@@ -737,12 +827,7 @@ POSITION_ORDER_ID_MATCH_SQL = """
 SELECT p.id, p.quantity, p.contract_symbol, p.effective_account, p.opened_at, p.closed_at,
        COALESCE(agg.matched_qty, 0) AS already_matched
   FROM live_positions p
-  LEFT JOIN (
-      SELECT matched_position_id, SUM(quantity) AS matched_qty
-        FROM nt_executions
-       WHERE matched_position_id IS NOT NULL
-       GROUP BY matched_position_id
-  ) agg ON agg.matched_position_id = p.id
+  """ + _exit_leg_matched_qty_join_sql("p") + """
  WHERE p.stop_order_id = %(order_id)s OR p.take_profit_order_id = %(order_id)s
  ORDER BY p.id
 """
@@ -759,11 +844,15 @@ SELECT p.id, p.quantity, p.contract_symbol, p.effective_account, p.opened_at, p.
 PARTIAL_FILL_SIBLING_SQL = """
 SELECT ne.matched_position_id, ne.id AS sibling_id, ne.nt_time AS sibling_nt_time
   FROM nt_executions ne
+  JOIN live_positions sib_p ON sib_p.id = ne.matched_position_id
  WHERE ne.matched_position_id IS NOT NULL
    AND LOWER(ne.account) = LOWER(%(account)s)
    AND ne.instrument LIKE %(instr_like)s
    AND ne.side = %(side)s
    AND ABS(EXTRACT(EPOCH FROM (ne.nt_time - %(nt_time)s::timestamptz))) <= %(window)s
+   -- #2174: a position's PROVEN originating entry leg is not a bracket-exit
+   -- sibling and must not pull a same-side execution onto that position.
+   AND """ + _not_proven_entry_sql("ne", _proven_entry_order_sql("sib_p")) + """
  ORDER BY ABS(EXTRACT(EPOCH FROM (ne.nt_time - %(nt_time)s::timestamptz))) ASC
  LIMIT 2
 """
@@ -2589,8 +2678,423 @@ def reconcile_fill_webhook_gaps():
         log.exception("fill_webhook_gap_check_failed: #2097 backstop unavailable this pass")
 
 
+# Issue #2174 — durable entry-fill -> position link for CLOSED positions.
+#
+# The per-row reconciler above stamps an entry fill with matched_order_id only:
+# live_positions has no source-order FK, and while the position is open the
+# executor's _lookup_bound_entry_fills() treats an entry fill that already
+# carries matched_position_id as `live_order_identity_mismatch` (executor.py
+# ~21447), which would break pending-entry / recovery proof. So the order ->
+# position link is added here, only after the position has CLOSED and settled
+# (same 30-minute margin as scripts/link_roundtrip_fills.py LIVE_SETTLE_MARGIN),
+# and only when the source position is proven by exact equality on the same
+# evidence the executor uses to book / re-prove it (_create_position,
+# _lookup_bound_entry_fills, _pending_entry_open_position_match):
+#   * all fills linked to the live_order share ONE non-empty native order id,
+#     one instrument, the order's pinned account and entry side, and sit within
+#     120 s of the order's created_at; their quantities sum to the order quantity;
+#   * the account's native cluster for that id is linked only to this order;
+#   * exactly one Filled lifecycle event exists for the native id;
+#   * exactly one live_fills receipt matches total quantity, VWAP and the exact
+#     minimum native fill time;
+#   * exactly one live_positions row of the same strategy and account has
+#     opened_at == minimum native fill time (exact, UTC-naive), signed
+#     quantity == order quantity, avg_entry_price == VWAP;
+#   * no other live_order resolves to that position, and the position has no
+#     entry-side fill already linked from a different order.
+# Anything else is left NULL and counted. No time-proximity join is used.
+# classification stays 'matched_order' and reconciled_at is left as the
+# reconciler wrote it: this pass adds a link, it does not re-classify.
+ENTRY_POSITION_LINK_LOOKBACK_DAYS = min(
+    60, max(1, int(os.environ.get("RECONCILE_ENTRY_POSITION_LINK_LOOKBACK_DAYS", "14")))
+)
+ENTRY_POSITION_LINK_SETTLE_MINUTES = max(
+    5, int(os.environ.get("RECONCILE_ENTRY_POSITION_LINK_SETTLE_MINUTES", "30"))
+)
+ENTRY_POSITION_LINK_STATEMENT_TIMEOUT_MS = min(
+    60_000, max(500, int(os.environ.get("RECONCILE_ENTRY_POSITION_LINK_STATEMENT_TIMEOUT_MS", "5000")))
+)
+# Parity with _lookup_bound_entry_fills: every native fill must sit within this
+# many seconds of the order, and the Filled event within it of the fill interval.
+ENTRY_POSITION_LINK_ORDER_TOLERANCE_SECONDS = 120
+
+_ENTRY_LINK_ORDERS_SQL = """
+SELECT DISTINCT lo.id, lo.live_strategy_id, lo.action, lo.quantity, lo.created_at,
+       lo.effective_account, lo.contract_symbol
+  FROM nt_executions ne
+  JOIN live_orders lo ON lo.id = ne.matched_order_id
+ WHERE ne.classification = 'matched_order'
+   AND ne.matched_position_id IS NULL
+   AND ne.nt_time >= %(start)s
+   AND ne.nt_time < %(end)s
+"""
+
+_ENTRY_LINK_POSITIONS_SQL = """
+SELECT id, live_strategy_id, quantity, avg_entry_price, opened_at, closed_at,
+       contract_symbol, effective_account
+  FROM live_positions
+ WHERE live_strategy_id = ANY(%(strategy_ids)s)
+   AND opened_at >= %(opened_from)s
+   AND opened_at < %(opened_to)s
+"""
+
+_ENTRY_LINK_NATIVES_SQL = """
+SELECT DISTINCT BTRIM(COALESCE(order_id, '')) AS order_id, LOWER(BTRIM(account)) AS account
+  FROM nt_executions
+ WHERE matched_order_id = ANY(%(order_ids)s)
+"""
+
+_ENTRY_LINK_FILLS_SQL = """
+SELECT id, order_id, account, instrument, side, price, quantity, nt_time,
+       matched_order_id, matched_position_id, classification
+  FROM nt_executions
+ WHERE matched_order_id = ANY(%(order_ids)s)
+    OR matched_position_id = ANY(%(position_ids)s)
+    OR (BTRIM(order_id) = ANY(%(native_ids)s) AND LOWER(BTRIM(account)) = ANY(%(accounts)s))
+"""
+
+_ENTRY_LINK_LIFECYCLE_SQL = """
+SELECT order_id, account, order_action, quantity, nt_time, instrument
+  FROM nt_order_events
+ WHERE BTRIM(order_id) = ANY(%(native_ids)s)
+   AND LOWER(BTRIM(order_state)) IN ('filled', 'fill')
+"""
+
+_ENTRY_LINK_RECEIPTS_SQL = """
+SELECT live_order_id, quantity, price, filled_at
+  FROM live_fills
+ WHERE live_order_id = ANY(%(order_ids)s)
+"""
+
+_ENTRY_LINK_UPDATE_SQL = """
+UPDATE nt_executions
+   SET matched_position_id = %(position_id)s
+ WHERE id = ANY(%(ids)s)
+   AND matched_position_id IS NULL
+   AND matched_order_id = %(order_id)s
+   AND classification = 'matched_order'
+"""
+
+
+def _entry_link_root(value) -> str:
+    """Root of 'MNQ', 'MNQ.v.0' or 'MNQ DEC26' (executor instrument_root parity)."""
+    return str(value or "").strip().upper().split(".", 1)[0].split(" ", 1)[0]
+
+
+def _entry_link_float(value):
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _entry_link_int(value):
+    number = _entry_link_float(value)
+    if number is None or not number.is_integer():
+        return None
+    return int(number)
+
+
+def _prove_entry_order(order, own, cluster, lifecycle, receipts):
+    """Executor-parity proof for one live_order's native entry cluster.
+
+    Returns (evidence, None) or (None, reason).
+    """
+    action = str(order.get("action") or "").strip()
+    order_quantity = _entry_link_int(order.get("quantity"))
+    account = _normalized_account(order.get("effective_account"))
+    order_time = _utc_naive(order.get("created_at"))
+    if (
+        action not in ("Buy", "Sell") or not order_quantity or order_quantity <= 0
+        or not account or order_time is None
+    ):
+        return None, "order_identity_missing"
+    entry_side = "Long" if action == "Buy" else "Short"
+    native_ids = {str(f.get("order_id") or "").strip() for f in own}
+    if "" in native_ids or "0" in native_ids or len(native_ids) != 1:
+        return None, "ambiguous_native_order"
+    native_id = next(iter(native_ids))
+    instruments = {_normalized_instrument(f.get("instrument")) for f in own}
+    if "" in instruments or len(instruments) != 1:
+        return None, "ambiguous_native_instrument"
+    instrument = next(iter(instruments))
+    root = _entry_link_root(order.get("contract_symbol"))
+    if not root or _entry_link_root(instrument) != root:
+        return None, "instrument_mismatch"
+    total_quantity = 0
+    total_value = 0.0
+    times = []
+    for fill in own:
+        quantity = _entry_link_int(fill.get("quantity"))
+        price = _entry_link_float(fill.get("price"))
+        fill_time = _utc_naive(fill.get("nt_time"))
+        if quantity is None or quantity <= 0 or price is None or price <= 0 or fill_time is None:
+            return None, "invalid_fill"
+        if (
+            _normalized_account(fill.get("account")) != account
+            or str(fill.get("side") or "").strip() != entry_side
+            or abs((fill_time - order_time).total_seconds())
+                > ENTRY_POSITION_LINK_ORDER_TOLERANCE_SECONDS
+        ):
+            return None, "fill_identity_mismatch"
+        total_quantity += quantity
+        total_value += price * quantity
+        times.append(fill_time)
+    if total_quantity != order_quantity:
+        return None, "incomplete_quantity"
+    vwap = total_value / total_quantity
+    min_time, max_time = min(times), max(times)
+    cluster_rows = [
+        row for row in cluster
+        if str(row.get("order_id") or "").strip() == native_id
+        and _normalized_account(row.get("account")) == account
+    ]
+    cluster_quantities = [_entry_link_int(row.get("quantity")) for row in cluster_rows]
+    if (
+        not cluster_rows
+        or any(row.get("matched_order_id") != order["id"] for row in cluster_rows)
+        or any(q is None or q <= 0 for q in cluster_quantities)
+        or sum(cluster_quantities) != order_quantity
+    ):
+        return None, "native_cluster_ambiguous"
+    events = [
+        event for event in lifecycle
+        if str(event.get("order_id") or "").strip() == native_id
+        and _normalized_account(event.get("account")) == account
+    ]
+    if len(events) != 1:
+        return None, "native_lifecycle_unverified"
+    expected_actions = {_normalized_action(action)}
+    if action == "Sell":
+        expected_actions.add(_normalized_action("SellShort"))
+    event = events[0]
+    event_time = _utc_naive(event.get("nt_time"))
+    tolerance = timedelta(seconds=ENTRY_POSITION_LINK_ORDER_TOLERANCE_SECONDS)
+    if (
+        _normalized_action(event.get("order_action")) not in expected_actions
+        or _entry_link_int(event.get("quantity")) != order_quantity
+        or _normalized_instrument(event.get("instrument")) != instrument
+        or event_time is None
+        or event_time < min_time - tolerance
+        or event_time > max_time + tolerance
+    ):
+        return None, "native_lifecycle_unverified"
+    if len(receipts) != 1:
+        return None, "source_receipt_count_mismatch"
+    receipt = receipts[0]
+    receipt_price = _entry_link_float(receipt.get("price"))
+    if (
+        _entry_link_int(receipt.get("quantity")) != total_quantity
+        or receipt_price is None
+        or not math.isclose(receipt_price, vwap, rel_tol=1e-9, abs_tol=1e-8)
+        or _utc_naive(receipt.get("filled_at")) != min_time
+    ):
+        return None, "source_receipt_mismatch"
+    return {
+        "account": account, "entry_side": entry_side, "quantity": total_quantity,
+        "signed_quantity": total_quantity if action == "Buy" else -total_quantity,
+        "vwap": vwap, "min_time": min_time, "instrument": instrument, "root": root,
+    }, None
+
+
+def _position_matches_entry(position, order, evidence) -> bool:
+    position_account = _normalized_account(position.get("effective_account"))
+    contract = " ".join(str(position.get("contract_symbol") or "").strip().split()).upper()
+    price = _entry_link_float(position.get("avg_entry_price"))
+    return not (
+        position.get("live_strategy_id") != order.get("live_strategy_id")
+        or not position_account or position_account != evidence["account"]
+        or _entry_link_root(contract) != evidence["root"]
+        or (" " in contract and not contract.endswith(".V.0")
+            and contract != evidence["instrument"])
+        or _entry_link_int(position.get("quantity")) != evidence["signed_quantity"]
+        or price is None or price <= 0
+        or not math.isclose(price, evidence["vwap"], rel_tol=1e-9, abs_tol=1e-8)
+        or _utc_naive(position.get("opened_at")) != evidence["min_time"]
+    )
+
+
+def plan_entry_position_links(orders, positions, fills, lifecycle, receipts, *, settled_before):
+    """Pure planner. Returns (links, stats); each link is a dict with
+    position_id, order_id and fill_ids (that order's not-yet-stamped fills)."""
+    stats = {"orders_examined": 0, "linked_orders": 0, "linked_fills": 0,
+             "no_match": 0, "ambiguous": 0, "conflict": 0, "not_settled": 0,
+             "proof_failed": 0, "reasons": {}}
+
+    def _skip(bucket, reason):
+        stats[bucket] += 1
+        stats["reasons"][reason] = stats["reasons"].get(reason, 0) + 1
+
+    fills_by_order = {}
+    fills_by_position = {}
+    for fill in fills:
+        if fill.get("matched_order_id") is not None:
+            fills_by_order.setdefault(fill["matched_order_id"], []).append(fill)
+        if fill.get("matched_position_id") is not None:
+            fills_by_position.setdefault(fill["matched_position_id"], []).append(fill)
+    receipts_by_order = {}
+    for receipt in receipts:
+        receipts_by_order.setdefault(receipt.get("live_order_id"), []).append(receipt)
+    settled_before = _utc_naive(settled_before)
+
+    proposals = []
+    for order in orders:
+        stats["orders_examined"] += 1
+        own = fills_by_order.get(order["id"], [])
+        unstamped = [f for f in own if f.get("matched_position_id") is None]
+        if not unstamped:
+            continue
+        if any(f.get("classification") != "matched_order" for f in unstamped):
+            _skip("proof_failed", "unstamped_fill_not_matched_order")
+            continue
+        evidence, reason = _prove_entry_order(
+            order, own, fills, lifecycle, receipts_by_order.get(order["id"], []),
+        )
+        if evidence is None:
+            _skip("proof_failed", reason)
+            continue
+        candidates = [p for p in positions if _position_matches_entry(p, order, evidence)]
+        if not candidates:
+            _skip("no_match", "no_exact_position")
+            continue
+        if len(candidates) > 1:
+            _skip("ambiguous", "multiple_exact_positions")
+            continue
+        position = candidates[0]
+        closed_at = _utc_naive(position.get("closed_at"))
+        if closed_at is None or settled_before is None or closed_at >= settled_before:
+            _skip("not_settled", "position_open_or_unsettled")
+            continue
+        if {f.get("matched_position_id") for f in own} - {None, position["id"]}:
+            _skip("conflict", "order_fill_linked_elsewhere")
+            continue
+        if any(
+            f.get("matched_order_id") != order["id"]
+            and str(f.get("side") or "").strip() == evidence["entry_side"]
+            for f in fills_by_position.get(position["id"], [])
+        ):
+            _skip("conflict", "position_entry_linked_from_other_fill")
+            continue
+        proposals.append({
+            "position_id": position["id"], "order_id": order["id"],
+            "fill_ids": sorted(f["id"] for f in unstamped),
+        })
+
+    orders_by_position = {}
+    for proposal in proposals:
+        orders_by_position.setdefault(proposal["position_id"], set()).add(proposal["order_id"])
+    links = []
+    for proposal in proposals:
+        if len(orders_by_position[proposal["position_id"]]) != 1:
+            _skip("ambiguous", "position_claimed_by_multiple_orders")
+            continue
+        links.append(proposal)
+    return links, stats
+
+
+def link_entry_fill_positions(cur, *, now=None, start=None, end=None,
+                              settle_minutes=None, apply=True):
+    """Stamp matched_position_id on proven entry fills of settled CLOSED positions.
+
+    ``start``/``end`` bound the entry fills' nt_time (default: the last
+    ENTRY_POSITION_LINK_LOOKBACK_DAYS). The caller owns the transaction; with
+    ``apply=False`` nothing is written. Each UPDATE runs under a savepoint and
+    must touch exactly the planned rows, otherwise only that link is rolled back.
+    Returns (links, stats).
+    """
+    now = now or datetime.now(timezone.utc)
+    end = end or now
+    start = start or (now - timedelta(days=ENTRY_POSITION_LINK_LOOKBACK_DAYS))
+    settle = ENTRY_POSITION_LINK_SETTLE_MINUTES if settle_minutes is None else settle_minutes
+    settled_before = now - timedelta(minutes=settle)
+    cur.execute("SET LOCAL statement_timeout = %s", (ENTRY_POSITION_LINK_STATEMENT_TIMEOUT_MS,))
+    cur.execute("SET LOCAL lock_timeout = %s",
+                (min(2_000, ENTRY_POSITION_LINK_STATEMENT_TIMEOUT_MS),))
+    cur.execute(_ENTRY_LINK_ORDERS_SQL, {"start": start, "end": end})
+    orders = [dict(row) for row in cur.fetchall()]
+    positions, fills, lifecycle, receipts = [], [], [], []
+    if orders:
+        order_ids = sorted(o["id"] for o in orders)
+        cur.execute(_ENTRY_LINK_POSITIONS_SQL, {
+            "strategy_ids": sorted({o["live_strategy_id"] for o in orders}),
+            "opened_from": _utc_naive(start) - timedelta(days=1),
+            "opened_to": _utc_naive(end) + timedelta(days=1),
+        })
+        positions = [dict(row) for row in cur.fetchall()]
+        cur.execute(_ENTRY_LINK_NATIVES_SQL, {"order_ids": order_ids})
+        natives = cur.fetchall()
+        native_ids = sorted({r["order_id"] for r in natives} - {""}) or [""]
+        accounts = sorted({r["account"] for r in natives if r["account"]}) or [""]
+        cur.execute(_ENTRY_LINK_FILLS_SQL, {
+            "order_ids": order_ids,
+            "position_ids": sorted(p["id"] for p in positions) or [0],
+            "native_ids": native_ids, "accounts": accounts,
+        })
+        fills = [dict(row) for row in cur.fetchall()]
+        cur.execute(_ENTRY_LINK_LIFECYCLE_SQL, {"native_ids": native_ids})
+        lifecycle = [dict(row) for row in cur.fetchall()]
+        cur.execute(_ENTRY_LINK_RECEIPTS_SQL, {"order_ids": order_ids})
+        receipts = [dict(row) for row in cur.fetchall()]
+    links, stats = plan_entry_position_links(
+        orders, positions, fills, lifecycle, receipts, settled_before=settled_before,
+    )
+    stats["applied_fills"] = 0
+    stats["update_conflict"] = 0
+    applied = []
+    for link in links:
+        if apply:
+            cur.execute("SAVEPOINT entry_position_link")
+            cur.execute(_ENTRY_LINK_UPDATE_SQL, {
+                "position_id": link["position_id"], "ids": link["fill_ids"],
+                "order_id": link["order_id"],
+            })
+            if cur.rowcount != len(link["fill_ids"]):
+                updated = cur.rowcount
+                cur.execute("ROLLBACK TO SAVEPOINT entry_position_link")
+                stats["update_conflict"] += 1
+                log.warning(
+                    "entry_position_link_update_conflict: position_id=%s live_order_id=%s "
+                    "expected=%d updated=%s — rolled back this link",
+                    link["position_id"], link["order_id"], len(link["fill_ids"]), updated,
+                )
+                continue
+            cur.execute("RELEASE SAVEPOINT entry_position_link")
+            stats["applied_fills"] += len(link["fill_ids"])
+            log.info(
+                "entry_position_linked: position_id=%s live_order_id=%s fill_ids=%s",
+                link["position_id"], link["order_id"], link["fill_ids"],
+            )
+        stats["linked_orders"] += 1
+        stats["linked_fills"] += len(link["fill_ids"])
+        applied.append(link)
+    return applied, stats
+
+
+def link_entry_fill_positions_observe() -> None:
+    """Run the #2174 entry->position linker isolated from the other reconciler duties."""
+    try:
+        conn = psycopg2.connect(DB_DSN)
+        try:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                _links, stats = link_entry_fill_positions(cur)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        log.info("entry_position_link_done: %s", stats)
+    except Exception:
+        log.exception(
+            "entry_position_link_failed: no matched_position_id written this cycle; "
+            "established reconciliation was not interrupted"
+        )
+
+
 if __name__ == "__main__":
     reconcile_once()
     link_native_entry_rejections_observe()
+    link_entry_fill_positions_observe()
     reconcile_entry_finality_observe()
     reconcile_fill_webhook_gaps()
