@@ -95,7 +95,7 @@
       "engine/src/tradovate/trading.py": "sha256:de283ddb226ddf001460097e0348d805f8d73a86258d59ba6f1e20546d7175d9",
       "engine/src/tradovate/websocket.py": "sha256:5a017679e12c419c27ff54c3d545608ab12f9ff8baab37108aa094cf59fd8fe7",
       "engine/src/utils/trading_calendar.py": "sha256:b5d60b0427db9907f16e2d32437486315e94efa7af91a77088fddc21ebcede81",
-      "scripts/execution_verify.py": "sha256:726121aef04479782c53689b3b2f5b192ac9b55b88ef3ec33a643fd641c54ec4"
+      "scripts/execution_verify.py": "sha256:9fd86fd06750e0f2936d67f70825963d26864c07f247832ed246175268d18e32"
     },
     "acknowledgments": [
       {
@@ -127,6 +127,12 @@
         "file": "engine/src/live/execution_contract.py",
         "status": "changed",
         "reason": "#1901 GAP-1 fixup: classify_drift reports provenance_only_drift for best_session/session_selected_window/refined_run_id changes; report classification only, no order/fill/bracket/sizing/timing effect"
+      },
+      {
+        "date": "2026-10-09",
+        "file": "scripts/execution_verify.py",
+        "status": "changed",
+        "reason": "#2180: execution_verify audit counterfactual drops the #590 entry-session grace (180s->0) to match live's new pre-session refusal; verifier-only, cannot alter live orders/fills/brackets/sizing/timing"
       }
     ],
     "hash_rule": "sha256 over {detected source encoding, normalized AST}; source is parsed from raw bytes with compile(..., PyCF_ONLY_AST) so PEP 263 / BOM detection matches the interpreter; files must be plain UTF-8 (no BOM, no non-UTF-8 coding cookie) or check fails with unsupported_source_encoding."
