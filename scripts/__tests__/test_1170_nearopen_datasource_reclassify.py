@@ -35,8 +35,8 @@ DATE = date(2026, 7, 21)
 BASE_TF = "5m"
 
 
-def _trade(opened_at, suspect=False, pnl=50.0):
-    return {"opened_at": opened_at, "entry_suspect": suspect, "pnl": pnl}
+def _trade(opened_at, suspect=False, pnl=50.0, position_id=7):
+    return {"opened_at": opened_at, "entry_suspect": suspect, "pnl": pnl, "position_id": position_id}
 
 
 def _raw(*times):
@@ -51,17 +51,26 @@ def _boom():  # a fetcher that must never be invoked when the cheap gates fail
     raise AssertionError("raw_signal_fetcher must not be called when cheap gates fail")
 
 
-# #2180: live's own signal bar comes from its live_signal_decisions receipt (candidate_time =
-# the executor's emitted _bar_time). Default: the in-session 13:25 bucket (entry probe 13:31).
-_LIVE_1325 = [{"candidate_time": pd.Timestamp("2026-07-21 13:25:00"), "action": "Buy"}]
+# #2180: live's own signal bar comes ONLY through durable linkage (position -> entry fills ->
+# live_orders.decision_fingerprint -> live_signal_decisions). Default: a resolved chain whose
+# receipt is the in-session 13:25 bucket (entry probe 13:31).
+def _chain(candidate_time="2026-07-21 13:25:00", action="Buy", status="resolved"):
+    return {"status": status, "candidate_time": pd.Timestamp(candidate_time) if candidate_time else None,
+            "action": action}
+
+
+def _resolver(chain_by_pid=None):
+    return lambda pids: {pid: (chain_by_pid or {}).get(pid, _chain()) for pid in pids}
+
+
 _DEFAULT = object()
 
 
-def _call(cat, expl, trades, fetcher, receipts=_DEFAULT, mtf=False):
-    receipts = _LIVE_1325 if receipts is _DEFAULT else receipts
+def _call(cat, expl, trades, fetcher, resolver=_DEFAULT, mtf=False):
+    resolver = _resolver() if resolver is _DEFAULT else resolver
     return pma.reclassify_nearopen_datasource_phantom(
         cat, expl, trades, STRAT_RTH, DATE, BASE_TF, fetcher,
-        live_signal_receipts=receipts, multi_timeframe=mtf)
+        live_entry_chain_resolver=resolver, multi_timeframe=mtf)
 
 
 def test_nearopen_with_nearby_raw_reclassified():
@@ -147,50 +156,120 @@ def test_empty_live_trades_untouched():
 
 
 # ---------------------------------------------------------------------------
-# #2180 (Sol r2): live's OWN signal bar must be entryable; unknown → fail loud.
+# #2180 (Sol r2/r3): live's OWN signal bar, by durable linkage, must be entryable.
 # ---------------------------------------------------------------------------
 
 
-def test_sol_live_entered_masked_pre_session_bar_stays_fbug():
-    """Live entered ON the pre-session 13:20 bar (the catch-up came back): a nearby raw 13:20
-    signal must not excuse it."""
+def test_linked_pre_session_receipt_stays_fbug():
+    """Live's entry order is linked to the masked 13:20 receipt (the catch-up came back): a
+    nearby raw 13:20 signal must not excuse it."""
     from src.live.session import get_session_config
 
     assert not pma._signal_is_live_entryable(pd.Timestamp("2026-07-21 13:20"), get_session_config(), "5m")
     cat, expl = _call("F_BUG_PHANTOM_TRADES", "phantom", [_trade("2026-07-21 13:30:21")],
-                      _raw("2026-07-21 13:20:00"),
-                      receipts=[{"candidate_time": pd.Timestamp("2026-07-21 13:20:00"), "action": "Buy"}])
+                      _raw("2026-07-21 13:20:00"), resolver=_resolver({7: _chain("2026-07-21 13:20:00")}))
     assert cat == "F_BUG_PHANTOM_TRADES" and expl == "phantom"
 
 
-def test_no_receipt_stays_fbug():
-    for receipts in (None, []):
-        cat, _ = _call("F_BUG_PHANTOM_TRADES", "x", [_trade("2026-07-21 13:30:21")], _boom, receipts=receipts)
+def test_unresolved_or_ambiguous_chain_stays_fbug():
+    for status in ("unresolved", "ambiguous"):
+        cat, _ = _call("F_BUG_PHANTOM_TRADES", "x", [_trade("2026-07-21 13:30:21")], _boom,
+                       resolver=_resolver({7: _chain(status=status)}))
         assert cat == "F_BUG_PHANTOM_TRADES"
 
 
-def test_unknown_multi_timeframe_stays_fbug():
-    cat, _ = _call("F_BUG_PHANTOM_TRADES", "x", [_trade("2026-07-21 13:30:21")], _boom, mtf=None)
+def test_missing_linkage_inputs_stay_fbug():
+    trade = [_trade("2026-07-21 13:30:21")]
+    for resolver in (None, lambda pids: None, lambda pids: {}, lambda pids: 1 / 0):
+        cat, _ = _call("F_BUG_PHANTOM_TRADES", "x", trade, _boom, resolver=resolver)
+        assert cat == "F_BUG_PHANTOM_TRADES"
+    cat, _ = _call("F_BUG_PHANTOM_TRADES", "x", [_trade("2026-07-21 13:30:21", position_id=None)], _boom)
+    assert cat == "F_BUG_PHANTOM_TRADES"
+    cat, _ = _call("F_BUG_PHANTOM_TRADES", "x", trade, _boom, mtf=None)
     assert cat == "F_BUG_PHANTOM_TRADES"
 
 
-def test_receipt_after_fill_or_too_old_is_not_live_evidence():
-    late = [{"candidate_time": pd.Timestamp("2026-07-21 13:31:00"), "action": "Buy"}]
-    old = [{"candidate_time": pd.Timestamp("2026-07-21 12:40:00"), "action": "Buy"}]
-    for receipts in (late, old):
-        cat, _ = _call("F_BUG_PHANTOM_TRADES", "x", [_trade("2026-07-21 13:30:21")], _boom, receipts=receipts)
-        assert cat == "F_BUG_PHANTOM_TRADES"
-
-
-def test_latest_matching_receipt_is_the_live_signal_bar():
-    """The latest same-action receipt at/before the fill wins: an older masked receipt does not
-    taint an in-session one, and an opposite-action in-session receipt is not evidence."""
+def test_linked_receipt_action_mismatch_stays_fbug():
     trade = dict(_trade("2026-07-21 13:30:21"), action="Buy")
-    mixed = [{"candidate_time": pd.Timestamp("2026-07-21 13:20:00"), "action": "Buy"},
-             {"candidate_time": pd.Timestamp("2026-07-21 13:25:00"), "action": "Buy"}]
-    cat, _ = _call("F_BUG_PHANTOM_TRADES", "x", [trade], _raw("2026-07-21 13:20:00"), receipts=mixed)
-    assert cat == "B_DATA_SOURCE"
-    wrong_side = [{"candidate_time": pd.Timestamp("2026-07-21 13:20:00"), "action": "Buy"},
-                  {"candidate_time": pd.Timestamp("2026-07-21 13:25:00"), "action": "Sell"}]
-    cat, _ = _call("F_BUG_PHANTOM_TRADES", "x", [trade], _boom, receipts=wrong_side)
+    cat, _ = _call("F_BUG_PHANTOM_TRADES", "x", [trade], _boom,
+                   resolver=_resolver({7: _chain(action="Sell")}))
     assert cat == "F_BUG_PHANTOM_TRADES"
+
+
+# ---- loader: real SQL through SQLAlchemy (in-memory SQLite, same expanding-IN statements) ----
+
+
+def _db(fills, orders, decisions, positions=((7, 431, 1),)):
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+
+    eng = create_engine("sqlite://")
+    with eng.begin() as c:
+        c.execute(text("CREATE TABLE live_positions (id INTEGER, live_strategy_id INTEGER, quantity INTEGER)"))
+        c.execute(text("CREATE TABLE nt_executions (id INTEGER, matched_position_id INTEGER, side TEXT, "
+                       "matched_order_id INTEGER, classification TEXT, nt_time TEXT)"))
+        c.execute(text("CREATE TABLE live_orders (id INTEGER, live_strategy_id INTEGER, created_at TEXT, "
+                       "decision_fingerprint TEXT)"))
+        c.execute(text("CREATE TABLE live_signal_decisions (id INTEGER, live_strategy_id INTEGER, "
+                       "decision_fingerprint TEXT, candidate_time TEXT, action TEXT)"))
+        for r in positions:
+            c.execute(text("INSERT INTO live_positions VALUES (:a,:b,:c)"), dict(zip("abc", r)))
+        for n, r in enumerate(fills):
+            c.execute(text("INSERT INTO nt_executions VALUES (:i,:a,:b,:c,:d,:e)"),
+                      dict(i=n, **dict(zip("abcde", r))))
+        for r in orders:
+            c.execute(text("INSERT INTO live_orders VALUES (:a,:b,:c,:d)"), dict(zip("abcd", r)))
+        for n, r in enumerate(decisions):
+            c.execute(text("INSERT INTO live_signal_decisions VALUES (:i,:a,:b,:c,:d)"),
+                      dict(i=n, **dict(zip("abcd", r))))
+    return sessionmaker(bind=eng)()
+
+
+_FILL = (7, "long", 101, None, "2026-07-21 13:30:21")
+_ORDER = (101, 431, "2026-07-21 13:30:20", "fp-1320")
+_LINKED_1320 = (431, "fp-1320", "2026-07-21 13:20:00", "Buy")
+_UNRELATED_1325 = (431, "fp-1325", "2026-07-21 13:25:00", "Buy")
+
+
+def _with_loader(db):
+    return lambda pids: pma.load_entry_signal_chains(db, 431, pids)
+
+
+def test_sol_r3_unrelated_later_receipt_cannot_excuse_linked_masked_receipt():
+    """Sol r3: linked receipt 13:20 (non-entryable) + an unrelated same-action 13:25 receipt with a
+    different fingerprint + raw 13:20 → F_BUG (selection is by fingerprint, never by time)."""
+    db = _db([_FILL], [_ORDER], [_LINKED_1320, _UNRELATED_1325])
+    chains = pma.load_entry_signal_chains(db, 431, [7])
+    assert chains[7]["status"] == "resolved" and chains[7]["decision_fingerprint"] == "fp-1320"
+    cat, _ = _call("F_BUG_PHANTOM_TRADES", "x", [dict(_trade("2026-07-21 13:30:21"), action="Buy")],
+                   _raw("2026-07-21 13:20:00"), resolver=_with_loader(db))
+    assert cat == "F_BUG_PHANTOM_TRADES"
+
+
+def test_linked_in_session_receipt_reclassifies():
+    order = (101, 431, "2026-07-21 13:30:20", "fp-1325")
+    db = _db([_FILL], [order], [_LINKED_1320, _UNRELATED_1325])
+    cat, _ = _call("F_BUG_PHANTOM_TRADES", "x", [dict(_trade("2026-07-21 13:30:21"), action="Buy")],
+                   _raw("2026-07-21 13:20:00"), resolver=_with_loader(db))
+    assert cat == "B_DATA_SOURCE"
+
+
+def test_loader_fail_closed_shapes():
+    cases = {
+        "null fingerprint": _db([_FILL], [(101, 431, "2026-07-21 13:30:20", None)], [_UNRELATED_1325]),
+        "missing receipt": _db([_FILL], [_ORDER], [_UNRELATED_1325]),
+        "no linked fill": _db([], [_ORDER], [_LINKED_1320]),
+        "fill without order link": _db([(7, "long", None, None, "2026-07-21 13:30:21")], [_ORDER], [_LINKED_1320]),
+        "foreign-strategy order": _db([_FILL], [(101, 999, "2026-07-21 13:30:20", "fp-1320")], [_LINKED_1320]),
+        "foreign-strategy receipt": _db([_FILL], [_ORDER], [(999, "fp-1320", "2026-07-21 13:25:00", "Buy")]),
+        "ambiguous fingerprints": _db([_FILL, (7, "long", 102, None, "2026-07-21 13:30:22")],
+                                      [_ORDER, (102, 431, "2026-07-21 13:30:20", "fp-1325")],
+                                      [_LINKED_1320, _UNRELATED_1325]),
+        "position of another strategy": _db([_FILL], [_ORDER], [_LINKED_1320], positions=((7, 999, 1),)),
+    }
+    for name, db in cases.items():
+        chain = pma.load_entry_signal_chains(db, 431, [7])[7]
+        assert chain["status"] != "resolved", name
+        cat, _ = _call("F_BUG_PHANTOM_TRADES", "x", [_trade("2026-07-21 13:30:21")],
+                       _raw("2026-07-21 13:25:00"), resolver=_with_loader(db))
+        assert cat == "F_BUG_PHANTOM_TRADES", name
