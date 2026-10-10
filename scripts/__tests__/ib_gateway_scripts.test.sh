@@ -178,6 +178,21 @@ check "missing DROP fails --check" '[[ $rc -eq 1 ]]'
 fw > /dev/null 2>&1; fw --check > /dev/null 2>&1; rc=$?
 check "apply rebuilds a tampered chain" '[[ $rc -eq 0 && "$("$SCRATCH/ipt6" -S RALPH-IBG | tail -1)" == "-A RALPH-IBG -j DROP" ]]'
 check "no RALPH-IBG-NEW chain left behind" '! "$SCRATCH/ipt6" -S RALPH-IBG-NEW >/dev/null 2>&1'
+# Interrupted repair: INPUT already points at a COMPLETE RALPH-IBG-NEW and the
+# old chain is gone. Recovery must never flush the chain traffic relies on.
+set_state() { printf '%s' "$2" > "$IPT_STATE_DIR/$1.json"; }
+NEWJUMP="-p tcp -m multiport --dports 14001,9000,5900,5800,4001 -j RALPH-IBG-NEW"
+set_state v4 "{\"order\":[\"INPUT\"],\"rules\":{\"INPUT\":[\"$NEWJUMP\"],\"RALPH-IBG-NEW\":[\"-i lo -j RETURN\",\"-i tailscale0 -j RETURN\",\"-j DROP\"]}}"
+IPT_TRACE="$SCRATCH/trace4"; : > "$IPT_TRACE"
+printf '#!/bin/bash\necho "$*" >> %s\nIPT_STATE="$IPT_STATE_DIR/v4.json" exec python3 %s "$@"\n' "$IPT_TRACE" "$SCRATCH/ipt.py" > "$SCRATCH/ipt4t"; chmod +x "$SCRATCH/ipt4t"
+IBG_IPTABLES="$SCRATCH/ipt4t" IBG_IP6TABLES="$SCRATCH/ipt6" fakeroot_fw > /dev/null 2>&1
+fw --check > /dev/null 2>&1; rc=$?
+check "interrupted repair (complete NEW, old gone) recovers" '[[ $rc -eq 0 ]] && ! "$SCRATCH/ipt4" -S RALPH-IBG-NEW >/dev/null 2>&1'
+check "a referenced complete NEW chain is never flushed" '! grep -q -- "-F RALPH-IBG-NEW" "$IPT_TRACE"'
+# Incomplete NEW still referenced by INPUT: torn down, then rebuilt complete.
+set_state v4 "{\"order\":[\"INPUT\"],\"rules\":{\"INPUT\":[\"$NEWJUMP\"],\"RALPH-IBG-NEW\":[\"-i lo -j RETURN\"]}}"
+fw > /dev/null 2>&1; fw --check > /dev/null 2>&1; rc=$?
+check "interrupted repair (incomplete NEW, referenced) recovers" '[[ $rc -eq 0 ]] && ! "$SCRATCH/ipt4" -S RALPH-IBG-NEW >/dev/null 2>&1 && [[ $("$SCRATCH/ipt4" -S INPUT | grep -c RALPH-IBG) -eq 1 ]]'
 
 echo "── 6. ib-gateway-guard.sh"
 NOTIFY_LOG="$SCRATCH/notify.log"

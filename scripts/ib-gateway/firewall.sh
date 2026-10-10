@@ -53,9 +53,10 @@ case "${1:-}" in
 esac
 
 expected_chain() {
-    printf '%s\n' "-N $CHAIN" "-A $CHAIN -i lo -j RETURN" "-A $CHAIN -i tailscale0 -j RETURN" "-A $CHAIN -j DROP"
+    local c="${1:-$CHAIN}"
+    printf '%s\n' "-N $c" "-A $c -i lo -j RETURN" "-A $c -i tailscale0 -j RETURN" "-A $c -j DROP"
 }
-jump_spec() { printf '%s\n' "-A INPUT -p tcp -m multiport --dports $PORTS -j $CHAIN"; }
+jump_spec() { printf '%s\n' "-A INPUT -p tcp -m multiport --dports $PORTS -j ${1:-$CHAIN}"; }
 
 ipt() { "${IBG_SUDO[@]}" "$IPT" -w "$@"; }
 
@@ -112,11 +113,22 @@ apply_family() {
     local args=()
     if [[ "$(ipt -S "$CHAIN" 2>/dev/null)" != "$(expected_chain)" ]]; then
         # Build the replacement first, point traffic at it, then retire the old.
-        ipt -S "$NEW_CHAIN" > /dev/null 2>&1 && { ipt -F "$NEW_CHAIN" && ipt -X "$NEW_CHAIN" || return 1; }
-        ipt -N "$NEW_CHAIN" || return 1
-        ipt -A "$NEW_CHAIN" -i lo -j RETURN || return 1
-        ipt -A "$NEW_CHAIN" -i tailscale0 -j RETURN || return 1
-        ipt -A "$NEW_CHAIN" -j DROP || return 1
+        # A leftover NEW chain means an earlier repair was interrupted. If it is
+        # complete it may be the chain INPUT is relying on right now — reuse it
+        # as-is, never flush it. Only an incomplete one is torn down, after
+        # dropping INPUT's jumps to it (an incomplete chain protects nothing).
+        if ipt -S "$NEW_CHAIN" > /dev/null 2>&1 \
+            && [[ "$(ipt -S "$NEW_CHAIN" 2>/dev/null)" != "$(expected_chain "$NEW_CHAIN")" ]]; then
+            delete_input_rules_except "$(jump_spec "$NEW_CHAIN")" 0 || return 1
+            ipt -F "$NEW_CHAIN" || return 1
+            ipt -X "$NEW_CHAIN" || return 1
+        fi
+        if ! ipt -S "$NEW_CHAIN" > /dev/null 2>&1; then
+            ipt -N "$NEW_CHAIN" || return 1
+            ipt -A "$NEW_CHAIN" -i lo -j RETURN || return 1
+            ipt -A "$NEW_CHAIN" -i tailscale0 -j RETURN || return 1
+            ipt -A "$NEW_CHAIN" -j DROP || return 1
+        fi
         mapfile -t args < <(jump_args "$NEW_CHAIN")
         ipt -I INPUT 1 "${args[@]}" || return 1
         if ipt -S "$CHAIN" > /dev/null 2>&1; then
