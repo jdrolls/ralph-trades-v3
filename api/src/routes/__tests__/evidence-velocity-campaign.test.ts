@@ -9,7 +9,8 @@ const queryValues: unknown[][] = [];
 const sql = ((parts: TemplateStringsArray, ...values: unknown[]) => {
   queries.push(parts.join('?'));
   queryValues.push(values);
-  return Promise.resolve(responses.shift() ?? []);
+  const next = responses.shift() ?? [];
+  return next instanceof Error ? Promise.reject(next) : Promise.resolve(next);
 }) as any;
 mock.module('../db', () => ({ sql }));
 const db = resolve(import.meta.dir, '..', '..', 'db.ts');
@@ -17,6 +18,7 @@ mock.module(db, () => ({ sql }));
 mock.module(db.replace(/\.ts$/, ''), () => ({ sql }));
 
 let router: any;
+let routeModule: any;
 let catalogRouter: any;
 const auth = { authorization: `Bearer ${process.env.RALPH_API_INTERNAL_SECRET}` };
 const now = new Date('2026-09-08T16:00:00Z');
@@ -52,7 +54,20 @@ function healthyResponses(overrides: Record<string, any> = {}) {
     overrides.capacity ?? [{ configured_numbered_accounts: 8, active_bench_accounts: 8, occupied_active_bench_seats: 2, cold_spares: 6, safe_capacity_ceiling: null, measured_at: null }],
     overrides.reverseCheck ?? [], overrides.canaryConfig ?? [], overrides.canaryEvents ?? [],
     overrides.activationModes ?? activationModes(), overrides.activationTransitions ?? [], overrides.activationDrill ?? [],
+    // Session peers default to the evaluated window; tests add older rows explicitly.
+    overrides.sessionPeers ?? (overrides.plans ?? [{ id: 11, mode: 'observe', input_as_of: now.toISOString(), applied_at: null }]),
+    // The RTH witness runs after the batch (it is memoized; the cache resets per test).
+    overrides.rthSessions ?? weekdaySessions('2026-07-01', '2026-09-08'),
   ];
+}
+// #1100: NY dates with RTH live_bars (the completed-session witness), as the route returns them.
+function weekdaySessions(from: string, to: string, holidays: string[] = []) {
+  const rows: { session_date: string }[] = [];
+  for (let day = new Date(`${from}T00:00:00Z`); day <= new Date(`${to}T00:00:00Z`); day.setUTCDate(day.getUTCDate() + 1)) {
+    const date = day.toISOString().slice(0, 10);
+    if (day.getUTCDay() !== 0 && day.getUTCDay() !== 6 && !holidays.includes(date)) rows.push({ session_date: date });
+  }
+  return rows;
 }
 // #1240: the ten #1100 activation stages as the migration seeds them — stages 1-2
 // armed, 3-10 disarmed. `armed` names the contiguous prefix that should be enabled.
@@ -107,11 +122,13 @@ const campaign = async (rows: any[]) => {
 };
 
 beforeAll(async () => {
-  router = (await import('../evidence-velocity-campaign')).default;
+  routeModule = await import('../evidence-velocity-campaign');
+  router = routeModule.default;
   catalogRouter = (await import('../forward-test')).default;
 });
 beforeEach(() => {
   setSystemTime(now); responses = []; queries.length = 0; queryValues.length = 0;
+  routeModule.resetRthSessionCacheForTests();
 });
 afterEach(() => setSystemTime());
 
@@ -204,14 +221,113 @@ describe('authenticated evidence-velocity campaign projection', () => {
     ]));
   });
 
-  test('derives controller cycles in Mountain time instead of comparing exact timestamps', async () => {
-    responses = healthyResponses({ plans: [
-      { id: 11, plan_hash: 'plan-a', mode: 'observe', generated_at: '2026-01-15T08:00:00.000Z', input_as_of: '2026-01-15T07:30:00.000Z', body: {} },
-      { id: 10, plan_hash: 'plan-b', mode: 'observe', generated_at: '2026-01-15T23:40:00.000Z', input_as_of: '2026-01-15T23:30:00.000Z', body: {} },
+  test('keys controller cycles on the completed RTH session, not the Mountain calendar date', async () => {
+    // Same Mountain date (2026-01-15), different sessions: 02:30 ET is Wed's session, 18:30 ET is Thu's.
+    responses = healthyResponses({ rthSessions: weekdaySessions('2026-01-01', '2026-01-16'), plans: [
+      { id: 11, plan_hash: 'plan-a', mode: 'observe', generated_at: '2026-01-15T23:40:00.000Z', input_as_of: '2026-01-15T23:30:00.000Z', body: {} },
+      { id: 10, plan_hash: 'plan-b', mode: 'observe', generated_at: '2026-01-15T08:00:00.000Z', input_as_of: '2026-01-15T07:30:00.000Z', body: {} },
     ] });
-    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
-    expect(body.controller.cycle_runs).toEqual({ '2026-01-15': 2 });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json() as any;
+    expect(body.controller.cycle_runs).toEqual({ '2026-01-14': 1, '2026-01-15': 1 });
+    expect(body.controller.duplicate_cycle).toBe(false);
+    const check = body.slo.checks.find((check: any) => check.id === 'controller_exactly_one_plan_per_mountain_cycle');
+    expect(check).toMatchObject({ ok: true, evidence: { cycle_key: 'completed_ny_rth_session', plan_sessions: { 10: '2026-01-14', 11: '2026-01-15' } } });
+  });
+
+  test('two inputs for one RTH session on different Mountain dates are a duplicate cycle', async () => {
+    // Both represent Tue 2026-09-01's completed session: 00:30Z = Tue 20:30 ET / Tue 18:30 MT,
+    // 06:30Z = Wed 02:30 ET / Wed 00:30 MT — different Mountain dates, one session.
+    responses = healthyResponses({ plans: [
+      { id: 21, mode: 'observe', input_as_of: '2026-09-02T06:30:00Z', applied_at: null, recorded_write_count: 0 },
+      { id: 20, mode: 'observe', input_as_of: '2026-09-02T00:30:00Z', applied_at: null, recorded_write_count: 0 },
+    ] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json() as any;
+    expect(body.controller.cycle_runs).toEqual({ '2026-09-01': 2 });
+    expect(body.controller.duplicate_cycle).toBe(true);
+    expect(body.slo.alerts).toContain('duplicate_controller_cycle');
     expect(body.slo.stop_conditions).toContain('controller_exactly_one_plan_per_mountain_cycle');
+    const check = body.slo.checks.find((check: any) => check.id === 'controller_exactly_one_plan_per_mountain_cycle');
+    expect(check.evidence.duplicate_session_plan_ids).toEqual({ '2026-09-01': [21, 20] });
+  });
+
+  test('Friday post-close and Monday post-close inputs are distinct cycles across the weekend', async () => {
+    responses = healthyResponses({ plans: [
+      { id: 31, mode: 'observe', input_as_of: '2026-09-01T00:30:00Z', applied_at: null, recorded_write_count: 0 }, // Mon 08-31 20:30 ET
+      { id: 30, mode: 'observe', input_as_of: '2026-08-29T00:30:00Z', applied_at: null, recorded_write_count: 0 }, // Fri 08-28 20:30 ET
+    ] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json() as any;
+    expect(body.controller.cycle_runs).toEqual({ '2026-08-28': 1, '2026-08-31': 1 });
+    expect(body.slo.stop_conditions).not.toContain('controller_exactly_one_plan_per_mountain_cycle');
+  });
+
+  test('a Monday pre-close input still represents Friday and duplicates its cycle', async () => {
+    responses = healthyResponses({ plans: [
+      { id: 31, mode: 'observe', input_as_of: '2026-08-31T14:00:00Z', applied_at: null, recorded_write_count: 0 }, // Mon 10:00 ET
+      { id: 30, mode: 'observe', input_as_of: '2026-08-29T00:30:00Z', applied_at: null, recorded_write_count: 0 },
+    ] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json() as any;
+    expect(body.controller.cycle_runs).toEqual({ '2026-08-28': 2 });
+    expect(body.slo.stop_conditions).toContain('controller_exactly_one_plan_per_mountain_cycle');
+  });
+
+  test('finds a same-session cycle older than the 20-row display window', async () => {
+    // 20 distinct post-close sessions are evaluated; plan 1 (beyond the window) re-ran the oldest session.
+    const sessions = weekdaySessions('2026-08-10', '2026-09-04').map((row) => row.session_date);
+    const window = sessions.map((date, index) => ({ id: 100 + index, mode: 'observe', applied_at: null, recorded_write_count: 0,
+      input_as_of: new Date(`${date}T20:30:00-04:00`).toISOString() })).reverse();
+    expect(window).toHaveLength(20);
+    const older = { id: 1, mode: 'observe', applied_at: null, recorded_write_count: 0, input_as_of: '2026-08-11T01:00:00Z' }; // Mon 08-10 21:00 ET
+    responses = healthyResponses({ plans: window, sessionPeers: [...window, older] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json() as any;
+    expect(body.controller.cycle_runs['2026-08-10']).toBe(2);
+    expect(body.controller.duplicate_cycle).toBe(true);
+    const check = body.slo.checks.find((check: any) => check.id === 'controller_exactly_one_plan_per_mountain_cycle');
+    expect(check).toMatchObject({ ok: false, evidence: { duplicate_session_plan_ids: { '2026-08-10': [100, 1] } } });
+    // Without the older peer the same window is exactly one cycle per session.
+    responses = healthyResponses({ plans: window });
+    const clean = await (await router.request('/api/forward-test/campaign', { headers: auth })).json() as any;
+    expect(clean.slo.stop_conditions).not.toContain('controller_exactly_one_plan_per_mountain_cycle');
+  });
+
+  test('a holiday observe rerun is advisory, but an unresolvable session fails closed', async () => {
+    const rthSessions = weekdaySessions('2026-08-01', '2026-09-08', ['2026-09-07']);
+    responses = healthyResponses({ rthSessions, plans: [
+      { id: 61, mode: 'observe', input_as_of: '2026-09-08T00:30:00Z', applied_at: null, recorded_write_count: 0 }, // Labor Day 20:30 ET
+      { id: 60, mode: 'observe', input_as_of: '2026-09-05T00:30:00Z', applied_at: null, recorded_write_count: 0 }, // Fri 09-04 20:30 ET
+    ] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json() as any;
+    const check = body.slo.checks.find((check: any) => check.id === 'controller_exactly_one_plan_per_mountain_cycle');
+    expect(check).toMatchObject({ ok: true, evidence: { cycle_runs: { '2026-09-04': 1 }, weekend_observe_plan_ids: [61] } });
+    routeModule.resetRthSessionCacheForTests(); // same witness key, different bar set
+    responses = healthyResponses({ rthSessions: [], plans: [{ id: 60, mode: 'observe', input_as_of: '2026-09-05T00:30:00Z', applied_at: null, recorded_write_count: 0 }] });
+    const unresolved = await (await router.request('/api/forward-test/campaign', { headers: auth })).json() as any;
+    expect(unresolved.slo.checks.find((check: any) => check.id === 'controller_exactly_one_plan_per_mountain_cycle'))
+      .toMatchObject({ ok: false, evidence: { invalid_cycle_plan_ids: [60] } });
+  });
+
+  test('memoizes the RTH session witness for the TTL and never caches an error', async () => {
+    const witnessQueries = () => queries.filter((query) => query.includes('FROM live_bars')).length;
+    const withoutWitness = () => healthyResponses().slice(0, -1);
+    await campaign(healthyResponses());
+    expect(witnessQueries()).toBe(1);
+    setSystemTime(new Date(now.getTime() + routeModule.RTH_SESSION_CACHE_TTL_MS - 1));
+    await campaign(withoutWitness()); // inside the TTL: served from the memo
+    expect(witnessQueries()).toBe(1);
+    setSystemTime(new Date(now.getTime() + routeModule.RTH_SESSION_CACHE_TTL_MS));
+    await campaign(healthyResponses()); // TTL elapsed: re-queried
+    expect(witnessQueries()).toBe(2);
+    // A failed witness query fails closed and is not stored.
+    routeModule.resetRthSessionCacheForTests();
+    responses = [...withoutWitness(), new Error('live_bars timeout')];
+    expect((await router.request('/api/forward-test/campaign', { headers: auth })).status).toBe(500);
+    expect(witnessQueries()).toBe(3);
+    await campaign(healthyResponses());
+    expect(witnessQueries()).toBe(4);
+  });
+
+  test('a malformed RTH session witness row is a data-contract failure', async () => {
+    responses = healthyResponses({ rthSessions: [{ session_date: '09/04/2026' }] });
+    expect((await router.request('/api/forward-test/campaign', { headers: auth })).status).toBe(500);
   });
 
   test('keeps proven weekend observations advisory without hiding their historical records', async () => {
@@ -230,7 +346,7 @@ describe('authenticated evidence-velocity campaign projection', () => {
     { recorded_write_count: undefined }, { recorded_write_count: null }, { recorded_write_count: '0' },
     { recorded_write_count: 1 }, { mode: 'bounded_write' }, { mode: 'campaign' },
     { applied_at: '2026-08-30T05:30:00Z' }, { applied_at: undefined },
-    { cycle_date: '2026-08-28' }, { input_as_of: 'invalid' },
+    { input_as_of: 'invalid' },
   ]) test(`weekend plan fails closed with ${JSON.stringify(extra)}`, async () => {
     responses = healthyResponses({ plans: [
       { id: 50, input_as_of: now.toISOString(), mode: 'observe', applied_at: null },
@@ -537,7 +653,14 @@ describe('authenticated evidence-velocity campaign projection', () => {
   test('does not contain phantom controller, audit, capacity, remediation, or target columns', async () => {
     responses = healthyResponses();
     expect((await router.request('/api/forward-test/campaign', { headers: auth })).status).toBe(200);
-    expect(queries).toHaveLength(16);
+    expect(queries).toHaveLength(18);
+    expect(queries[16]).toContain('FROM evidence_velocity_daily_plans p CROSS JOIN bounds');
+    expect(queries[16]).not.toMatch(/LIMIT \d+`?$/);
+    expect(queries[17]).toContain('SELECT DISTINCT (b.bar_start_utc AT TIME ZONE \'America/New_York\')::date::text AS session_date');
+    expect(queries[17]).toContain('FROM live_bars b');
+    expect(queries[17]).toContain('b.captured_at >= ?::timestamptz');
+    expect(queryValues[17]).toEqual(['2026-08-17T00:00:00Z', '2026-08-17T00:00:00Z']);
+    expect(queries[3]).not.toContain('America/Denver');
     expect(queries[13]).toContain('FROM campaign_activation_modes');
     expect(queries[14]).toContain('FROM campaign_activation_transitions');
     expect(queries[15]).toContain('FROM campaign_activation_drill_runs');
@@ -561,7 +684,6 @@ describe('authenticated evidence-velocity campaign projection', () => {
     expect(queries[2]).toContain('AS fingerprint_in_current_catalog');
     expect(queries[2]).toContain('t.execution_fingerprint=e.execution_fingerprint');
     expect(queries[2]).toContain('WHERE t.snapshot_id=? AND t.archetype_key=e.archetype_key\n        ) ORDER BY');
-    expect(queries[3]).toContain("((input_as_of AT TIME ZONE 'America/Denver')::date)::text AS cycle_date");
     expect(queries[9]).toContain("COALESCE(broker_account_name,name) ~ '^SimRalph-[0-9]+$'");
     expect(queries[9]).toContain('FROM campaign_safe_capacity_measurements');
     const sqlText = queries.join('\n');
