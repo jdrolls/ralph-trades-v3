@@ -59,8 +59,9 @@
       "engine/src/core/firm_news_calendar.py": "sha256:bf7d6b67a1293f3d1997cc62e5c30f1e07e622328f461d45550f94d3cf814c9c",
       "engine/src/crosstrade/__init__.py": "sha256:4f5ed7c7eeae92d4af60592d0bdec2c5847f9a3a229adf0117c7c59eede3680b",
       "engine/src/crosstrade/auth.py": "sha256:549401d750146b0427e2735f063e3f864dcc55cd2bcbe486ae4f1fe4d2b185b9",
-      "engine/src/crosstrade/client.py": "sha256:75badf8db96e114475251992e55c5a3f37f63f3388a3bf538d0b0cba91b05f37",
+      "engine/src/crosstrade/client.py": "sha256:ecbff3624b01e22e15c9f658f6c76aa5219c7bd755f5079ca3feab37c355b227",
       "engine/src/crosstrade/trading.py": "sha256:bd4d8fb67baa474fdc80bc09a4cc8d8f83e02e57dd28a5b50a3d16099116a7da",
+      "engine/src/crosstrade/transport_health.py": "sha256:4722af5850ca441971d543e892aa9760234c3a394d127ae06fb056315f01f98c",
       "engine/src/data/resampling.py": "sha256:7c2d06c184daccf7e1baff5b25f2c090ab02174a835b3b89c73038b19dc67360",
       "engine/src/database/connection.py": "sha256:69b7d105d449ad3fee415da1cefe1c97830461ae9c80296ac4a582e1e559a883",
       "engine/src/live/__init__.py": "sha256:4f5ed7c7eeae92d4af60592d0bdec2c5847f9a3a229adf0117c7c59eede3680b",
@@ -77,7 +78,7 @@
       "engine/src/live/copy_episode.py": "sha256:320517b346551e14281834d2cacaa5b9741f540d5056c8b2ed74ee1135e7e00c",
       "engine/src/live/execution_contract.py": "sha256:334cc1cf587f91e98bd86d4f4e4a1cabd556798888ee16f9b83eab0017308d37",
       "engine/src/live/execution_ledger.py": "sha256:b0f9a15bc588289a5bc660d336119d0a9b73c2c918d99629416716c677095528",
-      "engine/src/live/executor.py": "sha256:117a6c8752138128064d0709203b98ae2a348d232edad87f91e5a724ae786af0",
+      "engine/src/live/executor.py": "sha256:91ff30b8ad5b2b7ccf1ff5518e100f124251107241d944a78c3890faeeef07ec",
       "engine/src/live/feature_router.py": "sha256:dbd9af58eeb1518e095ca5ecd5429e3b0230b0ee1c155539efb26dfeb4dd9885",
       "engine/src/live/risk.py": "sha256:94442d03fb5e77ac5d9432f4aafac02a85959802b6e8af28731d349a9fa8b1d5",
       "engine/src/live/session.py": "sha256:6378e9ad48ed28e0f10236c7c4761ddc8d7b109b62a0e5b8f4174c2fe5b0c6b6",
@@ -175,6 +176,36 @@
         "file": "engine/src/core/firm_configs.py",
         "status": "changed",
         "reason": "#2200 (PR #2210): firm_configs.py pre-market rule resolution (account_prefixes, get_premarket_rules_for_firm/_account, is_known_rejection_error) and Bulenox known_rejection_errors. Consumed only by the out-of-repo PreMarketCheck skill; nothing in engine/src or scripts reads these fields, so orders/fills/brackets/sizing/timing are unaffected."
+      },
+      {
+        "date": "2026-10-18",
+        "file": "engine/src/crosstrade/client.py",
+        "status": "changed",
+        "reason": "#2201: observation-only CrossTrade transport-health detector (sync, exception-swallowing hooks in _request/__init__, new transport_health.py) and an executor alert notifier wired as a detached callback; no change to order placement, retries, timeouts, return values, or await points on the request path"
+      },
+      {
+        "date": "2026-10-18",
+        "file": "engine/src/crosstrade/transport_health.py",
+        "status": "new",
+        "reason": "#2201: observation-only CrossTrade transport-health detector (sync, exception-swallowing hooks in _request/__init__, new transport_health.py) and an executor alert notifier wired as a detached callback; no change to order placement, retries, timeouts, return values, or await points on the request path"
+      },
+      {
+        "date": "2026-10-18",
+        "file": "engine/src/live/executor.py",
+        "status": "changed",
+        "reason": "#2201: observation-only CrossTrade transport-health detector (sync, exception-swallowing hooks in _request/__init__, new transport_health.py) and an executor alert notifier wired as a detached callback; no change to order placement, retries, timeouts, return values, or await points on the request path"
+      },
+      {
+        "date": "2026-10-18",
+        "file": "engine/src/crosstrade/transport_health.py",
+        "status": "changed",
+        "reason": "#2201: observation-only CrossTrade transport-health detector (sync, exception-swallowing hooks in _request/__init__, new transport_health.py) and an executor alert notifier wired as a detached callback; no change to order placement, retries, timeouts, return values, or await points on the request path"
+      },
+      {
+        "date": "2026-10-18",
+        "file": "engine/src/live/executor.py",
+        "status": "changed",
+        "reason": "#2201: observation-only CrossTrade transport-health detector and its executor alert notifier (dedup/ack store errors fail toward paging); no change to order placement, retries, timeouts, return values or raised exceptions."
       }
     ],
     "hash_rule": "sha256 over {detected source encoding, normalized AST}; source is parsed from raw bytes with compile(..., PyCF_ONLY_AST) so PEP 263 / BOM detection matches the interpreter; files must be plain UTF-8 (no BOM, no non-UTF-8 coding cookie) or check fails with unsupported_source_encoding."
@@ -239,6 +270,18 @@
     {
       "ref": "engine/src/live/executor.py::CANDIDATE_EVIDENCE_SHUTDOWN_FLUSH_S",
       "reason": "#2191 shutdown flush budget for observe-only decision-receipt writes; cannot change orders"
+    },
+    {
+      "ref": "engine/src/crosstrade/transport_health.py::KIND_AUTH",
+      "reason": "#2201 transport-health observation constant/type; classifies failures for operator alerting only, never read by order/retry/timeout logic"
+    },
+    {
+      "ref": "engine/src/crosstrade/transport_health.py::KIND_UNAVAILABLE",
+      "reason": "#2201 transport-health observation constant/type; classifies failures for operator alerting only, never read by order/retry/timeout logic"
+    },
+    {
+      "ref": "engine/src/crosstrade/transport_health.py::AlertCallback",
+      "reason": "#2201 transport-health observation constant/type; classifies failures for operator alerting only, never read by order/retry/timeout logic"
     }
   ],
   "waived_callees": [
@@ -521,6 +564,18 @@
     {
       "ref": "engine/src/live/executor.py::StrategyExecutor._send_broker_contradiction_page",
       "reason": "operator notification (Telegram + alert_fires audit + nt_rejection_events row); output only"
+    },
+    {
+      "ref": "engine/src/crosstrade/client.py::CrossTradeClient._observe_failure",
+      "reason": "#2201 sustained-outage detector: synchronous, exception-swallowing observation of request outcomes for operator alerting; never alters return values, raises, retries, or timing"
+    },
+    {
+      "ref": "engine/src/crosstrade/client.py::CrossTradeClient._observe_success",
+      "reason": "#2201 sustained-outage detector: synchronous, exception-swallowing observation of request outcomes for operator alerting; never alters return values, raises, retries, or timing"
+    },
+    {
+      "ref": "engine/src/crosstrade/transport_health.py::classify_status",
+      "reason": "#2201 sustained-outage detector: synchronous, exception-swallowing observation of request outcomes for operator alerting; never alters return values, raises, retries, or timing"
     }
   ],
   "components": {
@@ -4031,7 +4086,7 @@
         {
           "path": "engine/src/crosstrade/client.py",
           "symbol": "CrossTradeClient._request",
-          "sha256": "sha256:3271b83242d63daa7f8a9ec4d6a718daf15d9e877155c855f8c9180b1f874a7f"
+          "sha256": "sha256:00005a5dbf253ac401d0747b9d07a03b1da61c62baa6bb3005d1e9da9ccd6584"
         },
         {
           "path": "engine/src/crosstrade/client.py",
@@ -4056,7 +4111,7 @@
         {
           "path": "engine/src/crosstrade/client.py",
           "symbol": "CrossTradeClient.__init__",
-          "sha256": "sha256:61c3e915f233b028572a22d4dbe605d8d60184543bfe7a8b924befefd72ce125"
+          "sha256": "sha256:9a7e4ceacd29358f19edefb4567da3f9c061903af980c198b7f620137de195c3"
         },
         {
           "path": "engine/src/crosstrade/client.py",
@@ -4194,7 +4249,25 @@
           "sha256": "sha256:51a89bdae95cca47d85dc406a24fd376e06163bdfa298193a4c8b88215329eaa"
         }
       ],
-      "acknowledgments": []
+      "acknowledgments": [
+        {
+          "date": "2026-10-18",
+          "version": "crosstrade_webhook/v4.2:json:market_limit_stop",
+          "reason": "#2201: observation-only CrossTrade transport-health detector (sync, exception-swallowing hooks in _request/__init__, new transport_health.py) and an executor alert notifier wired as a detached callback; no change to order placement, retries, timeouts, return values, or await points on the request path",
+          "symbols": [
+            "engine/src/crosstrade/client.py::CrossTradeClient._request",
+            "engine/src/crosstrade/client.py::CrossTradeClient.__init__"
+          ]
+        },
+        {
+          "date": "2026-10-18",
+          "version": "crosstrade_webhook/v4.2:json:market_limit_stop",
+          "reason": "#2201: observation-only CrossTrade transport-health detector (sync, exception-swallowing hooks in _request/__init__, new transport_health.py) and an executor alert notifier wired as a detached callback; no change to order placement, retries, timeouts, return values, or await points on the request path",
+          "symbols": [
+            "engine/src/crosstrade/client.py::CrossTradeClient._request"
+          ]
+        }
+      ]
     },
     "bracket_sizing_quantity": {
       "recorded_version": "bracket_sizing/v2",
