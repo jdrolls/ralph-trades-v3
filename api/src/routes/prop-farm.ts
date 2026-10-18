@@ -9,6 +9,7 @@ import { sql } from '../db';
 import { authMiddleware } from '../middleware/auth';
 import { computeDrawdownRemaining, FIRM_TRAILING_DRAWDOWN, getProfitTargetAmount } from '../lib/firm-rules';
 import { decoratePayoutSnapshots } from '../lib/payout-snapshot-freshness';
+import { assertFollowerProductPermitted, ProductNotPermittedError, touchesFollowerRouting } from '../lib/follower-product-guard';
 import { DEFAULT_OFFSET_MAX, DEFAULT_PAGE, MODES, parseBoundedInt, parseEnum } from '../lib/query-params';
 
 const router = new Hono();
@@ -207,7 +208,11 @@ router.post('/api/prop-farm/accounts', async (c) => {
   const seededBalance = current_balance || account_size;
 
   try {
-    const result = await sql`
+    // #2200: write + entitlement check are one transaction; a denial or a
+    // check error rolls the insert back (fail closed).
+    const result = await sql.begin(async (tx) => {
+      const q = tx as unknown as typeof sql;
+      const inserted = await q`
       INSERT INTO prop_farm_accounts (
         firm, account_name, account_size, drawdown_type, winner_id,
         sim_account_id, strategy_type, instrument, status,
@@ -221,8 +226,14 @@ router.post('/api/prop-farm/accounts', async (c) => {
       )
       RETURNING *
     `;
+      if (inserted[0]?.id != null) await assertFollowerProductPermitted(q, Number(inserted[0].id));
+      return inserted;
+    });
     return c.json(result[0]);
   } catch (error) {
+    if (error instanceof ProductNotPermittedError) {
+      return c.json({ error: error.message, code: error.code }, 422);
+    }
     // #1986 normalized identity is intentionally user-visible, rather than a
     // generic 500 from the legacy create surface.
     if (typeof error === 'object' && error && (error as { code?: unknown }).code === '23505') {
@@ -259,13 +270,30 @@ router.put('/api/prop-farm/accounts/:id', async (c) => {
     return c.json({ error: 'No fields to update' }, 400);
   }
 
-  const result = await sql`
-    UPDATE prop_farm_accounts
-    SET ${sql(updates as Record<string, string | number | boolean | null>, ...Object.keys(updates))},
-        updated_at = NOW()
-    WHERE id = ${id}
-    RETURNING *
-  `;
+  // #2200: a change that can attach, re-point, or revive a follower is checked
+  // against enabled live seats on the post-write values, in the same
+  // transaction (denial or check error rolls back). Benign fields skip it.
+  const routingChange = touchesFollowerRouting(Object.keys(updates));
+  let result;
+  try {
+    result = await sql.begin(async (tx) => {
+      const q = tx as unknown as typeof sql;
+      const updated = await q`
+        UPDATE prop_farm_accounts
+        SET ${q(updates as Record<string, string | number | boolean | null>, ...Object.keys(updates))},
+            updated_at = NOW()
+        WHERE id = ${id}
+        RETURNING *
+      `;
+      if (routingChange && updated.length > 0) await assertFollowerProductPermitted(q, Number(updated[0].id));
+      return updated;
+    });
+  } catch (error) {
+    if (error instanceof ProductNotPermittedError) {
+      return c.json({ error: error.message, code: error.code }, 422);
+    }
+    throw error;
+  }
 
   if (result.length === 0) {
     return c.json({ error: 'Account not found' }, 404);

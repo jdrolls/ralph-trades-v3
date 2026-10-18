@@ -2,7 +2,7 @@ import type postgres from 'postgres';
 import type { SQL } from '../db';
 import { canonicalRequestDigest, classifyIdempotency, type FastActivationRequest, type IdempotencyClassification } from './fast-activation-contract';
 import { verifyServerCopierRoute, type CopierCoverage } from './copier-coverage';
-import { classifyDirectGates } from './operator-activation-policy';
+import { classifyDirectGates, PRODUCT_NOT_PERMISSIONED, productPermissionRefusal } from './operator-activation-policy';
 import { getProfitTargetAmount, type SeatFollower } from './firm-rules';
 import { validateContractSize } from './live-strategy-config';
 
@@ -534,6 +534,7 @@ export async function activatePropFarm(request: FastActivationRequest, actor: st
       const safety = first(await db`
         SELECT w.instrument_id, live_strategy_gate_codes(ls.id) AS gate_codes,
           live_strategy_activation_eligibility_for_values(ls.id, jsonb_build_object('is_enabled', TRUE)) AS eligibility,
+          live_strategy_product_permission_denials(ls.winner_id, ls.sim_account_id) AS product_denials,
           live_strategy_configuration_snapshot(ls.id) AS snapshot,
           live_strategy_configuration_fingerprint(ls.id) AS fingerprint,
           EXISTS (SELECT 1 FROM live_strategies x JOIN winners wx ON wx.id=x.winner_id WHERE x.sim_account_id=ls.sim_account_id AND x.is_enabled=TRUE AND x.id<>ls.id AND wx.instrument_id=w.instrument_id) AS slot_collision,
@@ -546,6 +547,10 @@ export async function activatePropFarm(request: FastActivationRequest, actor: st
       if (!/^sha256:[0-9a-f]{64}$/.test(fingerprint)) throw new ActivationError('blocked', 'fingerprint_missing', 'configuration fingerprint is unavailable');
       const gates = gateCodes(safety.gate_codes).filter((gate) => !['assignment_disabled', 'role_not_live'].includes(gate));
       const eligibility = safety.eligibility && typeof safety.eligibility === 'object' ? safety.eligibility as Record<string, unknown> : {};
+      // #2200: entitlement is non-waivable in both modes; name it before the
+      // generic normal-eligibility / database-policy refusals.
+      const productRefusal = productPermissionRefusal(safety.product_denials);
+      if (productRefusal) throw new ActivationError('blocked', PRODUCT_NOT_PERMISSIONED, productRefusal);
       let revision = 0;
       let authorizationId: number | null = null;
       // Normal activation must also retire an earlier direct grant so revision 0

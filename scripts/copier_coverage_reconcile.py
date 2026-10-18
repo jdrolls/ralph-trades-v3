@@ -26,6 +26,18 @@ if str(_ENGINE_DIR) not in sys.path:
 
 from src.live.stale_tick_detector import canonical_nt_contract
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+# #2200: entitlement resolution is shared with the reject learner, never re-implemented.
+from product_permissions import (  # noqa: E402
+    ProductPermissions,
+    db_session as _product_permissions_session,
+    load_product_permissions,
+    resolve_permission,
+)
+
 
 _ACCOUNT_ELEMENT = re.compile(r"^Account\d+$")
 _TRUE = "true"
@@ -651,6 +663,30 @@ def parse_copier_tabs(xml_text: str) -> list[CopierTab]:
     return tabs
 
 
+def _product_permission_finding(
+    permissions: ProductPermissions, follower: str, firm: str, root: str, detail: str,
+    firm_disallowed: Collection[tuple[str, str]] = (),
+) -> Optional[Finding]:
+    """#2200: CRITICAL when the follower firm/account is explicitly not entitled.
+
+    Resolution follows the SQL order, #1324 ban included (so a firm-wide permit
+    never masks a published ban). Any (firm, product) pair under a #1324 ban is
+    already reported as ``firm_disallowed`` and is not paged twice, whatever the
+    resolution scope. Unknown (no
+    row) is allowed by policy — the same owner decision as the SQL gate.
+    """
+    resolution = resolve_permission(permissions, firm, follower, root, firm_disallowed)
+    banned = {(item_firm.strip().lower(), symbol.strip().upper()) for item_firm, symbol in firm_disallowed}
+    if not resolution.denied or (firm.strip().lower(), root.strip().upper()) in banned:
+        # The pair already pages as firm_disallowed; never double-page it.
+        return None
+    return Finding(
+        "product_not_permissioned",
+        f"{detail} scope={resolution.scope} source={resolution.source}",
+        "CRITICAL",
+    )
+
+
 def _matching_tabs(seat: Seat, tabs: Sequence[CopierTab]) -> list[CopierTab]:
     master = normalize_account(seat.master)
     root = seat.instrument_root
@@ -676,6 +712,7 @@ def evaluate(
     today: Optional[date] = None,
     active_followers: Optional[Collection[str]] = None,
     front_contracts: Optional[Mapping[str, str]] = None,
+    product_permissions: Optional[ProductPermissions] = None,
 ) -> Evaluation:
     """Evaluate all coverage checks without I/O or wall-clock access.
 
@@ -687,12 +724,18 @@ def evaluate(
     an armed tab no recognized seat covers that still mirrors to one of them is
     CRITICAL, not a WARNING orphan (#2099).  ``front_contracts`` maps root ->
     production-resolved front contract, used only to annotate such tabs.
+    ``product_permissions`` (#2200) adds the entitlement check per seat; None
+    skips it (pure callers), an unavailable set is a WARNING, never clean.
     """
     if not tabs:
         raise ValueError("cannot evaluate zero copier tabs")
 
     critical: list[Finding] = []
     warning: list[Finding] = []
+    if product_permissions is not None and not product_permissions.available:
+        warning.append(Finding(
+            "product_permissions_unavailable", product_permissions.unavailable_reason, "WARNING",
+        ))
     disallowed = {
         (item.firm.strip().lower(), item.symbol.strip().upper())
         for item in policy
@@ -760,6 +803,13 @@ def evaluate(
 
         if (seat.firm.strip().lower(), root) in disallowed:
             critical.append(Finding("firm_disallowed", seat_detail, "CRITICAL"))
+        if product_permissions is not None and product_permissions.available:
+            denied = _product_permission_finding(
+                product_permissions, seat.follower, seat.firm, root,
+                f"live_strategy_id={seat.live_strategy_id} {seat_detail}", disallowed,
+            )
+            if denied is not None:
+                critical.append(denied)
         if seat.status.strip().lower() == "eval":
             if seat.eval_start_date is None:
                 warning.append(Finding("missing_eval_start_date", seat_detail, "WARNING"))
@@ -1020,6 +1070,7 @@ def _gate_evaluation(
     executor_contract: str,
     follower: Optional[str] = None,
     firm: Optional[str] = None,
+    product_permissions: Optional[ProductPermissions] = None,
 ) -> Evaluation:
     """Evaluate exact contract coverage plus C1/C2/C3 for a deploy target.
 
@@ -1030,6 +1081,9 @@ def _gate_evaluation(
     nor a matching enabled seat is available, only C1 could be evaluated — the
     gate reports `insufficient_input` and BLOCKS rather than silently passing on
     a check it never actually performed.
+
+    #2200: with ``product_permissions`` supplied, each target must also be
+    entitled to the product; an unreadable entitlement table BLOCKS the gate.
     """
     normalized = normalize_account(master)
     root = symbol_root_from_instrument_id(symbol)
@@ -1095,6 +1149,16 @@ def _gate_evaluation(
             critical.append(Finding("follower_off", detail, "CRITICAL"))
         if (target_firm.strip().lower(), root) in disallowed:
             critical.append(Finding("firm_disallowed", detail, "CRITICAL"))
+        if product_permissions is not None and product_permissions.available:
+            denied = _product_permission_finding(
+                product_permissions, target_follower, target_firm, root, detail, disallowed,
+            )
+            if denied is not None:
+                critical.append(denied)
+    if product_permissions is not None and not product_permissions.available:
+        critical.append(Finding(
+            "product_permissions_unavailable", product_permissions.unavailable_reason, "CRITICAL",
+        ))
     return Evaluation(tuple(critical), (), len(targets), len(tabs))
 
 
@@ -1180,6 +1244,8 @@ def main() -> int:
         xml_text = args.xml_file.read_text(encoding="utf-8") if args.xml_file else fetch_xml(args.nt_host)
         tabs = parse_copier_tabs(xml_text)
         seats, policies, recent, active_followers = load_db_state_with_followers()
+        with _product_permissions_session() as permissions_db:
+            product_permissions = load_product_permissions(permissions_db)
         if args.check_seat:
             executor_contract = resolve_executor_contract(
                 args.check_instrument, ref_date=observed_at,
@@ -1188,6 +1254,7 @@ def main() -> int:
                 args.check_seat, args.check_instrument, seats, tabs, policies,
                 executor_contract,
                 follower=args.check_follower, firm=args.check_firm,
+                product_permissions=product_permissions,
             )
             route = _gate_route_payload(
                 args.check_seat, args.check_instrument, args.check_follower, tabs,
@@ -1212,6 +1279,7 @@ def main() -> int:
             today=observed_at.date(),
             active_followers=active_followers,
             front_contracts=resolve_front_contracts_for_tabs(tabs, ref_date=observed_at),
+            product_permissions=product_permissions,
         )
     except Exception as exc:
         return _fatal(str(exc), args.json)

@@ -1417,6 +1417,7 @@ export type EligibilityGateCode =
   | 'execution_failed'
   | 'quarantined'
   | 'inactive_account'
+  | 'product_not_permissioned'
   | string;
 
 export interface ActivationPreview {

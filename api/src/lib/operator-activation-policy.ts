@@ -29,3 +29,24 @@ export function classifyDirectGates(gates: readonly string[], taxonomyRows: read
   }
   return { warnings: warnings.sort(), operationalState: operationalState.sort(), authorizableGates: authorizableGates.sort() };
 }
+
+/** #2200: SQL-owned, non-waivable entitlement gate (follower firm/account cannot trade the product). */
+export const PRODUCT_NOT_PERMISSIONED = 'product_not_permissioned';
+
+/**
+ * #2200: returns a human-readable refusal when the SQL
+ * `live_strategy_product_permission_denials(winner_id, sim_account_id)` result
+ * (a JSON array of denied active followers) is non-empty, else null. The gate is
+ * enforced only at activation edges — never inside the eligibility functions the
+ * continuation guard calls on every executor write. A non-array value is treated
+ * as "no denial" because the DB trigger remains the fail-closed backstop.
+ */
+export function productPermissionRefusal(denials: unknown): string | null {
+  if (!Array.isArray(denials) || denials.length === 0) return null;
+  const named = denials.map((raw) => {
+    const item = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
+    const account = typeof item.account_name === 'string' && item.account_name.trim() ? item.account_name.trim() : `pfa#${String(item.prop_farm_account_id ?? '?')}`;
+    return `${String(item.firm ?? '?')}/${account} cannot trade ${String(item.product_root ?? '?')} (${String(item.scope ?? '?')}:${String(item.source ?? '?')})`;
+  });
+  return `follower not entitled to this product — ${named.join('; ')}`;
+}

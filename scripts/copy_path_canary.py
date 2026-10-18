@@ -38,6 +38,8 @@ if _SCRIPT_DIR not in sys.path:
 # that disagreed with copier_coverage_reconcile (#1380) about which route is
 # armed would let the hourly reconciler and the canary reach opposite verdicts
 # about the same tab.
+# #2200: broker reject vocabulary is owned by firm_configs; the reconciler's
+# import has already put engine/ on sys.path.
 from copier_coverage_reconcile import (
     CopierTab,
     _same_contract,
@@ -45,6 +47,7 @@ from copier_coverage_reconcile import (
     parse_copier_tabs,
     symbol_root_from_copier_instrument,
 )
+from src.core.firm_configs import is_known_rejection_error  # noqa: E402
 
 # --- Verdicts -------------------------------------------------------------
 # PASS / FAIL_NO_MIRROR are copier verdicts. LAYER1_NO_LEADER_FILL is a
@@ -54,6 +57,10 @@ from copier_coverage_reconcile import (
 VERDICT_PASS = "PASS"
 VERDICT_FAIL_NO_MIRROR = "FAIL_NO_MIRROR"
 VERDICT_FAIL_PARITY = "FAIL_MIRROR_PARITY"
+# #2200: the follower leg reached the broker and was REJECTED (e.g. Rithmic RMS
+# "Product code not permissioned"). The copier did its job; the operator must
+# look at entitlement, not the copier tab.
+VERDICT_FAIL_FOLLOWER_REJECTED = "FAIL_FOLLOWER_REJECTED"
 VERDICT_LAYER1 = "LAYER1_NO_LEADER_FILL"
 VERDICT_LAYER1_UNOBSERVED = "LAYER1_NO_LEADER_FILL_OBSERVED"
 VERDICT_SKIP = "SKIP"
@@ -349,11 +356,54 @@ def fits_completion_deadline(
     return finish <= completion_deadline_for(now)
 
 
-def classify_verdict(leader_fills: int, mirror_fills: int) -> str:
-    """No leader fill is a Layer-1 failure and never a copier verdict."""
+def classify_verdict(
+    leader_fills: int, mirror_fills: int, follower_reject: Optional[str] = None,
+) -> str:
+    """No leader fill is a Layer-1 failure and never a copier verdict.
+
+    With no mirror fill, an observed broker reject on the follower leg (#2200)
+    is FAIL_FOLLOWER_REJECTED rather than FAIL_NO_MIRROR.
+    """
     if leader_fills <= 0:
         return VERDICT_LAYER1
-    return VERDICT_PASS if mirror_fills > 0 else VERDICT_FAIL_NO_MIRROR
+    if mirror_fills > 0:
+        return VERDICT_PASS
+    return VERDICT_FAIL_FOLLOWER_REJECTED if follower_reject else VERDICT_FAIL_NO_MIRROR
+
+
+def follower_reject_reason(
+    db: object, follower: str, symbol: str, since: datetime,
+) -> Optional[str]:
+    """The follower's most recent broker reject for this root since `since`, else None.
+
+    Reads the authoritative NT order-event feed (``nt_order_events``). A reject row
+    with no native text still counts — the order was refused — and says so.
+    """
+    row = db.execute(_text("""
+        SELECT native_reason, order_state
+          FROM nt_order_events
+         WHERE account = :account
+           AND UPPER(SPLIT_PART(BTRIM(instrument), ' ', 1)) = :symbol
+           AND order_state IN ('Rejected', 'Reject')
+           AND nt_time >= :since
+         ORDER BY nt_time DESC, id DESC
+         LIMIT 1
+    """), {"account": follower, "symbol": symbol.upper(), "since": since}).fetchone()
+    if row is None:
+        return None
+    native = _row_value(row, "native_reason")
+    if isinstance(native, str) and native.strip():
+        return native.strip()
+    return f"order {_row_value(row, 'order_state')} (no native reason recorded)"
+
+
+def _follower_rejected_reason(pair: "Pair", native: str) -> str:
+    known = is_known_rejection_error(native, firm=pair.firm) or is_known_rejection_error(native)
+    kind = "known broker reject" if known else "unclassified broker reject"
+    return (
+        f"leader filled but {pair.follower} ({pair.firm}) order was REJECTED by the broker — "
+        f"{kind}; check account entitlement, not the copier: reason={native}"
+    )
 
 
 def assess_roundtrip_parity(
@@ -1280,14 +1330,33 @@ async def execute_canary(
             trader, pair, instrument_id, symbol, db, started,
         )
         orders_placed += flatten_orders
-        verdict = classify_verdict(leader_fills, mirror_fills)
+        follower_reject: Optional[str] = None
+        reject_note = ""
+        if mirror_fills <= 0:
+            try:
+                # SAVEPOINT: a failed lookup must not leave the session's
+                # transaction aborted for the tagging/exposure writes that follow.
+                begin_nested = getattr(db, "begin_nested", None)
+                if callable(begin_nested):
+                    with begin_nested():
+                        follower_reject = follower_reject_reason(db, pair.follower, symbol, started)
+                else:
+                    follower_reject = follower_reject_reason(db, pair.follower, symbol, started)
+            except Exception as reject_exc:
+                # Unreadable reject feed: keep the conservative copier verdict
+                # but say the reject classification could not be performed.
+                reject_note = f"follower reject lookup unavailable: {reject_exc}"
+        verdict = classify_verdict(leader_fills, mirror_fills, follower_reject)
         reason = {
             VERDICT_PASS: f"mirror observed on {pair.follower}",
             VERDICT_FAIL_NO_MIRROR: (
                 f"leader filled but {pair.follower} showed no mirror within "
                 f"{mirror_wait_seconds}s — copy path is broken"
             ),
+            VERDICT_FAIL_FOLLOWER_REJECTED: _follower_rejected_reason(pair, follower_reject or ""),
         }.get(verdict, verdict)
+        if reject_note:
+            reason = f"{reason}; {reject_note}"
         leader_receipt = mirror_receipt = None
         # Each source/follower fill may land on opposite edges of the configured
         # pessimistic slippage allowance. Two legs therefore permit at most
@@ -1543,6 +1612,8 @@ def _output_lines(outcome: CanaryOutcome, include_json: bool) -> list[str]:
         )
     if outcome.verdict == VERDICT_FAIL_NO_MIRROR:
         lines.append(f"🚨 ALARM: copy-path-canary FAIL_NO_MIRROR — {outcome.reason}")
+    elif outcome.verdict == VERDICT_FAIL_FOLLOWER_REJECTED:
+        lines.append(f"🚨 ALARM: copy-path-canary FAIL_FOLLOWER_REJECTED — {outcome.reason}")
     elif outcome.verdict == VERDICT_FAIL_PARITY:
         lines.append(f"🚨 ALARM: copy-path-canary FAIL_MIRROR_PARITY — {outcome.reason}")
     elif outcome.verdict == VERDICT_LAYER1:
