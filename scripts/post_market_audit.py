@@ -1803,6 +1803,137 @@ def resolve_disabled_all_session_ids(
     return {sid for sid in sids if sid not in enabled and sid not in active}, None
 
 
+# #2203 — prefix for the explained Category-I gate of a seat that is enabled but
+# NOT entry-eligible. Display/JSONL text only; never a DB column value.
+ENTRY_INELIGIBLE_GATE_PREFIX = "entry_ineligible"
+
+
+def _entry_ineligible_gate_label(eligibility) -> str:
+    """Render ``entry_ineligible:<codes>`` from ``live_strategy_entry_eligibility``.
+
+    ``eligibility`` is the function's JSONB (dict from psycopg2, or a JSON
+    string). Gate codes come verbatim from the DB contract — this never
+    re-derives eligibility. Falls back to the authorization state, then to
+    ``unspecified``, so the label is never empty.
+    """
+    payload = eligibility
+    if isinstance(payload, (str, bytes)):
+        try:
+            payload = json.loads(payload)
+        except (TypeError, ValueError):
+            payload = None
+    codes: list[str] = []
+    auth_state = None
+    if isinstance(payload, Mapping):
+        raw_codes = payload.get("gate_codes")
+        if isinstance(raw_codes, (list, tuple)):
+            codes = [str(c) for c in raw_codes if c not in (None, "")]
+        auth_state = payload.get("authorization_state")
+    if not codes and auth_state not in (None, ""):
+        codes = [f"authorization_{auth_state}"]
+    if not codes:
+        codes = ["unspecified"]
+    return f"{ENTRY_INELIGIBLE_GATE_PREFIX}:{','.join(codes)}"
+
+
+def load_entry_ineligible_strategy_gates(db, strategy_ids) -> dict[int, str]:
+    """#2203 — enabled live seats the executor refuses to load, keyed to a gate label.
+
+    Uses the SAME DB contract as the executor's strategy load
+    (``engine/src/live/executor.py`` — ``ls.role <> 'live' OR
+    live_strategy_entry_eligible(ls.id)``): only ``role = 'live'`` rows are
+    eligibility-gated, and only a literal ``FALSE`` counts as ineligible. A NULL
+    result is ambiguous and stays alerting. Raises on query failure; callers own
+    the fail-safe.
+    """
+    ids = sorted({int(s) for s in strategy_ids})
+    if not ids:
+        return {}
+    rows = db.execute(text("""
+        SELECT ls.id,
+               live_strategy_entry_eligible(ls.id) AS eligible,
+               live_strategy_entry_eligibility(ls.id) AS eligibility
+        FROM live_strategies ls
+        WHERE ls.id = ANY(:ids)
+          AND ls.is_enabled = TRUE
+          AND ls.role = 'live'
+    """), {"ids": ids}).fetchall()
+    gates: dict[int, str] = {}
+    for sid, eligible, eligibility in rows:
+        if eligible is False:
+            gates[int(sid)] = _entry_ineligible_gate_label(eligibility)
+    return gates
+
+
+def resolve_entry_ineligible_strategy_gates(
+    session_factory, strats, active_strategy_ids, excluded_strategy_ids=(),
+) -> tuple[dict[int, str], str | None]:
+    """Return ({sid: entry_ineligible gate label}, fail-safe note or None).
+
+    Seats with same-day live positions/orders are never treated as ineligible:
+    the executor demonstrably loaded them, so the current (audit-time)
+    eligibility cannot explain their session. ``excluded_strategy_ids``
+    (e.g. #2103 disabled-all-session seats) are already non-alerting. On any
+    read failure no seat is treated as ineligible (Category I stays fail-loud).
+    """
+    sids = {int(s[0]) for s in strats}
+    db = None
+    try:
+        db = session_factory()
+        gates = load_entry_ineligible_strategy_gates(db, sids)
+    except Exception as exc:  # noqa: BLE001 — fail-safe toward alerting
+        return {}, (
+            f"entry-eligibility read unavailable ({exc}) — treating every "
+            "enabled seat as entry-eligible; Category I stays fail-loud"
+        )
+    finally:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:  # noqa: BLE001
+                pass
+    skip = {int(s) for s in active_strategy_ids} | {int(s) for s in excluded_strategy_ids}
+    return {sid: gate for sid, gate in gates.items() if sid in sids and sid not in skip}, None
+
+
+def extract_entry_ineligible_observations(
+    categories: MutableMapping[str, list[dict]],
+    entry_ineligible_gates: Mapping[int, str] | None,
+) -> list[dict]:
+    """#2203 — move I_SUPPRESSION_DIVERGENCE rows of entry-ineligible seats out.
+
+    The executor never loads an enabled-but-ineligible live seat, so its
+    BT>live gap is an expected, explained miss — not a suppression
+    divergence. Only Category I rows move; every other category (F_*,
+    J_SEAT_NO_LIVE_ACCOUNT ops hint, …) is left in place. Moved rows keep
+    ``original_category`` and gain ``top_gate`` = the entry_ineligible label.
+    """
+    gates = dict(entry_ineligible_gates or {})
+    observations: list[dict] = []
+    if not gates:
+        return observations
+    rows = categories.get("I_SUPPRESSION_DIVERGENCE") if categories else None
+    if not rows:
+        return observations
+    retained = []
+    for row in rows:
+        try:
+            strategy_id = _canonical_strategy_id(row.get("id"))
+        except (AttributeError, TypeError, ValueError):
+            retained.append(row)
+            continue
+        gate = gates.get(strategy_id)
+        if gate is None:
+            retained.append(row)
+            continue
+        observation = dict(row)
+        observation["original_category"] = "I_SUPPRESSION_DIVERGENCE"
+        observation["top_gate"] = gate
+        observations.append(observation)
+    categories["I_SUPPRESSION_DIVERGENCE"] = retained
+    return observations
+
+
 def load_candidate_decision_evidence(
     db, target_date: date, linked_fingerprints=None,
 ) -> tuple[dict[int, list[dict]], str | None]:
@@ -8679,6 +8810,90 @@ def downgrade_signal_divergence_on_live_bar_degradation(
     )
 
 
+def bt_entries_suppressed_by_open_live_window(pre_entries, post_entries, live_trades) -> int:
+    """#2204 — count BT entries the max_positions model dropped on an OPEN live window.
+
+    ``apply_position_window_to_bt_entries`` treats a live position with
+    ``closed_at`` None (still open / unreconciled at audit time) as held through
+    session end. That window is not proven: the exit may simply be unrecorded
+    (e.g. an NT outage). Returns how many suppressed BT entries fall strictly
+    after the open of such a position; 0 means the suppression rests only on
+    closed, bounded windows (or nothing was suppressed).
+    """
+    if not pre_entries or not live_trades:
+        return 0
+    kept_ids = {id(e) for e in (post_entries or [])}
+    suppressed = [e for e in pre_entries if id(e) not in kept_ids]
+    if not suppressed:
+        return 0
+    open_starts = []
+    for lt in live_trades:
+        if lt.get("closed_at") is not None:
+            continue
+        try:
+            open_starts.append(_ts_naive(lt["opened_at"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not open_starts:
+        return 0
+    count = 0
+    for e in suppressed:
+        try:
+            et = _ts_naive(e["time"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if any(et > o for o in open_starts):
+            count += 1
+    return count
+
+
+def downgrade_phantom_on_unattestable_evidence(
+    cat,
+    explanation,
+    strategy_tuple,
+    target_date,
+    open_window_suppressed: int = 0,
+    freshness_fn=_is_data_fresh_for_strategy,
+    live_attested_fallback: bool = False,
+):
+    """#2204 — F_BUG_PHANTOM_TRADES cannot be attested when either:
+
+    (a) the strategy's signal-parity freshness (the SAME probe
+        ``compute_signal_parity`` reports as ``data_freshness``) is ``stale`` —
+        EXCEPT when the BT ran on an attested exact live-bar fallback
+        (#1661/#1671): that stale verdict describes the absent daily parquet,
+        not the bars the BT used, so a phantom on fresh attested bars stays
+        F_BUG (same exemption the #1156 downgrade honours); or
+    (b) the max_positions model suppressed BT entries inside a live-held window
+        whose position is still open/unreconciled at audit time.
+
+    Downgrades to the existing ``G_DATA_QUALITY_DEGRADED`` (NEEDS_REVIEW,
+    visible). Only F_BUG_PHANTOM_TRADES is touched; fresh data with closed
+    positions stays F_BUG. 'unknown' freshness is NOT a downgrade trigger.
+    """
+    if cat != "F_BUG_PHANTOM_TRADES":
+        return cat, explanation
+    reasons = []
+    if open_window_suppressed and int(open_window_suppressed) > 0:
+        n = int(open_window_suppressed)
+        reasons.append(
+            f"[OPEN POSITION WINDOW] {n} BT entr{'y' if n == 1 else 'ies'} suppressed "
+            "inside a live-held window whose position is still open/unreconciled at audit time"
+        )
+    status, reason = (
+        ("attested", None) if live_attested_fallback
+        else freshness_fn(strategy_tuple, target_date)
+    )
+    if status == "stale":
+        reasons.append(f"[PARITY BARS STALE] signal-parity data_freshness=stale ({reason})")
+    if not reasons:
+        return cat, explanation
+    return (
+        "G_DATA_QUALITY_DEGRADED",
+        f"{' '.join(reasons)} {cat}: {explanation}",
+    )
+
+
 def has_live_attested_fallback(source_metadata: Mapping[str, object] | None) -> bool:
     """Return whether source metadata proves the selected live-bar fallback.
 
@@ -9197,6 +9412,7 @@ def compute_signal_parity(
     source_degradation_by_strategy: dict[int, str] | None = None,
     halt_interval_evidence_by_strategy: dict[int, dict] | None = None,
     disabled_all_session_ids: set | None = None,
+    entry_ineligible_gates: Mapping[int, str] | None = None,
 ) -> list[dict]:
     """Per-strategy signal-emission parity (issue #312).
 
@@ -9219,6 +9435,10 @@ def compute_signal_parity(
       - risk_gate_softblock        (#581 — {reason, count, persistent,
                                     span_secs, session_covering}; forensic
                                     telemetry, never a #2022 stop)
+      - entry_ineligible           (#2203 — enabled seat the executor never
+                                    loads; top_gate = ``entry_ineligible:<codes>``,
+                                    an explained miss that never reaches
+                                    Category I / HARD)
 
     Loud-on-empty: every numeric field is an `int`, never `None` masked to
     0; consumers can rely on `>= 1` semantics without `${VAR:-0}` fallback
@@ -9430,6 +9650,21 @@ def compute_signal_parity(
                 top_gate = name
                 break
 
+        # #2203 — an enabled live seat that live_strategy_entry_eligible() rejects
+        # is never loaded by the executor, so its BT>live gap is an expected,
+        # explained miss. Positive evidence only: any same-day emission or fill
+        # proves the executor DID run it, so the audit-time eligibility cannot
+        # explain the session and the row stays fail-loud.
+        entry_ineligible_gate = (entry_ineligible_gates or {}).get(sid)
+        entry_ineligible = (
+            entry_ineligible_gate is not None
+            and not disabled_all_session
+            and emitted == 0
+            and executed == 0
+        )
+        if entry_ineligible:
+            top_gate = entry_ineligible_gate
+
         # #969 — per-strategy protective firm-floor evidence. Only the
         # three PROTECTIVE reasons (config_missing/error excluded per #965).
         # A reason with no parseable span pair gets span_secs=0.0 /
@@ -9514,6 +9749,8 @@ def compute_signal_parity(
             )
             and not loud_config_gate_fired
         )
+        if entry_ineligible and expected_but_not_emitted >= 1:
+            expected_gap_explainable = True
         explainable = emitted_gap_explainable or expected_gap_explainable
 
         # Issue #581 — summarise this seat's risk-gate soft-block run as
@@ -9563,6 +9800,7 @@ def compute_signal_parity(
             "strategy_id": sid,
             "is_bench": is_bench,
             "disabled_all_session": disabled_all_session,
+            "entry_ineligible": entry_ineligible,
             "signals_emitted_today": emitted,
             "signals_executed_today": executed,
             "backtest_signals_today": backtest,
@@ -9636,9 +9874,17 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
         r for r in records
         if not r["is_bench"] and r.get("disabled_all_session")
     ]
+    # #2203 — enabled but NOT entry-eligible: the executor never loads the
+    # seat, so a BT>live gap is an expected, explained miss (never Category I).
+    entry_ineligible = [
+        r for r in records
+        if not r["is_bench"] and not r.get("disabled_all_session")
+        and r.get("entry_ineligible")
+    ]
     non_bench = [
         r for r in records
         if not r["is_bench"] and not r.get("disabled_all_session")
+        and not r.get("entry_ineligible")
     ]
     bench = [r for r in records if r["is_bench"]]
 
@@ -9655,6 +9901,24 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                 f"expect_gap={r['expected_but_not_emitted']})"
                 for r in sorted(disabled_with_gap, key=lambda x: x["strategy_id"])
             )
+        )
+    ineligible_with_gap = [
+        r for r in entry_ineligible
+        if r["emitted_but_not_executed"] > 0 or r["expected_but_not_emitted"] > 0
+    ]
+    if ineligible_with_gap:
+        lines.append(
+            "  ℹ Enabled but NOT entry-eligible — executor never loads these seats "
+            "(expected/explained miss, no Category I/HARD — #2203): "
+            + ", ".join(
+                f"id={r['strategy_id']}(expect_gap={r['expected_but_not_emitted']},"
+                f"top_gate={r['top_gate']})"
+                for r in sorted(ineligible_with_gap, key=lambda x: x["strategy_id"])
+            )
+        )
+        lines.append(
+            "    → ops: an enabled seat that can never enter burns a slot — disable it "
+            "or restore its entry eligibility"
         )
     if not non_bench:
         lines.append("  (no non-bench strategies enabled — nothing to compare)")
@@ -10341,6 +10605,9 @@ def write_signal_parity_jsonl(
                 "is_bench": r["is_bench"],
                 # #2103 — additive: seat was disabled for the whole session.
                 "disabled_all_session": bool(r.get("disabled_all_session", False)),
+                # #2203 — additive: enabled seat the executor never loads.
+                "entry_ineligible": bool(r.get("entry_ineligible", False)),
+                "top_gate": r.get("top_gate"),
                 "matched": r["matched"],
                 "emitted_but_not_executed": r["emitted_but_not_executed"],
                 "expected_but_not_emitted": r["expected_but_not_emitted"],
@@ -11736,6 +12003,15 @@ def main() -> int:
         target_date,
         active_strategy_ids=set(pos_map) | {int(o[0]) for o in orders},
     )
+    # #2203 — enabled live seats that live_strategy_entry_eligible() rejects are
+    # never loaded by the executor; their BT>live gap is an explained miss, not
+    # Category I. Same live-activity override and fail-loud read as #2103.
+    entry_ineligible_gates, entry_eligibility_note = resolve_entry_ineligible_strategy_gates(
+        SyncSessionLocal,
+        strats,
+        active_strategy_ids=set(pos_map) | {int(o[0]) for o in orders},
+        excluded_strategy_ids=disabled_all_session_ids,
+    )
 
     if args.run_backtests:
         print(f"\n⏳ Running backtest signal generation for {len(strats)} strategies...")
@@ -11751,6 +12027,19 @@ def main() -> int:
             "  Strategies disabled for the whole session (informational, no Category I/F): "
             f"{len(disabled_all_session_ids)}"
             + (f" {sorted(disabled_all_session_ids)}" if disabled_all_session_ids else "")
+        )
+    if entry_eligibility_note:
+        print(f"  ⚠ {entry_eligibility_note}")
+    else:
+        print(
+            "  Strategies enabled but NOT entry-eligible (executor never loads them; "
+            f"explained miss, no Category I — #2203): {len(entry_ineligible_gates)}"
+            + (
+                " " + ", ".join(
+                    f"{sid}[{gate}]" for sid, gate in sorted(entry_ineligible_gates.items())
+                )
+                if entry_ineligible_gates else ""
+            )
         )
     print(f"  Strategies with trades: {len([s for s in strats if pos_map.get(s[0])])}")
     print(f"  Total live trades: {sum(len(v) for v in pos_map.values())}")
@@ -11828,6 +12117,7 @@ def main() -> int:
 
         source_metadata = None
         source_error = None
+        pw_open_window_suppressed = 0  # #2204
         if args.run_backtests:
             # Full mode: reconcile raw sources before any resample or strategy code.
             source_key = _source_cache_key(s)
@@ -11911,9 +12201,15 @@ def main() -> int:
                 # byte-identical. Positive-evidence-only (no live position => no-op).
                 _max_positions = s[12] if len(s) > 12 else None
                 if _position_window_applies(_max_positions, len(entries), len(live_trades)):
+                    _pre_pw_entries = list(entries)
                     entries, pw_note = apply_position_window_to_bt_entries(
                         entries, live_trades, _gate_tol
                     )
+                    # #2204 — did the suppression lean on a still-open position?
+                    if pw_note:
+                        pw_open_window_suppressed = bt_entries_suppressed_by_open_live_window(
+                            _pre_pw_entries, entries, live_trades
+                        )
 
             if error and "No data" in error:
                 cat = "G_DATA_QUALITY"
@@ -12021,6 +12317,14 @@ def main() -> int:
                 lambda: _raw_actionable_signal_index(stype, instr, params, target_date),
                 live_entry_chain_resolver=lambda pids, _sid=sid: _entry_signal_chains_readonly(_sid, pids),
                 multi_timeframe=_strategy_is_multi_timeframe(stype),
+            )
+            # #2204 — a surviving bar-derived phantom is unattestable when the
+            # parity freshness is stale or the BT counterfactual was trimmed by a
+            # still-open (unreconciled) live position window → G_DATA_QUALITY_DEGRADED.
+            cat, explanation = downgrade_phantom_on_unattestable_evidence(
+                cat, explanation, s, target_date,
+                open_window_suppressed=pw_open_window_suppressed,
+                live_attested_fallback=has_live_attested_fallback(source_metadata),
             )
 
         # A timeout-originated candidate is material even when the broker was
@@ -12338,6 +12642,7 @@ def main() -> int:
         source_degradation_by_strategy=source_degradation_by_strategy,
         halt_interval_evidence_by_strategy=halt_interval_evidence_by_strategy,
         disabled_all_session_ids=disabled_all_session_ids,
+        entry_ineligible_gates=entry_ineligible_gates,
     )
     parity_lines, parity_findings = render_signal_parity(parity_records)
     for line in parity_lines:
@@ -12465,6 +12770,11 @@ def main() -> int:
         )
     )
     bench_fidelity_observations.extend(bench_finding_observations)
+    # #2203 — classifier BT>live Category I rows for entry-ineligible seats are
+    # explained misses; keep them visible below but out of counts and filing.
+    entry_ineligible_observations = extract_entry_ineligible_observations(
+        categories, entry_ineligible_gates
+    )
 
     # Summary
     for cat in CATEGORY_ROSTER:
@@ -12509,6 +12819,21 @@ def main() -> int:
                 f"{item['original_category']} Strategy {item['id']} "
                 f"({item.get('type', '?')} on {item.get('instr', '?')}, "
                 f"{item.get('account', '?')})"
+            )
+
+    if entry_ineligible_observations:
+        print(
+            "\n  ℹ ENTRY-INELIGIBLE OBSERVATIONS (NON-ALERTING, #2203): "
+            f"{len({item['id'] for item in entry_ineligible_observations})} strategies "
+            "(enabled but never loaded by the executor — expected miss; "
+            "excluded from Category F/I count and issue filing; disable or restore eligibility)"
+        )
+        for item in entry_ineligible_observations:
+            print(
+                "    entry-ineligible observation: "
+                f"{item['original_category']} Strategy {item['id']} "
+                f"({item.get('type', '?')} on {item.get('instr', '?')}, "
+                f"{item.get('account', '?')}) top_gate={item['top_gate']}"
             )
 
     # Acceptable-variance rollup (issue #761 Workstream B): fold benign feed-drift
