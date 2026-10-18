@@ -986,42 +986,91 @@ def mask_signals_to_entry_session(signals, index, entry_session, boundary_grace_
     `SessionConfig.can_enter` is a pure function of (weekday, wall-clock ET time): the
     maintenance-halt gate (`in_cme_maintenance_halt`) and the end-of-session cutoff both
     compare ET wall-clock only, and CME holidays are deliberately not modelled. So we
-    evaluate `can_enter` once per DISTINCT (weekday, hour, minute) — at most 10,080 keys —
-    instead of once per bar, which keeps a multi-year 1m frame cheap.
+    evaluate `can_enter` once per DISTINCT probe key instead of once per bar, which keeps a
+    multi-year 1m frame cheap.
+
+    #2189 — DST. The probe is computed on the ABSOLUTE timeline, exactly like the live
+    executor (`_signal_entry_in_session`) and post_market_audit: `probe_utc = bar_utc +
+    entry_offset`, then converted to ET, and the cache key is that probe's ET (weekday, hour,
+    minute, second). The old code instead added the offset to the bar's wall-clock time, so on
+    a transition night it probed an instant live never sees: 2026-11-01 05:59 UTC (01:59 EDT)
+    enters at 06:00 UTC = 01:00 EST, not "02:00"; 2027-03-14 06:59 UTC (01:59 EST) enters at
+    03:00 EDT, not a non-existent 02:00. The probe's UTC offset is part of the key too, so the
+    two 01:xx hours of a fall-back night never share a cache entry. The grace probe is
+    `probe_utc + grace` on the same absolute timeline and its ET key joins the cache key.
+
+    Each key is evaluated at a real, tz-aware instant with exactly that ET weekday and wall
+    time in the representative week of 2026-06-01 (a Monday; no DST edge, no CME holiday).
+    For every non-grain seat that answer is identical to probing the bar's own instant. CBOT
+    grain seats (`grain_can_enter` / `is_active`) also read the product calendar; keeping
+    the representative week preserves the pre-#2189 contract that holidays are not modelled
+    and avoids a key first seen on a holiday being cached onto every ordinary day — and it
+    keeps the uncached calendar-failure path (weekend/holiday dates) out of the hot loop.
 
     Raises on a malformed session/index; `run_full_backtest` owns the fail-safe.
     """
+    import numpy as np  # type: ignore
     import pandas as pd  # type: ignore
-    from datetime import datetime as _dt, timedelta as _td
+    from datetime import datetime as _dt
     from zoneinfo import ZoneInfo  # type: ignore
 
     et = ZoneInfo("America/New_York")
-    grace = _td(seconds=max(0, int(boundary_grace_secs or 0)))
-    step = _td(seconds=max(0, int(entry_offset_secs or 0)))
+    grace = pd.Timedelta(seconds=max(0, int(boundary_grace_secs or 0)))
+    step = pd.Timedelta(seconds=max(0, int(entry_offset_secs or 0)))
     idx = pd.DatetimeIndex(index)
     if len(signals) != len(idx):
         raise ValueError(
             f"signals length {len(signals)} != index length {len(idx)}; masking is positional")
-    if idx.tz is None:
-        idx_et = idx.tz_localize("UTC").tz_convert(et)
+    if idx.hasnans:
+        # A NaT bar would get groupby code -1 and silently read another bar's verdict.
+        raise ValueError("index contains NaT; cannot evaluate the entry session")
+    idx_utc = idx.tz_localize("UTC") if idx.tz is None else idx.tz_convert("UTC")
+
+    def _et_key_cols(probe_utc, prefix):
+        """ET (weekday, h, m, s, utc-offset-seconds) of each absolute probe instant."""
+        probe_et = probe_utc.tz_convert(et)
+        offset_s = (probe_et.tz_localize(None) - probe_utc.tz_localize(None)) \
+            // pd.Timedelta(seconds=1)
+        return {
+            f"{prefix}dow": np.asarray(probe_et.dayofweek),
+            f"{prefix}h": np.asarray(probe_et.hour),
+            f"{prefix}m": np.asarray(probe_et.minute),
+            f"{prefix}s": np.asarray(probe_et.second),
+            f"{prefix}off": np.asarray(offset_s),
+        }
+
+    def _representative(dow, h, m, s):
+        # 2026-06-01 is a Monday, so adding `dow` days lands on the matching weekday. Every
+        # ET wall time exists (and is unambiguous) in that week, so this is a real instant.
+        return _dt(2026, 6, 1 + int(dow), int(h), int(m), int(s), tzinfo=et)
+
+    # Probe the bar the simulator ENTERS on (bar + one 1m step), not the signal bar.
+    probe_utc = idx_utc + step
+    use_grace = grace > pd.Timedelta(0)
+    key_cols = _et_key_cols(probe_utc, "p_")
+    if use_grace:
+        key_cols.update(_et_key_cols(probe_utc + grace, "g_"))
+    keys = pd.DataFrame(key_cols)
+
+    if len(keys) == 0:
+        mask_values = np.zeros(0, dtype=bool)
     else:
-        idx_et = idx.tz_convert(et)
+        codes = keys.groupby(list(keys.columns), sort=False).ngroup().to_numpy()
+        firsts = keys.groupby(codes, sort=True).first()
+        allowed = np.zeros(int(codes.max()) + 1, dtype=bool)
+        for code, row in zip(firsts.index, firsts.itertuples(index=False)):
+            rec = row._asdict()
+            ok = bool(entry_session.can_enter(
+                _representative(rec["p_dow"], rec["p_h"], rec["p_m"], rec["p_s"])))
+            if not ok and use_grace:
+                # Open-boundary grace only: after the end-of-session cutoff can_enter stays
+                # False for the rest of the session, so this can never re-admit a late entry.
+                ok = bool(entry_session.can_enter(
+                    _representative(rec["g_dow"], rec["g_h"], rec["g_m"], rec["g_s"])))
+            allowed[int(code)] = ok
+        mask_values = allowed[codes]
 
-    keys = pd.DataFrame({"dow": idx_et.dayofweek, "h": idx_et.hour, "m": idx_et.minute})
-    # A representative ET datetime per distinct key. 2026-06-01 is a Monday, so adding
-    # `dow` days lands on the matching weekday; the date itself is irrelevant to can_enter.
-    allowed = {}
-    for dow, h, m in keys.drop_duplicates().itertuples(index=False):
-        # Probe the bar the simulator ENTERS on (bar + one 1m step), not the signal bar.
-        probe = _dt(2026, 6, 1 + int(dow), int(h), int(m), tzinfo=et) + step
-        ok = bool(entry_session.can_enter(probe))
-        if not ok and grace:
-            # Open-boundary grace only: after the end-of-session cutoff can_enter stays False
-            # for the rest of the session, so this can never re-admit a late entry.
-            ok = bool(entry_session.can_enter(probe + grace))
-        allowed[(int(dow), int(h), int(m))] = ok
-
-    mask = pd.Series([allowed[k] for k in zip(keys["dow"], keys["h"], keys["m"])], index=idx)
+    mask = pd.Series(mask_values, index=idx)
 
     if hasattr(signals, "columns"):
         entry_cols = [c for c in signals.columns if str(c).startswith("entry")]

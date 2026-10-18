@@ -823,6 +823,137 @@ def test_1089_mask_raises_on_garbage_session(real_pandas):
         ev.mask_signals_to_entry_session(signals, idx, _Garbage())
 
 
+# ── #2189: the mask probes the absolute timeline, like the live executor ──────────────────
+
+
+@pytest.fixture
+def live_gate(real_pandas):
+    """The executor's per-signal session gate — the live/post_market_audit source of truth."""
+    _restore_real("src")
+    executor = importlib.import_module("src.live.executor")
+    session_mod = importlib.import_module("src.live.session")
+    return executor._signal_entry_in_session, session_mod
+
+
+def _minute_range(real_pandas, start_utc, end_utc):
+    """Naive-UTC 1m DatetimeIndex [start, end) — the backtest frame's convention."""
+    return real_pandas.date_range(start_utc, end_utc, freq="1min", inclusive="left")
+
+
+def _assert_mask_matches_executor(real_pandas, gate, session, idx):
+    signals = real_pandas.Series([True] * len(idx), index=idx)
+    out = ev.mask_signals_to_entry_session(signals, idx, session)
+    expected = [gate(ts, session, scan_offset_minutes=0) for ts in idx]
+    mismatches = [str(ts) for ts, got, want in zip(idx, out, expected) if bool(got) != want]
+    assert mismatches == [], f"mask != executor at {mismatches[:5]} (+{len(mismatches)})"
+    return out
+
+
+def test_2189_fall_back_mask_matches_executor(real_pandas, live_gate):
+    """2026-11-01: 06:00 UTC is 01:00 EST (clocks fall back from 02:00 EDT). A 05:59 UTC
+    signal's entry bar is that 01:00 EST instant — inside a Sunday 20:00-02:00 ET session.
+    The pre-#2189 mask added +60s to 01:59 *wall clock* (= 02:00) and dropped it."""
+    gate, session_mod = live_gate
+    from datetime import time as _t
+    session = session_mod.SessionConfig(
+        start_time=_t(20, 0), end_time=_t(2, 0), trading_days=["Sun"])
+    idx = _minute_range(real_pandas, "2026-11-01 04:00", "2026-11-01 08:00")
+
+    out = _assert_mask_matches_executor(real_pandas, gate, session, idx)
+
+    by_ts = dict(zip(idx, out))
+    assert by_ts[real_pandas.Timestamp("2026-11-01 05:59")]        # the repro bar
+    assert by_ts[real_pandas.Timestamp("2026-11-01 05:30")]        # 01:31 EDT
+    assert by_ts[real_pandas.Timestamp("2026-11-01 06:30")]        # 01:31 EST
+    assert by_ts[real_pandas.Timestamp("2026-11-01 06:58")]        # 01:59 EST entry
+    assert not by_ts[real_pandas.Timestamp("2026-11-01 06:59")]    # 02:00 EST = session end
+
+
+def test_2189_spring_forward_mask_matches_executor(real_pandas, live_gate):
+    """2027-03-14: 07:00 UTC is 03:00 EDT (02:00 EST never happens). A Sunday session ending
+    02:30 ET is over at that instant; the old wall-clock probe saw a non-existent 02:00 and
+    kept the 06:59 UTC signal."""
+    gate, session_mod = live_gate
+    from datetime import time as _t
+    session = session_mod.SessionConfig(
+        start_time=_t(20, 0), end_time=_t(2, 30), trading_days=["Sun"])
+    idx = _minute_range(real_pandas, "2027-03-14 04:00", "2027-03-14 09:00")
+
+    out = _assert_mask_matches_executor(real_pandas, gate, session, idx)
+
+    by_ts = dict(zip(idx, out))
+    assert by_ts[real_pandas.Timestamp("2027-03-14 06:58")]        # 01:59 EST entry
+    assert not by_ts[real_pandas.Timestamp("2027-03-14 06:59")]    # 03:00 EDT entry
+
+
+def test_2189_dst_grace_probe_uses_absolute_time(real_pandas, live_gate):
+    """The grace probe is bar + offset + grace on the absolute timeline too."""
+    _gate, session_mod = live_gate
+    from datetime import time as _t
+    session = session_mod.SessionConfig(
+        start_time=_t(1, 30), end_time=_t(9, 0), trading_days=["Sun"])
+    idx = _minute_range(real_pandas, "2026-11-01 04:30", "2026-11-01 07:30")
+    signals = real_pandas.Series([True] * len(idx), index=idx)
+
+    out = ev.mask_signals_to_entry_session(signals, idx, session, 600)
+
+    step = real_pandas.Timedelta(seconds=60)
+    grace = real_pandas.Timedelta(seconds=600)
+    expected = []
+    for ts in idx:
+        probe = ts.tz_localize("UTC") + step
+        expected.append(bool(session.can_enter(probe.to_pydatetime()))
+                        or bool(session.can_enter((probe + grace).to_pydatetime())))
+    assert list(out) == expected
+
+
+def test_2189_normal_days_mask_matches_executor(real_pandas, live_gate):
+    """Regression: a plain (non-DST) week of 1m bars is unchanged — RTH and an overnight
+    Globex-style session agree with the executor bar for bar."""
+    gate, session_mod = live_gate
+    idx = _minute_range(real_pandas, "2026-06-07 00:00", "2026-06-14 00:00")
+    _assert_mask_matches_executor(real_pandas, gate, session_mod.RTH, idx)
+    _assert_mask_matches_executor(real_pandas, gate, session_mod.GLOBEX_24, idx)
+
+
+def test_2189_grain_holiday_is_not_cached_onto_normal_days(real_pandas, live_gate, monkeypatch):
+    """Grain seats read the product calendar inside can_enter, but the mask keeps the pre-#2189
+    contract that holidays are NOT modelled: each key is evaluated in the representative June
+    week, so a key first seen on a holiday can never be cached onto the ordinary days after it.
+    The window STARTS on a (fake) full closure, 2026-11-26, followed by an early close."""
+    _gate, session_mod = live_gate
+    import datetime as _d
+    from zoneinfo import ZoneInfo
+    cal = importlib.import_module("src.utils.trading_calendar")
+    holiday, early = _d.date(2026, 11, 26), _d.date(2026, 11, 27)
+    monkeypatch.setattr(cal, "is_trading_day", lambda d: d.weekday() < 5 and d != holiday)
+
+    def _early_close(d, instrument_root=None, *, fail_closed=False):
+        if d == early:
+            return _d.datetime(2026, 11, 27, 13, 5, tzinfo=ZoneInfo("America/New_York"))
+        return None
+
+    monkeypatch.setattr(cal, "get_early_close", _early_close)
+    session = session_mod.SessionConfig(
+        start_time=_d.time(20, 0), end_time=_d.time(14, 20),
+        trading_days=["Sun", "Mon", "Tue", "Wed", "Thu", "Fri"], instrument="ZC.v.0")
+    idx = _minute_range(real_pandas, "2026-11-26 05:00", "2026-12-05 00:00")
+    signals = real_pandas.Series([True] * len(idx), index=idx)
+
+    by_ts = dict(zip(idx, ev.mask_signals_to_entry_session(signals, idx, session)))
+
+    # 10:00 ET entry bar (Thursday): the live gate refuses the holiday itself …
+    assert not session.can_enter(
+        real_pandas.Timestamp("2026-11-26 15:00", tz="UTC").to_pydatetime())
+    # … but the mask does not model holidays, and the next Thursday is open either way.
+    assert by_ts[real_pandas.Timestamp("2026-11-26 14:59")]
+    assert by_ts[real_pandas.Timestamp("2026-12-03 14:59")]
+    # 13:30 ET entry bar (Friday): past the 11-27 early close live, open the next Friday.
+    assert by_ts[real_pandas.Timestamp("2026-12-04 18:29")]
+    # Product hours still apply: 09:00 ET is the 08:45-09:30 grain break every weekday.
+    assert not by_ts[real_pandas.Timestamp("2026-12-03 13:59")]
+
+
 def test_1089_run_full_backtest_defers_on_mask_failure(real_pandas, monkeypatch, capsys):
     """A mask failure must WARN loudly and DEFER — never silently score the seat against an
     ungated counterfactual the caller did not ask for (cross-vendor review of PR #1141, HIGH)."""
@@ -1717,3 +1848,12 @@ def test_tripwire_counts_edge_rejected_final_as_a_rejection():
     # And the per-cohort breakdown must bucket it as REJECTED, not as a defer.
     out = ev.cohort_verdict_breakdown(winners, computed)
     assert out["2026-07"] == {"validated": 5, "rejected": 145, "deferred": 0}
+
+
+def test_2189_nat_in_index_raises_instead_of_borrowing_a_verdict(real_pandas, rth_session):
+    """Cato #2189: a NaT bar must fail loudly, never read another group's verdict."""
+    import pytest
+    idx = real_pandas.DatetimeIndex(["2026-06-08 14:00", None, "2026-06-08 03:00"])
+    with pytest.raises(ValueError, match="NaT"):
+        ev.mask_signals_to_entry_session(
+            real_pandas.Series([True] * 3, index=idx), idx, rth_session)
