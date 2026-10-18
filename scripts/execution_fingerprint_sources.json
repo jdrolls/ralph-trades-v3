@@ -55,7 +55,7 @@
     ],
     "files": {
       "engine/src/config.py": "sha256:eff9de34e19627fbbc0281bfff2ced683ccdd819445181d1058ebc7b64b742fb",
-      "engine/src/core/firm_configs.py": "sha256:23d1a5695b328ec8f09c2eaa3de99fbcef07271936cb8208ba71df75d44b8dcf",
+      "engine/src/core/firm_configs.py": "sha256:56eff01ead69fd84fa19939007fc7f7c37c25178237de95a3a74d0a6952864a5",
       "engine/src/core/firm_news_calendar.py": "sha256:bf7d6b67a1293f3d1997cc62e5c30f1e07e622328f461d45550f94d3cf814c9c",
       "engine/src/crosstrade/__init__.py": "sha256:4f5ed7c7eeae92d4af60592d0bdec2c5847f9a3a229adf0117c7c59eede3680b",
       "engine/src/crosstrade/auth.py": "sha256:549401d750146b0427e2735f063e3f864dcc55cd2bcbe486ae4f1fe4d2b185b9",
@@ -169,6 +169,12 @@
         "file": "engine/src/live/execution_contract.py",
         "status": "changed",
         "reason": "#2181 F8: execution_contract.CONTRACT_MAPPING_VERSION mirrors instrument_contract_mapping_roll and is bumped v1->v2 with it; the module is evidence-only (frozen contract recording) and never gates, resizes, or alters orders"
+      },
+      {
+        "date": "2026-10-18",
+        "file": "engine/src/core/firm_configs.py",
+        "status": "changed",
+        "reason": "#2200 (PR #2210): firm_configs.py pre-market rule resolution (account_prefixes, get_premarket_rules_for_firm/_account, is_known_rejection_error) and Bulenox known_rejection_errors. Consumed only by the out-of-repo PreMarketCheck skill; nothing in engine/src or scripts reads these fields, so orders/fills/brackets/sizing/timing are unaffected."
       }
     ],
     "hash_rule": "sha256 over {detected source encoding, normalized AST}; source is parsed from raw bytes with compile(..., PyCF_ONLY_AST) so PEP 263 / BOM detection matches the interpreter; files must be plain UTF-8 (no BOM, no non-UTF-8 coding cookie) or check fails with unsupported_source_encoding."
