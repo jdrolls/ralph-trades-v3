@@ -153,6 +153,12 @@ def firm_simulation_contract(
     }
 
 
+# Rithmic RMS reject emitted when the account is not entitled to trade a product
+# root, e.g. "Rejected at RMS - Product code not permissioned (ZB)". Issue #2200:
+# strategy 1336 (ZB) was rejected on Bulenox BX-M103090050562 for 4 sessions.
+RITHMIC_PRODUCT_NOT_PERMISSIONED = "Product code not permissioned"
+
+
 # ==============================================================================
 # FirmConfig — extends ApexAccountConfig with firm-specific fields
 # ==============================================================================
@@ -291,6 +297,8 @@ BULENOX_ACCOUNTS = {
         payout_split_first=1.0,
         payout_split_after=0.9,
         payout_first_cap=1500,            # 2026-04-23 DELTA: was 2000 — verified $1,500 cap for first 3 payouts
+        # #2200: Rithmic RMS product-entitlement reject (ZB on BX-M103090050562).
+        known_rejection_errors=(RITHMIC_PRODUCT_NOT_PERMISSIONED,),
     ),
     100000: FirmConfig(
         firm_name="bulenox",
@@ -318,6 +326,8 @@ BULENOX_ACCOUNTS = {
         payout_split_first=1.0,
         payout_split_after=0.9,
         payout_first_cap=4000,
+        # #2200: Rithmic RMS product-entitlement reject (ZB on BX-M103090050562).
+        known_rejection_errors=(RITHMIC_PRODUCT_NOT_PERMISSIONED,),
     ),
 }
 
@@ -898,12 +908,16 @@ PROP_FIRM_PREMARKET_RULES = {
             "Liquidation only contract is about to be expired",
         ),
         "account_prefix": "APEX",
+        # Real: APEX-257369-54, APEX2573690000054.
+        "account_prefixes": ("APEX",),
     },
     "tradeify": {
         "near_expiry_buffer_days": 2,
         "requires_tradovate_live_data": False,
         "known_rejection_errors": (),
         "account_prefix": "TDFYSL",
+        # Real: TDFYSL50820595056.
+        "account_prefixes": ("TDFYSL",),
     },
     "mffu": {
         "near_expiry_buffer_days": 3,
@@ -912,18 +926,28 @@ PROP_FIRM_PREMARKET_RULES = {
             "Real-time market data required to trade this contract",
         ),
         "account_prefix": "MFFUEVFLX",
+        # Real: MFFUEVFLX582687001.
+        "account_prefixes": ("MFFUEVFLX",),
     },
     "bulenox": {
         "near_expiry_buffer_days": 3,
         "requires_tradovate_live_data": False,
-        "known_rejection_errors": (),
-        "account_prefix": "BLXEVFLX",
+        "known_rejection_errors": (
+            # #2200: "Rejected at RMS - Product code not permissioned (ZB)".
+            RITHMIC_PRODUCT_NOT_PERMISSIONED,
+        ),
+        # #2200: BLXEVFLX matched no real account. Real names are
+        # BX-M103090050562 / BX-M103090070163 (Master) and BX103090-09 (eval);
+        # BLXEVFLX is kept for any legacy row still carrying that form.
+        "account_prefix": "BX-M",
+        "account_prefixes": ("BX-M", "BX103090", "BLXEVFLX"),
     },
     "lucid": {
         "near_expiry_buffer_days": 3,
         "requires_tradovate_live_data": False,
         "known_rejection_errors": (),
         "account_prefix": "LCDEVFLX",
+        "account_prefixes": ("LCDEVFLX", "LUCID"),
     },
     # Added 2026-04-23: 4 new firms from Power Trading Group video research
     "blusky": {
@@ -931,39 +955,111 @@ PROP_FIRM_PREMARKET_RULES = {
         "requires_tradovate_live_data": False,
         "known_rejection_errors": (),
         "account_prefix": "BLSKY",        # Placeholder — verify actual prefix post-purchase
+        "account_prefixes": ("BLSKY",),
     },
     "goat": {
         "near_expiry_buffer_days": 3,
         "requires_tradovate_live_data": False,
         "known_rejection_errors": (),
-        "account_prefix": "GFF",           # Placeholder — verify actual prefix post-purchase
+        # #2200: GFF matched no real account. Real name is GFTEEODJONATHAN25354
+        # (Goat Funded Trader EOD); GFF kept for any legacy form.
+        "account_prefix": "GFT",
+        "account_prefixes": ("GFT", "GFF"),
     },
     "tradeday": {
         "near_expiry_buffer_days": 3,
         "requires_tradovate_live_data": False,
         "known_rejection_errors": (),
         "account_prefix": "TRDAY",         # Placeholder — verify actual prefix post-purchase
+        "account_prefixes": ("TRDAY",),
     },
     "blueguardian": {
         "near_expiry_buffer_days": 3,
         "requires_tradovate_live_data": False,
         "known_rejection_errors": (),
         "account_prefix": "BLGRD",         # Placeholder — verify actual prefix post-purchase
+        "account_prefixes": ("BLGRD",),
     },
 }
 
 
-def get_premarket_rules_for_account(account_name: str) -> Optional[dict]:
-    """Map a prop-firm account name to its pre-market rule set.
+def _premarket_prefixes(rules: dict) -> tuple[str, ...]:
+    prefixes = tuple(rules.get("account_prefixes") or ())
+    legacy = rules.get("account_prefix") or ""
+    if legacy and legacy not in prefixes:
+        prefixes = prefixes + (legacy,)
+    return tuple(p for p in prefixes if p)
 
-    Uses the `account_prefix` field in PROP_FIRM_PREMARKET_RULES to match.
-    Returns None if the account is not a prop-firm account (e.g. SimRalph-*).
+
+def get_premarket_rules_for_firm(firm: Optional[str]) -> Optional[dict]:
+    """Return the pre-market rule set for a firm key (e.g. ``prop_farm_accounts.firm``).
+
+    Matching is case-insensitive on the stripped key. Returns None for an unknown
+    or empty firm.
     """
+    if not isinstance(firm, str):
+        return None
+    key = firm.strip().lower()
+    rules = PROP_FIRM_PREMARKET_RULES.get(key)
+    if rules is None:
+        return None
+    return {**rules, "firm_name": key}
+
+
+def get_premarket_rules_for_account(
+    account_name: Optional[str], firm: Optional[str] = None
+) -> Optional[dict]:
+    """Map a prop-firm account to its pre-market rule set.
+
+    Resolution order (#2200):
+      1. ``firm`` -- when the caller knows the firm identity (``prop_farm_accounts.firm``)
+         and it is a configured firm, that wins; account names are not authoritative.
+      2. Account-name prefix -- case-insensitive ``startswith`` against every firm's
+         ``account_prefixes`` (plus the legacy single ``account_prefix``). The longest
+         matching prefix wins so a shorter prefix never shadows a more specific one.
+
+    Returns None if neither resolves (e.g. SimRalph-* sim accounts). The returned dict
+    carries ``firm_name`` plus the firm's rules, as before.
+    """
+    by_firm = get_premarket_rules_for_firm(firm)
+    if by_firm is not None:
+        return by_firm
+    if not isinstance(account_name, str):
+        return None
+    name = account_name.strip().upper()
+    if not name:
+        return None
+    best: Optional[tuple[int, str]] = None
     for firm_key, rules in PROP_FIRM_PREMARKET_RULES.items():
-        prefix = rules.get("account_prefix", "")
-        if prefix and account_name.startswith(prefix):
-            return {**rules, "firm_name": firm_key}
-    return None
+        for prefix in _premarket_prefixes(rules):
+            if name.startswith(prefix.upper()) and (best is None or len(prefix) > best[0]):
+                best = (len(prefix), firm_key)
+    if best is None:
+        return None
+    return {**PROP_FIRM_PREMARKET_RULES[best[1]], "firm_name": best[1]}
+
+
+def is_known_rejection_error(error_text: Optional[str], firm: Optional[str] = None) -> bool:
+    """True when ``error_text`` contains a configured known rejection fragment.
+
+    Case-insensitive substring match, so the full NT/Rithmic text (e.g.
+    ``"Rejected at RMS - Product code not permissioned (ZB)"``) matches the stored
+    fragment. With ``firm`` the check is limited to that firm's tuple; an unknown
+    firm returns False. Without ``firm`` every firm's tuple is consulted.
+    """
+    if not isinstance(error_text, str) or not error_text.strip():
+        return False
+    haystack = error_text.lower()
+    if firm is not None:
+        rules = get_premarket_rules_for_firm(firm)
+        candidates = [rules] if rules is not None else []
+    else:
+        candidates = list(PROP_FIRM_PREMARKET_RULES.values())
+    return any(
+        frag and frag.lower() in haystack
+        for rules in candidates
+        for frag in rules.get("known_rejection_errors", ())
+    )
 
 
 def days_until_contract_expiry(base_symbol: str, mmyy: str, ref_date=None) -> int:
