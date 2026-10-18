@@ -223,3 +223,19 @@ def test_malformed_candidate_is_skipped_while_good_candidate_is_persisted(monkey
     assert len(receipts) == len(captured) == 1
     assert captured[0]["identity"]["seat_id"] == "85"
     assert "EXECUTION_FIDELITY_EVIDENCE_SKIPPED=1" in capsys.readouterr().out
+
+
+def test_source_receipt_records_scoped_overrides_only_when_present(monkeypatch, tmp_path):
+    """#2182: receipts without overrides keep their pre-#2182 shape byte for byte."""
+    evidence = _evidence_module()
+    monkeypatch.setenv("RALPH_EXECUTOR_GIT_SHA", "a" * 40)
+    monkeypatch.setattr(evidence, "_git_value", lambda _root, expr: "blob:" + expr)
+    monkeypatch.setattr(evidence._catalog, "SCOPED_COMPONENT_OVERRIDES", {})
+    plain = evidence.pinned_source_versions(tmp_path)
+    assert set(plain) == {"executor_git_sha", "module_blob_shas", "semantic_components", "fingerprint_schema_version"}
+
+    scoped = {"instrument_contract_mapping_roll": {"root:GC": "instrument_roll_mapping/v2+gc-oct"}}
+    monkeypatch.setattr(evidence._catalog, "SCOPED_COMPONENT_OVERRIDES", scoped)
+    receipt = evidence.pinned_source_versions(tmp_path)
+    assert receipt["semantic_scoped_overrides"] == scoped
+    assert {k: v for k, v in receipt.items() if k != "semantic_scoped_overrides"} == plain

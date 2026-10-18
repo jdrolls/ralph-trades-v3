@@ -861,7 +861,14 @@ def test_bumping_any_component_changes_the_fingerprint(component):
 
 
 def test_guard_reads_the_same_versions_archetype_verify_uses():
-    assert guard.load_component_versions(REPO) == av.EXECUTION_FINGERPRINT_COMPONENTS
+    assert guard.load_base_component_versions(REPO) == av.EXECUTION_FINGERPRINT_COMPONENTS
+    assert guard.load_scoped_overrides(REPO) == {
+        name: dict(scopes) for name, scopes in av.EXECUTION_FINGERPRINT_SCOPED_OVERRIDES.items()
+    }
+    assert guard.ARCHETYPE_KEY_DIMENSIONS == av.ARCHETYPE_KEY_DIMENSIONS
+    if not av.EXECUTION_FINGERPRINT_SCOPED_OVERRIDES:
+        # No override: the recorded identity IS the base version (no manifest churn).
+        assert guard.load_component_versions(REPO) == av.EXECUTION_FINGERPRINT_COMPONENTS
 
 
 def test_check_never_imports_the_executor_or_broker_deps():
@@ -876,3 +883,303 @@ def test_check_never_imports_the_executor_or_broker_deps():
     ''')
     proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
+
+
+# --------------------------------------------------------------------------
+# #2182 (#1901 GAP-3): scoped component overrides invalidate only the
+# archetype keys they match.
+# --------------------------------------------------------------------------
+
+ROLL = "instrument_contract_mapping_roll"
+GC_SCOPED = {ROLL: {"root:GC": "instrument_roll_mapping/v2+gc-oct"}}
+BASE_ROLL = "instrument_roll_mapping/v2"
+
+# The component vector as of origin/main d7f85032, frozen so these goldens do
+# not move when a component is legitimately bumped later.
+FROZEN_COMPONENTS = {
+    "executor_order_translation": "cross_trade_executor/v4.5",
+    "strategy_signal_adapter": "strategy_signal_adapter/v3",
+    "crosstrade_route_protocol_order_type": "crosstrade_webhook/v4.2:json:market_limit_stop",
+    "bracket_sizing_quantity": "bracket_sizing/v2",
+    "timing_session": "session_gate/v2",
+    "instrument_contract_mapping_roll": "instrument_roll_mapping/v2",
+    "fill_reconstruction_pnl_comparison": "execution_verify_reconstruction/v2",
+}
+# Computed with the pre-#2182 derive_execution_fingerprint at d7f85032.
+GOLDEN_PRE_2182 = {
+    "GC|standard|stop_breakout|mid": "sha256:ba3e563687eacb913e9e61289557883135ef739ae8f4cb664ae7717442667b0e",
+    "GC|micro|limit_revert|tight": "sha256:b725bec260af46025d015149ba42ce3836ac61fcaa7e9b3ae1d07d9eb7c15216",
+    "MGC|standard|stop_breakout|wide": "sha256:7f4e195833ec8ca9347123e1c9b1eadf67ce5070203eabb108bd97fd94bc6227",
+    "SI|standard|stop_breakout|mid": "sha256:9fe9b9329e012fdd38e45f7ed0ff0ec82ce7700883e9cda40ac84a35326e1851",
+    "MNQ|standard|stop_breakout|wide": "sha256:77cb882f80bbf4f232dddb98768a14984639cd71e1324b4ae6d5e801fb6ed5b8",
+    "NQ|standard|stop_breakout|wide": "sha256:ae417d9b0f25240a7bec37bec1b117e8b2e5a254a3cb7ff5636419a1b6603233",
+    "PL|standard|stop_breakout|wide": "sha256:3cbaf48ac55dac1defd4c7356a73bbd626f408d5322dd07fb0f40e9ede1e2bda",
+    "UB|standard|stop_breakout|mid": "sha256:28e4da6f69735ee09c5fa0defef1b016db2dcea2e2443dfdccc9331c03164223",
+    "ES|standard|limit_scalp|tight": "sha256:8bd3ab58bf9f504aad37e3ebf6a6a5df607cf85d132357cb2ec246811b44ca84",
+    "CL|micro|type:momentum|unknown": "sha256:fe1df2d675e12d72f2950bf030ed4dd45fe04fe494504c5e807ab28f9059c808",
+}
+GC_FAMILY_KEYS = {"GC|standard|stop_breakout|mid", "GC|micro|limit_revert|tight", "MGC|standard|stop_breakout|wide"}
+
+
+def _legacy_fingerprint(key, components):
+    """Verbatim pre-#2182 derivation (d7f85032), the byte-identity reference."""
+    import hashlib
+    payload = {
+        "fingerprint_schema_version": av.EXECUTION_FINGERPRINT_SCHEMA_VERSION,
+        "key": key,
+        "key_schema_version": av.ARCHETYPE_KEY_SCHEMA_VERSION,
+        "components": dict(sorted(components.items())),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return "sha256:" + hashlib.sha256(encoded.encode()).hexdigest()
+
+
+@pytest.mark.parametrize("key", sorted(GOLDEN_PRE_2182))
+def test_golden_fingerprints_are_byte_identical_without_overrides(key):
+    assert av.derive_execution_fingerprint(key, FROZEN_COMPONENTS) == GOLDEN_PRE_2182[key]
+    assert av.derive_execution_fingerprint(key, FROZEN_COMPONENTS, {}) == GOLDEN_PRE_2182[key]
+    assert _legacy_fingerprint(key, FROZEN_COMPONENTS) == GOLDEN_PRE_2182[key]
+
+
+@pytest.mark.parametrize("key", sorted(GOLDEN_PRE_2182))
+def test_current_components_without_applicable_override_match_legacy_bytes(key):
+    if av.resolve_execution_components(key) != av.EXECUTION_FINGERPRINT_COMPONENTS:
+        pytest.skip("a committed scoped override applies to this key")
+    assert av.derive_execution_fingerprint(key) == _legacy_fingerprint(key, av.EXECUTION_FINGERPRINT_COMPONENTS)
+
+
+def test_root_family_map_reuses_the_canonical_micro_equivalent_table():
+    assert av.instrument_root_family("GC") == {"GC", "MGC"}
+    assert av.instrument_root_family("MGC") == {"GC", "MGC"}
+    assert av.instrument_root_family("SI") == {"SI", "SIL"}
+    assert av.instrument_root_family("UB") == {"UB"}
+
+
+@pytest.mark.parametrize("key", sorted(GOLDEN_PRE_2182))
+def test_gc_scoped_bump_changes_only_gc_family_keys(key):
+    scoped = av.derive_execution_fingerprint(key, FROZEN_COMPONENTS, GC_SCOPED)
+    if key in GC_FAMILY_KEYS:
+        assert scoped != GOLDEN_PRE_2182[key]
+        assert scoped == _legacy_fingerprint(
+            key, {**FROZEN_COMPONENTS, ROLL: "instrument_roll_mapping/v2+scoped[root:GC=instrument_roll_mapping/v2+gc-oct]"})
+    else:
+        assert scoped == GOLDEN_PRE_2182[key]  # byte-identical: certificate survives
+
+
+def test_micro_root_scope_covers_its_full_size_root():
+    mgc = {ROLL: {"root:MGC": "instrument_roll_mapping/v2+gc-oct"}}
+    for key in sorted(GOLDEN_PRE_2182):
+        changed = av.derive_execution_fingerprint(key, FROZEN_COMPONENTS, mgc) != GOLDEN_PRE_2182[key]
+        assert changed == (key in GC_FAMILY_KEYS), key
+
+
+def test_non_root_dimensions_and_overlapping_scopes():
+    by_band = {"timing_session": {"band:wide": "session_gate/v2+wide"}}
+    for key in sorted(GOLDEN_PRE_2182):
+        changed = av.derive_execution_fingerprint(key, FROZEN_COMPONENTS, by_band) != GOLDEN_PRE_2182[key]
+        assert changed == key.endswith("|wide"), key
+    both = {ROLL: {"root:GC": "r/gc", "entry_mechanic:stop_breakout": "r/sb"}}
+    resolved = av.resolve_execution_components("GC|standard|stop_breakout|mid", FROZEN_COMPONENTS, both)
+    assert resolved[ROLL] == f"{BASE_ROLL}+scoped[entry_mechanic:stop_breakout=r/sb,root:GC=r/gc]"
+    assert av.resolve_execution_components(
+        "GC|micro|limit_revert|tight", FROZEN_COMPONENTS, both)[ROLL] == f"{BASE_ROLL}+scoped[root:GC=r/gc]"
+    assert av.resolve_execution_components(
+        "SI|standard|stop_breakout|mid", FROZEN_COMPONENTS, both)[ROLL] == f"{BASE_ROLL}+scoped[entry_mechanic:stop_breakout=r/sb]"
+
+
+def test_unparseable_key_takes_every_override_fail_closed():
+    resolved = av.resolve_execution_components("garbage", FROZEN_COMPONENTS, GC_SCOPED)
+    assert resolved[ROLL] == f"{BASE_ROLL}+scoped[root:GC=instrument_roll_mapping/v2+gc-oct]"
+
+
+@pytest.mark.parametrize("overrides", [
+    {"no_such_component": {"root:GC": "x/v1"}},
+    {ROLL: {"regime:trend": "x/v1"}},
+    {ROLL: {"root": "x/v1"}},
+    {ROLL: {"root:": "x/v1"}},
+    {ROLL: {"root:GC": ""}},
+    {ROLL: {"root:GC": "instrument_roll_mapping/v2"}},  # equal to base: not a bump
+    {ROLL: {}},
+    # Review #2182: typo'd / wrong-case scopes match no key and must not pass as a bump.
+    {ROLL: {"root:GCC": "x/v1"}},
+    {ROLL: {"root:gc": "x/v1"}},
+    {ROLL: {"band:Wide": "x/v1"}},
+    {ROLL: {"band:huge": "x/v1"}},
+    {ROLL: {"scale:mini": "x/v1"}},
+    {ROLL: {"entry_mechanic:stop_breakouts": "x/v1"}},
+    {ROLL: {"entry_mechanic:type:orb": "x/v1"}},  # orb always classifies as stop_breakout
+])
+def test_malformed_overrides_fail_loud(overrides):
+    with pytest.raises(ValueError):
+        av.derive_execution_fingerprint("GC|standard|stop_breakout|mid", FROZEN_COMPONENTS, overrides)
+
+
+def test_known_scope_values_are_the_production_key_derivation_outputs():
+    assert {av.contract_scale(x) for x in (0.1, 1, 2, None, "bad")} == set(av.known_scope_values("scale"))
+    assert {av.bracket_band(x) for x in (None, float("nan"), 8, 16, 17, 40, 41, "bad")} == set(
+        av.known_scope_values("band"))
+    roots = av.known_scope_values("root")
+    assert {"GC", "MGC", "SI", "SIL", "UB", "MNQ", "PL"} <= roots and "UNKNOWN" not in roots
+    mechanics = av.known_scope_values("entry_mechanic")
+    for name in av._load_strategy_registry_names():
+        for tier in (None, "aggressive", "normal"):
+            assert av.entry_mechanic_class(name, tier) in mechanics
+    assert av.entry_mechanic_class("orb", None) == "stop_breakout"
+    assert av.entry_mechanic_class("condor", None) == "limit_revert"
+    for dimension in av.ARCHETYPE_KEY_DIMENSIONS:  # guard mirror agrees exactly
+        assert guard.known_scope_values(REPO, dimension) == av.known_scope_values(dimension), dimension
+
+
+@pytest.mark.parametrize("scope", ["root:MNQ", "scale:micro", "band:unknown", "entry_mechanic:type:trend",
+                                   "entry_mechanic:limit_scalp", "entry_mechanic:type:unknown"])
+def test_known_scopes_are_accepted(scope):
+    av.derive_execution_fingerprint("GC|standard|stop_breakout|mid", FROZEN_COMPONENTS, {ROLL: {scope: "x/v9"}})
+
+
+# ---- the guard accepts a scoped bump as a bump of that component ----------
+
+def _write_av(root: Path, version: str = "sizing/v1", overrides: dict | None = None) -> None:
+    text = f'EXECUTION_FINGERPRINT_COMPONENTS = {{"sizing": {version!r}}}\n'
+    if overrides is not None:
+        text += f"EXECUTION_FINGERPRINT_SCOPED_OVERRIDES = {overrides!r}\n"
+    for name in ("ARCHETYPE_SCALES", "ARCHETYPE_BANDS", "ENTRY_MECHANIC_NAMED",
+                 "ENTRY_MECHANIC_STOP_BREAKOUT_TYPES", "ENTRY_MECHANIC_LIMIT_REVERT_TYPES"):
+        text += f"{name} = {getattr(av, name)!r}\n"
+    (root / "scripts" / "archetype_verify.py").write_text(text)
+    for rel in (guard.APEX_FILE, guard.STRATEGIES_FILE):  # scope-value sources (parsed only)
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO / rel, root / rel)
+
+
+def test_guard_rejects_corrupt_recorded_scoped_identity(tmp_path):
+    with pytest.raises(guard.GuardError, match="unparseable scoped version identity"):
+        guard.split_version_identity("sizing/v1 +scoped{not json")
+    manifest = _make_tree(tmp_path)
+    _write_av(tmp_path, overrides={"sizing": {"root:GC": "sizing/v1+gc"}})
+    guard.record(tmp_path, manifest)
+    data = json.loads(manifest.read_text())
+    data["components"]["sizing"]["recorded_version"] = "sizing/v1 +scoped{garbled"
+    manifest.write_text(json.dumps(data))
+    _write_av(tmp_path, overrides={})  # dropping the override must not slip through
+    with pytest.raises(guard.GuardError):
+        guard.check(tmp_path, manifest)
+    with pytest.raises(guard.GuardError):
+        guard.record(tmp_path, manifest, acknowledge_nonsemantic="x")
+
+
+def test_guard_accepts_scoped_bump_for_changed_source(tmp_path):
+    manifest = _make_tree(tmp_path)
+    _write_av(tmp_path, overrides={})
+    guard.record(tmp_path, manifest)
+    assert guard.check(tmp_path, manifest) == []
+    assert json.loads(manifest.read_text())["components"]["sizing"]["recorded_version"] == "sizing/v1"
+
+    (tmp_path / "pkg" / "mod.py").write_text(BASE.replace("qty * 2", "qty * 3"))
+    problems = guard.check(tmp_path, manifest)
+    assert _codes(problems) == ["semantic_change_without_bump"]
+    assert guard.SCOPED_OVERRIDES_NAME in problems[0]["message"]
+
+    _write_av(tmp_path, overrides={"sizing": {"root:GC": "sizing/v1+gc"}})
+    assert _codes(guard.check(tmp_path, manifest)) == ["version_changed"]
+    guard.record(tmp_path, manifest)  # no --acknowledge-nonsemantic needed
+    assert guard.check(tmp_path, manifest) == []
+    entry = json.loads(manifest.read_text())["components"]["sizing"]
+    assert entry["recorded_version"] == 'sizing/v1 +scoped{"root:GC":"sizing/v1+gc"}'
+    assert entry["acknowledgments"] == []
+
+
+def test_guard_still_rejects_unbumped_change_when_an_override_exists(tmp_path):
+    manifest = _make_tree(tmp_path)
+    _write_av(tmp_path, overrides={"sizing": {"root:GC": "sizing/v1+gc"}})
+    guard.record(tmp_path, manifest)
+    assert guard.check(tmp_path, manifest) == []
+    (tmp_path / "pkg" / "mod.py").write_text(BASE.replace("qty * 2", "qty * 3"))
+    assert _codes(guard.check(tmp_path, manifest)) == ["semantic_change_without_bump"]
+    with pytest.raises(guard.GuardError, match="acknowledge-nonsemantic"):
+        guard.record(tmp_path, manifest)
+
+
+def test_base_bump_rekeys_scoped_keys_too():
+    """Cato HIGH: the base version must stay inside a matched key's effective value."""
+    v3 = {**FROZEN_COMPONENTS, ROLL: "instrument_roll_mapping/v3"}
+    for key in sorted(GOLDEN_PRE_2182):
+        assert av.derive_execution_fingerprint(key, FROZEN_COMPONENTS, GC_SCOPED) != \
+            av.derive_execution_fingerprint(key, v3, GC_SCOPED), key
+    probe = "GC|standard|stop_breakout|mid"
+    assert (av.derive_execution_fingerprint(probe, FROZEN_COMPONENTS, GC_SCOPED)
+            == av.derive_execution_fingerprint(probe, v3, GC_SCOPED)) is False
+
+
+def test_guard_refuses_base_bump_with_stale_override(tmp_path):
+    manifest = _make_tree(tmp_path)
+    _write_av(tmp_path, overrides={"sizing": {"root:GC": "sizing/v1+gc", "band:wide": "sizing/v1+wide"}})
+    guard.record(tmp_path, manifest)
+    _write_av(tmp_path, version="sizing/v2", overrides={"sizing": {"root:GC": "sizing/v1+gc", "band:wide": "sizing/v2+wide"}})
+    problems = guard.check(tmp_path, manifest)
+    assert ("stale_scoped_override_on_base_bump", "sizing") in _single_problem(problems)
+    assert "root:GC" in problems[0]["message"] and "band:wide" not in problems[0]["message"]
+    with pytest.raises(guard.GuardError, match="kept their old"):
+        guard.record(tmp_path, manifest, acknowledge_nonsemantic="nope")
+    # Rewriting every surviving override (or removing it) makes the bump valid.
+    _write_av(tmp_path, version="sizing/v2", overrides={"sizing": {"root:GC": "sizing/v2+gc"}})
+    assert _codes(guard.check(tmp_path, manifest)) == ["version_changed"]
+    guard.record(tmp_path, manifest)
+    assert guard.check(tmp_path, manifest) == []
+
+
+def test_non_literal_constant_is_a_guard_error(tmp_path):
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "archetype_verify.py").write_text("x = {[1]: 2}\n")
+    with pytest.raises(guard.GuardError, match="must be a pure literal"):
+        guard._literal_assignment(tmp_path, "x")
+
+
+def test_guard_refuses_dropping_an_override_without_base_bump(tmp_path):
+    manifest = _make_tree(tmp_path)
+    _write_av(tmp_path, overrides={"sizing": {"root:GC": "sizing/v1+gc"}})
+    guard.record(tmp_path, manifest)
+    _write_av(tmp_path, overrides={})
+    assert "scoped_override_removed_without_bump" in _codes(guard.check(tmp_path, manifest))
+    with pytest.raises(guard.GuardError, match="removed without a base version bump"):
+        guard.record(tmp_path, manifest, acknowledge_nonsemantic="nope")
+    _write_av(tmp_path, version="sizing/v2", overrides={})  # promote into the base
+    assert _codes(guard.check(tmp_path, manifest)) == ["version_changed"]
+    guard.record(tmp_path, manifest)
+    assert guard.check(tmp_path, manifest) == []
+
+
+@pytest.mark.parametrize("overrides", [
+    {"other": {"root:GC": "x"}},
+    {"sizing": {"regime:trend": "x"}},
+    {"sizing": {"root:GC": "sizing/v1"}},
+    {"sizing": {}},
+    {"sizing": {"root:GCC": "x"}},
+    {"sizing": {"root:gc": "x"}},
+    {"sizing": {"band:Wide": "x"}},
+    {"sizing": {"entry_mechanic:type:orb": "x"}},
+])
+def test_guard_rejects_malformed_overrides(tmp_path, overrides):
+    manifest = _make_tree(tmp_path)
+    _write_av(tmp_path, overrides=overrides)
+    with pytest.raises(guard.GuardError):
+        guard.check(tmp_path, manifest)
+
+
+def test_repo_gold_roll_change_is_covered_by_a_gc_scoped_bump(tmp_path):
+    """The motivating case end to end on a copy of the real repository."""
+    manifest = _copy_repo_subset(tmp_path)
+    _mutate(tmp_path / "engine/src/crosstrade/trading.py",
+            "_BIMONTHLY_MONTHS = {2, 4, 6, 8, 12}", "_BIMONTHLY_MONTHS = {2, 4, 6, 8, 10, 12}")
+    _assert_trips(guard.check(tmp_path, manifest), ROLL)
+    _mutate(tmp_path / "scripts/archetype_verify.py",
+            "EXECUTION_FINGERPRINT_SCOPED_OVERRIDES = {}",
+            'EXECUTION_FINGERPRINT_SCOPED_OVERRIDES = {"instrument_contract_mapping_roll": '
+            '{"root:GC": "instrument_roll_mapping/v2+gc-oct"}}')
+    assert _single_problem(guard.check(tmp_path, manifest)) == [("version_changed", ROLL)]
+    guard.record(tmp_path, manifest)
+    assert guard.check(tmp_path, manifest) == []
+
+    scoped_av = _load("archetype_verify_scoped_2182", tmp_path / "scripts/archetype_verify.py")
+    for key in sorted(GOLDEN_PRE_2182):
+        same = scoped_av.derive_execution_fingerprint(key) == av.derive_execution_fingerprint(key)
+        assert same == (key not in GC_FAMILY_KEYS), key

@@ -514,9 +514,22 @@ A symbol that is both mapped and waived also fails. All 67 current waivers pass 
 
 ### Scope of invalidation
 
-The fingerprint is a single hash over all component versions. Bumping **any** component therefore changes the fingerprint for **every** archetype key, which invalidates all certificates, not only the affected ones.
+The fingerprint is a single hash over all component versions. Bumping a component in `EXECUTION_FINGERPRINT_COMPONENTS` therefore changes the fingerprint for **every** archetype key, which invalidates all certificates.
 
-Per-component invalidation would require changing the certificate schema in `archetype_verify.py`. That is out of scope here and recorded under Coverage gaps.
+**Scoped bumps (#2182, #1901 GAP-3).** When a change can only affect part of the archetype space, bump it in `EXECUTION_FINGERPRINT_SCOPED_OVERRIDES` instead. No DB schema change is involved.
+
+- Shape: `{component: {"<dimension>:<value>": "<version>"}}`. The dimension is one archetype-key field: `root`, `scale`, `entry_mechanic` or `band` (key = `root|scale|entry_mechanic|band`).
+- Example: `{"instrument_contract_mapping_roll": {"root:GC": "instrument_roll_mapping/v2+gc-oct"}}`.
+- A `root:` scope covers the root's full/micro family, read from `ApexPhaseSimulator.INSTRUMENT_CONFIG[...]["micro_equivalent"]` in `engine/src/core/apex.py`. So `root:GC` also covers MGC, and `root:SI` also covers SIL.
+- `derive_execution_fingerprint(key)` resolves the effective vector per key (`resolve_execution_components`). A matching key gets `<base>+scoped[<scope>=<version>,...]` for that component, with matched scopes in sorted order. The base version is always included, so a base bump re-keys scoped keys too. An unparseable key takes every override (fail-closed).
+- A key with no matching override hashes **byte-identically** to the unscoped derivation, so its stored fingerprint and certificate survive. This is pinned by golden hashes in `engine/tests/test_1901_fingerprint_drift_guard.py`.
+- Guard: the manifest's `recorded_version` is the base version plus `" +scoped{...}"` when the component has overrides. Adding or changing an override is therefore a valid bump of that component, and `record` accepts it without `--acknowledge-nonsemantic`.
+- A matched key's effective value is `<base>+scoped[<scope>=<version>,...]` (scopes sorted). The base version always participates, so a base bump re-keys every key, including scoped ones.
+- Dropping an override while the base version is unchanged fails with `scoped_override_removed_without_bump`. It would revert matching keys to a fingerprint certified before the scoped change. Promote it by bumping the base version instead.
+- A base bump that leaves any override for that component at its recorded version fails with `stale_scoped_override_on_base_bump`. In the same change, rewrite each override with a new version or remove it.
+- Malformed overrides fail `check` (exit 2) and make `derive_execution_fingerprint` raise: an unknown component, an unknown dimension, a version equal to the base, or a scope value that no key can carry. Values are exact-case members of the key's closed sets: roots from `INSTRUMENT_CONFIG` plus their micro equivalents, `ARCHETYPE_SCALES`, `ARCHETYPE_BANDS`, and entry mechanics derived from `STRATEGY_REGISTRY` through `entry_mechanic_class`. A typo such as `root:GCC` or `band:Wide` would otherwise count as a bump while invalidating nothing.
+- An unparseable recorded ` +scoped` identity is a hard guard error, never treated as "no overrides".
+- Evidence receipts (`execution_fidelity_evidence.pinned_source_versions`) and catalog snapshots record the overrides only when non-empty, so existing receipts and hashes are unchanged.
 
 ### Excluded from execution components
 
@@ -634,7 +647,7 @@ This is intentional: a change to execution cannot pass silently. The cost is mor
 | Methods on data objects | `strategy.*`, `account.*`, row and evidence objects | `strategy.session.is_active` resolves to the mapped `SessionConfig.is_active` |
 | Strategy implementations | `module.generate_signals`, through `_get_strategy_module` | Strategy alpha: identified by winner and parameters, not by the execution fingerprint |
 
-**Per-component certificate invalidation.** This is not implemented: a bump to any component invalidates all certificates.
+**Per-component certificate invalidation.** Since #2182 this is available through scoped bumps (see Scope of invalidation). A scoped bump is only as narrow as its declared scope, and the guard cannot prove that a change is confined to that scope. That judgment is reviewed in the PR, the same way a base bump is.
 
 **C# add-ons.** These are not hashed; the guard is Python-AST only. The `crosstrade_route_protocol_order_type` mapping therefore covers the Python side of the route only.
 
