@@ -3306,7 +3306,11 @@ class StrategyExecutor:
         # Broker clients — initialize based on selected broker
         if self.broker == "crosstrade":
             self.ct_auth = CrossTradeAuth()
-            self.ct_client = CrossTradeClient(self.ct_auth)
+            # #2201: page once per sustained CrossTrade REST outage episode.
+            self.ct_client = CrossTradeClient(
+                self.ct_auth,
+                on_transport_health_event=self._notify_crosstrade_transport_health,
+            )
             self.ct_trader = CrossTradeTrader(self.ct_client)
             log.info("broker_selected: crosstrade (webhook + REST)")
             # Tradovate still needed for contract resolution (contract IDs)
@@ -14165,6 +14169,87 @@ class StrategyExecutor:
             record_fire(
                 "instrument_stale_recovery_failing", instrument, severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
             )
+
+    #: #2201: cross-restart dedup window for the CrossTrade outage page. In-process
+    #: the detector already pages once per episode; this only stops an executor
+    #: restart mid-outage from re-paging more than once per window.
+    _CT_OUTAGE_DEDUP_WINDOW_MINUTES = 240
+
+    async def _notify_crosstrade_transport_health(self, event: Any) -> None:
+        """#2201: page a sustained CrossTrade REST outage, and its recovery.
+
+        Invoked as a detached task by `CrossTradeClient`'s transport-health
+        detector (never on the request path). Outage = CRITICAL, deduped via
+        `_alert_dedup` per (failure kind, path template) subject; recovery is sent
+        at the SAME severity (CRITICAL) so `RALPH_TELEGRAM_MODE=critical` still
+        delivers the all-clear, and it acknowledges the outage dedup rows for the
+        same per-template subjects so the next episode pages fresh.
+        Every terminal outcome appends exactly one `alert_fires` row.
+        """
+        from src.crosstrade.transport_health import EVENT_OUTAGE, subject_for
+        from src.live._alert_dedup import acknowledge, should_fire
+
+        is_outage = event.event == EVENT_OUTAGE
+        alert_type = (
+            "crosstrade_transport_outage" if is_outage
+            else "crosstrade_transport_recovered"
+        )
+        subject_id = event.subject_id
+        severity = SEVERITY_CRITICAL
+        outcome = None if is_outage else OUTCOME_LIFECYCLE_RESOLVED
+        msg = event.message()
+        payload = {
+            "kind": event.kind,
+            "failures": event.failures,
+            "duration_s": round(float(event.duration_s), 1),
+            "alerted_kinds": list(event.alerted_kinds),
+            "last_detail": event.last_detail,
+            "template": event.template,
+        }
+        if is_outage:
+            # Fail toward paging: a dedup-store error (likely during the very
+            # infrastructure outage being paged) must not swallow the page.
+            try:
+                fire = await should_fire(
+                    alert_type, subject_id,
+                    window_minutes=self._CT_OUTAGE_DEDUP_WINDOW_MINUTES,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "crosstrade_health_dedup_failed: fail-open to paging (%s)",
+                    type(exc).__name__,
+                )
+                payload["dedup_error"] = type(exc).__name__
+                fire = True
+            if not fire:
+                record_fire(
+                    alert_type, subject_id, severity=severity,
+                    delivery_action=ACTION_DROP, delivered=False,
+                    message=msg, payload=payload,
+                )
+                return
+        else:
+            for kind in event.alerted_kinds:
+                try:
+                    await acknowledge(
+                        "crosstrade_transport_outage", subject_for(kind, event.template),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log.warning(
+                        "crosstrade_health_ack_failed: %s", type(exc).__name__,
+                    )
+                    payload["ack_error"] = type(exc).__name__
+        if suppress_if_gated(
+            alert_type, subject_id,
+            severity=severity, message=msg, payload=payload, outcome=outcome,
+        ):
+            return
+        delivered = await self._send_telegram(msg, severity=severity)
+        record_fire(
+            alert_type, subject_id, severity=severity,
+            delivery_action=ACTION_IMMEDIATE, delivered=bool(delivered),
+            outcome=outcome, message=msg, payload=payload,
+        )
 
     async def _notify_instrument_dark(
         self, instrument: str, minutes_dark: int, strategy_names: list,

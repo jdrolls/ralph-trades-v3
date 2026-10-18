@@ -18,6 +18,13 @@ from urllib.parse import quote
 import httpx
 
 from src.crosstrade.auth import CrossTradeAuth
+from src.crosstrade.transport_health import (
+    KIND_AUTH,
+    KIND_UNAVAILABLE,
+    AlertCallback,
+    TransportHealthReporter,
+    classify_status,
+)
 
 log = logging.getLogger(__name__)
 
@@ -29,8 +36,16 @@ REQUEST_INTERVAL = 60.0 / MAX_REQUESTS_PER_MINUTE
 class CrossTradeClient:
     """HTTP client for CrossTrade REST API and webhook."""
 
-    def __init__(self, auth: Optional[CrossTradeAuth] = None):
+    def __init__(
+        self,
+        auth: Optional[CrossTradeAuth] = None,
+        on_transport_health_event: Optional[AlertCallback] = None,
+    ):
         self.auth = auth or CrossTradeAuth()
+        # #2201: observation-only sustained-outage detector. The optional callback
+        # (the live executor's gated + audited Telegram notifier) is dispatched as a
+        # detached task; without one the detector only logs.
+        self._transport_health = TransportHealthReporter(on_transport_health_event)
         self._last_request_time = 0.0
         self._request_count = 0
         self._minute_start = 0.0
@@ -67,6 +82,24 @@ class CrossTradeClient:
             log.warning("crosstrade_client_recycle_error: error_type=%s", type(e).__name__)
         finally:
             self._client = None
+
+    def _observe_failure(self, kind: Optional[str], path: str, detail: str) -> None:
+        """#2201: report a failed attempt. Never raises, never awaits."""
+        try:
+            reporter = getattr(self, "_transport_health", None)
+            if reporter is not None:
+                reporter.failure(kind, path, detail)
+        except Exception:  # noqa: BLE001 — observation must never alter the request path
+            log.debug("crosstrade_health_observe_failed", exc_info=True)
+
+    def _observe_success(self, path: str, detail: str) -> None:
+        """#2201: report a 2xx attempt. Never raises, never awaits."""
+        try:
+            reporter = getattr(self, "_transport_health", None)
+            if reporter is not None:
+                reporter.success(path, detail)
+        except Exception:  # noqa: BLE001
+            log.debug("crosstrade_health_observe_failed", exc_info=True)
 
     async def close(self) -> None:
         if self._client and not self._client.is_closed:
@@ -122,6 +155,7 @@ class CrossTradeClient:
 
                 if resp.status_code == 401:
                     log.error("crosstrade_auth_failed: check CROSSTRADE_SECRET_KEY")
+                    self._observe_failure(KIND_AUTH, path, f"status=401 path={path}")
                     raise CrossTradeAPIError("Authentication failed — invalid secret key")
 
                 if resp.status_code == 429:
@@ -131,6 +165,7 @@ class CrossTradeClient:
                     continue
 
                 resp.raise_for_status()
+                self._observe_success(path, f"status={resp.status_code} path={path}")
 
                 # Some endpoints may return empty body
                 if resp.status_code == 204 or not resp.content:
@@ -141,6 +176,10 @@ class CrossTradeClient:
                 log.error(
                     "crosstrade_api_error: status=%d path=%s",
                     e.response.status_code, path,
+                )
+                self._observe_failure(
+                    classify_status(e.response.status_code), path,
+                    f"status={e.response.status_code} path={path}",
                 )
                 if attempt < max_retries - 1 and e.response.status_code >= 500:
                     wait = 2 ** (attempt + 1)
@@ -165,6 +204,9 @@ class CrossTradeClient:
                 # a dead keepalive socket in the pool will keep failing until it
                 # is physically closed. aclose() flushes the pool so the next
                 # request dials fresh TCP + TLS.
+                self._observe_failure(
+                    KIND_UNAVAILABLE, path, f"{type(e).__name__} path={path}",
+                )
                 await self._recycle_client(reason=type(e).__name__)
                 if attempt < max_retries - 1:
                     wait = 2 ** (attempt + 1)
@@ -177,6 +219,15 @@ class CrossTradeClient:
                 raise CrossTradeAPIError(
                     f"Connection failed after {max_retries} retries ({type(e).__name__})"
                 )
+
+            except httpx.TimeoutException as e:
+                # #2201: ConnectTimeout / WriteTimeout / PoolTimeout were never caught
+                # here and still propagate unchanged — this clause only observes them
+                # (ReadTimeout is handled by the clause above).
+                self._observe_failure(
+                    KIND_UNAVAILABLE, path, f"{type(e).__name__} path={path}",
+                )
+                raise
 
         raise CrossTradeAPIError(f"Request failed after {max_retries} retries: {path}")
 
