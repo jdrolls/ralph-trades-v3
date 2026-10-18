@@ -47,6 +47,7 @@ _verifier = _load_verifier()
 KEY_SCHEMA_VERSION = _verifier.ARCHETYPE_KEY_SCHEMA_VERSION
 FINGERPRINT_SCHEMA_VERSION = _verifier.EXECUTION_FINGERPRINT_SCHEMA_VERSION
 SEMANTIC_COMPONENTS = _verifier.EXECUTION_FINGERPRINT_COMPONENTS
+SCOPED_COMPONENT_OVERRIDES = _verifier.EXECUTION_FINGERPRINT_SCOPED_OVERRIDES
 TARGET_IDENTITY_FIELDS = (
     "strategy_type_id", "instrument_id", "contract_scale", "bracket_band",
 )
@@ -328,6 +329,12 @@ def build_catalog(
         "certified_exact_keys": [entry["key"] for entry in entries if entry["state"] == "certified"],
         "entries": entries,
     }
+    if SCOPED_COMPONENT_OVERRIDES:
+        # #2182: only present when scoped overrides exist, so snapshot hashes of
+        # unscoped catalogs are unchanged.  Per-key vectors are in each fingerprint.
+        report["fingerprint_scoped_overrides"] = {
+            name: dict(sorted(scopes.items())) for name, scopes in sorted(SCOPED_COMPONENT_OVERRIDES.items())
+        }
     report["snapshot_hash"] = content_hash(report)
     return report
 

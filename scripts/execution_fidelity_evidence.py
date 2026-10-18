@@ -108,12 +108,19 @@ def pinned_source_versions(repo_root: str | os.PathLike[str]) -> dict[str, Any]:
         "scripts/archetype_verify.py",
     )
     module_blobs = {path: _git_value(root, f"{executor_commit}:{path}") for path in module_paths}
-    return {
+    receipt = {
         "executor_git_sha": executor_commit,
         "module_blob_shas": module_blobs,
         "semantic_components": dict(sorted(_catalog.SEMANTIC_COMPONENTS.items())),
         "fingerprint_schema_version": _catalog.FINGERPRINT_SCHEMA_VERSION,
     }
+    if _catalog.SCOPED_COMPONENT_OVERRIDES:
+        # #2182: only when present, so receipts without overrides stay byte-identical.
+        receipt["semantic_scoped_overrides"] = {
+            name: dict(sorted(scopes.items()))
+            for name, scopes in sorted(_catalog.SCOPED_COMPONENT_OVERRIDES.items())
+        }
+    return receipt
 
 
 def build_archetype_key(strategy: dict[str, Any]) -> str:

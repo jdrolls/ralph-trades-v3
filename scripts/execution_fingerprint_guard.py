@@ -7,6 +7,15 @@ fingerprint derived from them.  A material change to the code implementing a
 component must bump that component's version, otherwise reusable certificates
 would vouch for an executable mechanism that no longer exists.
 
+Scoped bumps (#2182): ``EXECUTION_FINGERPRINT_SCOPED_OVERRIDES`` holds
+``{component: {"<dimension>:<value>": version}}``.  A component's recorded
+version identity is its base version plus its scoped overrides, so adding or
+changing an override is a valid bump of that component (only matching
+archetype keys get a new fingerprint).  Dropping an override without a base
+bump is refused (``scoped_override_removed_without_bump``), and so is a base
+bump that leaves any override at its old version
+(``stale_scoped_override_on_base_bump``): rewrite or remove each one.
+
 ``scripts/execution_fingerprint_sources.json`` maps each component to the
 functions (``path`` + qualified ``symbol``) that implement it, with a
 normalized-AST hash and the component version it was recorded at.
@@ -63,6 +72,12 @@ MANIFEST_SCHEMA = "execution-fingerprint-sources/v1"
 DEFAULT_MANIFEST = Path("scripts/execution_fingerprint_sources.json")
 COMPONENTS_FILE = Path("scripts/archetype_verify.py")
 COMPONENTS_NAME = "EXECUTION_FINGERPRINT_COMPONENTS"
+SCOPED_OVERRIDES_NAME = "EXECUTION_FINGERPRINT_SCOPED_OVERRIDES"
+# Must equal archetype_verify.ARCHETYPE_KEY_DIMENSIONS (pinned by the test).
+ARCHETYPE_KEY_DIMENSIONS = ("root", "scale", "entry_mechanic", "band")
+SCOPED_MARKER = " +scoped"
+APEX_FILE = Path("engine/src/core/apex.py")
+STRATEGIES_FILE = Path("engine/src/strategies/__init__.py")
 
 # Nothing in the AST is dropped: annotations are runtime-significant
 # (pydantic coerces settings by them), and every other field is kept so the
@@ -510,14 +525,189 @@ def _symbol_hash(root: Path, path: str, symbol: str, cache: dict) -> str:
 # Manifest + component versions
 # --------------------------------------------------------------------------
 
-def load_component_versions(root: Path) -> dict:
-    tree = _parse((root / COMPONENTS_FILE).read_bytes())
+def _literal_assignment(root: Path, name: str, rel: Path = COMPONENTS_FILE, body=None):
+    if body is None:
+        file_path = Path(root) / rel
+        if not file_path.is_file():
+            raise GuardError(f"{rel}: file not found (needed to read {name})")
+        body = _parse(file_path.read_bytes()).body
+    for node in body:
+        target = None
+        if isinstance(node, ast.AnnAssign):
+            target = node.target
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+        if isinstance(target, ast.Name) and target.id == name:
+            try:
+                return ast.literal_eval(node.value)
+            except (ValueError, TypeError, SyntaxError, RecursionError, MemoryError) as exc:
+                raise GuardError(f"{rel}: {name} must be a pure literal ({type(exc).__name__}: {exc})") from None
+    return _MISSING
+
+
+def _required_literal(root: Path, name: str, rel: Path = COMPONENTS_FILE, body=None):
+    value = _literal_assignment(root, name, rel, body)
+    if value is _MISSING:
+        raise GuardError(f"{rel}: {name} not found")
+    return value
+
+
+def _apex_instrument_config(root: Path) -> dict:
+    tree = _parse((Path(root) / APEX_FILE).read_bytes()) if (Path(root) / APEX_FILE).is_file() else None
+    if tree is None:
+        raise GuardError(f"{APEX_FILE}: file not found (root-scope validation needs INSTRUMENT_CONFIG)")
     for node in tree.body:
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == COMPONENTS_NAME for t in node.targets
-        ):
-            return dict(ast.literal_eval(node.value))
-    raise GuardError(f"{COMPONENTS_FILE}: {COMPONENTS_NAME} not found")
+        if isinstance(node, ast.ClassDef) and node.name == "ApexPhaseSimulator":
+            config = _required_literal(root, "INSTRUMENT_CONFIG", APEX_FILE, node.body)
+            if isinstance(config, dict) and config:
+                return config
+    raise GuardError(f"{APEX_FILE}: ApexPhaseSimulator.INSTRUMENT_CONFIG not found")
+
+
+def known_scope_values(root: Path, dimension: str) -> frozenset:
+    """Every value an archetype key can carry in ``dimension``; mirrors
+    archetype_verify.known_scope_values without importing it (pinned by test)."""
+    if dimension == "root":
+        config = _apex_instrument_config(root)
+        micros = {str(c["micro_equivalent"]).upper() for c in config.values()
+                  if isinstance(c, dict) and c.get("micro_equivalent")}
+        return frozenset(str(r).upper() for r in config) | frozenset(micros)
+    if dimension == "scale":
+        return frozenset(_required_literal(root, "ARCHETYPE_SCALES"))
+    if dimension == "band":
+        return frozenset(_required_literal(root, "ARCHETYPE_BANDS"))
+    if dimension == "entry_mechanic":
+        named = set(_required_literal(root, "ENTRY_MECHANIC_NAMED"))
+        classified = set(_required_literal(root, "ENTRY_MECHANIC_STOP_BREAKOUT_TYPES")) | set(
+            _required_literal(root, "ENTRY_MECHANIC_LIMIT_REVERT_TYPES"))
+        registry = _required_literal_keys(root, "STRATEGY_REGISTRY", STRATEGIES_FILE)
+        return frozenset(named | {f"type:{n.lower()}" for n in registry if n.lower() not in classified}
+                         | {"type:unknown"})
+    raise GuardError(f"unknown archetype key dimension {dimension!r}")
+
+
+def _required_literal_keys(root: Path, name: str, rel: Path) -> list:
+    file_path = Path(root) / rel
+    if not file_path.is_file():
+        raise GuardError(f"{rel}: file not found (needed to read {name})")
+    for node in _parse(file_path.read_bytes()).body:
+        target = node.target if isinstance(node, ast.AnnAssign) else (
+            node.targets[0] if isinstance(node, ast.Assign) and len(node.targets) == 1 else None)
+        if isinstance(target, ast.Name) and target.id == name and isinstance(node.value, ast.Dict):
+            keys = node.value.keys
+            if not keys or not all(isinstance(k, ast.Constant) and isinstance(k.value, str) for k in keys):
+                raise GuardError(f"{rel}: {name} keys must all be string literals")
+            return [k.value for k in keys]
+    raise GuardError(f"{rel}: {name} not found")
+
+
+_MISSING = object()
+
+
+def load_base_component_versions(root: Path) -> dict:
+    """``EXECUTION_FINGERPRINT_COMPONENTS`` exactly as declared."""
+    value = _literal_assignment(root, COMPONENTS_NAME)
+    if value is _MISSING:
+        raise GuardError(f"{COMPONENTS_FILE}: {COMPONENTS_NAME} not found")
+    return dict(value)
+
+
+def load_scoped_overrides(root: Path, base: Optional[dict] = None) -> dict:
+    """``EXECUTION_FINGERPRINT_SCOPED_OVERRIDES`` (#2182), validated.  Absent
+    means no overrides.  Mirrors archetype_verify.resolve_execution_components'
+    validation so a malformed override fails CI, not the nightly verifier."""
+    value = _literal_assignment(root, SCOPED_OVERRIDES_NAME)
+    if value is _MISSING:
+        return {}
+    if not isinstance(value, dict):
+        raise GuardError(f"{COMPONENTS_FILE}: {SCOPED_OVERRIDES_NAME} must be a dict")
+    base = load_base_component_versions(root) if base is None else base
+    out: dict = {}
+    for component, scopes in value.items():
+        where = f"{COMPONENTS_FILE}::{SCOPED_OVERRIDES_NAME}[{component!r}]"
+        if component not in base:
+            raise GuardError(f"{where}: not a component of {COMPONENTS_NAME}")
+        if not isinstance(scopes, dict) or not scopes:
+            raise GuardError(f"{where}: must be a non-empty dict of {{'<dimension>:<value>': version}}")
+        for scope, version in scopes.items():
+            dimension, _, scope_value = str(scope).partition(":")
+            if (not isinstance(scope, str) or dimension not in ARCHETYPE_KEY_DIMENSIONS
+                    or not scope_value or "|" in scope_value):
+                raise GuardError(
+                    f"{where}: scope {scope!r} must be '<dimension>:<value>' with dimension in "
+                    f"{ARCHETYPE_KEY_DIMENSIONS}")
+            if scope_value not in known_scope_values(root, dimension):
+                raise GuardError(
+                    f"{where}: scope {scope!r} names no known {dimension} value; a typo'd scope matches "
+                    f"no archetype key and would invalidate nothing")
+            if not isinstance(version, str) or not version or version == base[component]:
+                raise GuardError(
+                    f"{where}[{scope!r}]: version must be a non-empty string different from the base "
+                    f"{base[component]!r}")
+        out[component] = dict(sorted(scopes.items()))
+    return out
+
+
+def scoped_version_identity(base_version: str, scopes: Optional[dict]) -> str:
+    """The version string the manifest records for a component.  Identical to
+    the base version when the component has no scoped override, so manifests
+    recorded before #2182 do not churn; adding or changing a scoped override
+    changes it, which the guard treats as a bump of that component."""
+    if not scopes:
+        return base_version
+    return base_version + SCOPED_MARKER + json.dumps(
+        dict(sorted(scopes.items())), sort_keys=True, separators=(",", ":"))
+
+
+def split_version_identity(identity) -> tuple:
+    """Inverse of scoped_version_identity: (base_version, {scope: version})."""
+    text = str(identity or "")
+    base, marker, rest = text.partition(SCOPED_MARKER)
+    if not marker:
+        return text, {}
+    try:
+        scopes = json.loads(rest)
+    except ValueError:
+        scopes = None
+    if not isinstance(scopes, dict) or not scopes:
+        # Never degrade to {}: that would hide a dropped override (fail-open).
+        raise GuardError(f"unparseable scoped version identity {text!r}; re-record from a known-good manifest")
+    return base, scopes
+
+
+def load_component_versions(root: Path) -> dict:
+    """{component: version identity} — the base version, extended with that
+    component's scoped overrides when it has any."""
+    base = load_base_component_versions(root)
+    overrides = load_scoped_overrides(root, base)
+    return {name: scoped_version_identity(version, overrides.get(name)) for name, version in base.items()}
+
+
+def removed_scope_without_bump(recorded_identity, current_identity) -> list:
+    """Scopes dropped from a component while its base version did not move.
+
+    Dropping a scoped override reverts the matching keys to the base vector,
+    i.e. back to a fingerprint certified BEFORE the scoped change, so it is
+    accepted only together with a base-version bump that absorbs it."""
+    old_base, old_scopes = split_version_identity(recorded_identity)
+    new_base, new_scopes = split_version_identity(current_identity)
+    if old_base != new_base:
+        return []
+    return sorted(set(old_scopes) - set(new_scopes))
+
+
+def stale_scopes_on_base_bump(recorded_identity, current_identity) -> list:
+    """Scopes carried unchanged across a base-version bump.
+
+    A base bump re-keys every archetype key (the base is part of every
+    effective value), but an override recorded against the OLD base was a
+    judgement about the old code.  Each surviving override must therefore be
+    rewritten with a new version, or removed, in the same change."""
+    old_base, old_scopes = split_version_identity(recorded_identity)
+    new_base, new_scopes = split_version_identity(current_identity)
+    if old_base == new_base:
+        return []
+    return sorted(scope for scope, version in new_scopes.items() if old_scopes.get(scope) == version)
 
 
 def _load_manifest(manifest_path: Path) -> dict:
@@ -681,6 +871,25 @@ def check(root: Path, manifest_path: Path) -> list[dict]:
                 symbols=sorted(unmapped_callees),
             ))
 
+        dropped = removed_scope_without_bump(entry.get("recorded_version"), current_version)
+        if dropped:
+            problems.append(_problem(
+                "scoped_override_removed_without_bump", name,
+                f"[{name}] scoped override(s) {', '.join(dropped)} removed from {SCOPED_OVERRIDES_NAME} "
+                f"while the base version stayed {split_version_identity(current_version)[0]!r}. That would "
+                f"revert the matching keys to a fingerprint certified before the scoped change; bump the base "
+                f"version in {COMPONENTS_FILE}::{COMPONENTS_NAME} to absorb it (or restore the override), "
+                f"then run `record`.",
+            ))
+        stale = stale_scopes_on_base_bump(entry.get("recorded_version"), current_version)
+        if stale:
+            problems.append(_problem(
+                "stale_scoped_override_on_base_bump", name,
+                f"[{name}] base version bumped to {split_version_identity(current_version)[0]!r} but scoped "
+                f"override(s) {', '.join(stale)} in {SCOPED_OVERRIDES_NAME} kept their old version. On a base "
+                f"bump every override for the component must be rewritten with a new version or removed; "
+                f"then run `record`.",
+            ))
         if entry.get("recorded_version") != current_version:
             problems.append(_problem(
                 "version_changed", name,
@@ -694,6 +903,8 @@ def check(root: Path, manifest_path: Path) -> list[dict]:
                 f"{current_version!r}: {', '.join(changed)}.\n"
                 f"  Either bump {name!r} in {COMPONENTS_FILE}::{COMPONENTS_NAME} (this changes the "
                 f"execution fingerprint, so archetype certificates are re-earned) and run `record`,\n"
+                f"  or, if the change can only affect part of the archetype space, add a scoped bump for "
+                f"{name!r} in {COMPONENTS_FILE}::{SCOPED_OVERRIDES_NAME} (only matching keys re-earn) and run `record`,\n"
                 f"  or, if the change cannot alter orders/fills/brackets/sizing/timing, run\n"
                 f"  `scripts/execution_fingerprint_guard.py record --acknowledge-nonsemantic \"<reason>\"`.",
                 symbols=changed,
@@ -705,7 +916,7 @@ def check(root: Path, manifest_path: Path) -> list[dict]:
                 symbols=unrecorded,
             ))
         changed_by_component[name] = changed
-        if entry.get("recorded_version") != current_version:
+        if entry.get("recorded_version") != current_version and not dropped and not stale:
             bumped.add(name)
 
     if "backstop" in manifest:
@@ -831,6 +1042,19 @@ def record(root: Path, manifest_path: Path, acknowledge_nonsemantic: Optional[st
     plan: dict = {}
     refusals: list[str] = []
     for name, entry in components.items():
+        dropped = removed_scope_without_bump(entry.get("recorded_version"), versions[name])
+        if dropped:
+            # Never waivable by --acknowledge-nonsemantic: it reverts certified fingerprints.
+            raise GuardError(
+                f"[{name}] scoped override(s) {', '.join(dropped)} removed without a base version bump; "
+                f"bump {name!r} in {COMPONENTS_FILE}::{COMPONENTS_NAME} or restore the override."
+            )
+        stale = stale_scopes_on_base_bump(entry.get("recorded_version"), versions[name])
+        if stale:
+            raise GuardError(
+                f"[{name}] base version bumped while scoped override(s) {', '.join(stale)} kept their old "
+                f"version; rewrite each with a new version or remove it in {SCOPED_OVERRIDES_NAME}."
+            )
         bumped = entry.get("recorded_version") != versions[name]
         changed = []
         new_hashes = {}

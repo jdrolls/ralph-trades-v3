@@ -136,15 +136,205 @@ EXECUTION_FINGERPRINT_COMPONENTS = {
     "instrument_contract_mapping_roll": "instrument_roll_mapping/v2",
     "fill_reconstruction_pnl_comparison": "execution_verify_reconstruction/v2",
 }
+# #2182 (#1901 GAP-3): a component bump that can only affect part of the archetype
+# space is declared here instead of in EXECUTION_FINGERPRINT_COMPONENTS, so it
+# invalidates only the certificates whose key it matches.
+#   {component: {"<dimension>:<value>": "<version>"}}
+# <dimension> is one archetype-key field (ARCHETYPE_KEY_DIMENSIONS).  A "root:"
+# scope also covers the root's full/micro family (GC <-> MGC, SI <-> SIL, ...),
+# read from ApexPhaseSimulator.INSTRUMENT_CONFIG["<root>"]["micro_equivalent"].
+# A key with no matching override hashes byte-identically to the unscoped
+# fingerprint.  Must stay a pure literal: execution_fingerprint_guard.py reads it
+# with ast.literal_eval and accepts adding/changing an entry as a bump of that
+# component.  Removing an entry is only accepted together with a base bump, and
+# a base bump must rewrite (new version) or remove every entry for the component.
+# A matched key's effective value is "<base>+scoped[<scope>=<version>,...]", so
+# the base version always participates and a base bump re-keys every key.
+EXECUTION_FINGERPRINT_SCOPED_OVERRIDES = {}
+ARCHETYPE_KEY_DIMENSIONS = ("root", "scale", "entry_mechanic", "band")
+# Closed value sets of the key fields; contract_scale / bracket_band /
+# entry_mechanic_class below use these literals.  The fingerprint guard reads
+# them with ast.literal_eval to reject a typo'd override scope, which would
+# match no key and invalidate nothing (fail-open).
+ARCHETYPE_SCALES = ("micro", "standard")
+ARCHETYPE_BANDS = ("tight", "mid", "wide", "unknown")
+ENTRY_MECHANIC_NAMED = ("limit_scalp", "stop_breakout", "limit_revert")
+ENTRY_MECHANIC_STOP_BREAKOUT_TYPES = ("donchian", "orb")
+ENTRY_MECHANIC_LIMIT_REVERT_TYPES = (
+    "bb_squeeze", "bb_fade", "condor", "rsi_bounce", "vwap_bands", "grid_scalp", "micro_scalp",
+)
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_APEX_CONFIG_PATH = os.path.join(_REPO_ROOT, "engine", "src", "core", "apex.py")
+_STRATEGY_REGISTRY_PATH = os.path.join(_REPO_ROOT, "engine", "src", "strategies", "__init__.py")
+_static_cache = {}
 
 
-def derive_execution_fingerprint(archetype_key, components=None):
+def _parse_file(path):
+    import ast
+
+    with open(path, "rb") as handle:
+        return ast.parse(handle.read(), filename=path)
+
+
+def _load_apex_instrument_config(path=_APEX_CONFIG_PATH):
+    """ApexPhaseSimulator.INSTRUMENT_CONFIG, read statically.
+
+    apex.py imports numba/pandas, so it is parsed, never imported.  Any failure
+    raises: silently losing the family map would leave a GC-scoped bump unable
+    to invalidate MGC certificates (fail-open).
+    """
+    import ast
+
+    cache_key = ("apex", path)
+    if cache_key in _static_cache:
+        return _static_cache[cache_key]
+    for node in _parse_file(path).body:
+        if isinstance(node, ast.ClassDef) and node.name == "ApexPhaseSimulator":
+            for stmt in node.body:
+                if isinstance(stmt, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "INSTRUMENT_CONFIG" for t in stmt.targets
+                ):
+                    config = ast.literal_eval(stmt.value)
+                    if not isinstance(config, dict) or not config:
+                        raise RuntimeError(f"{path}: INSTRUMENT_CONFIG is empty or not a dict")
+                    _static_cache[cache_key] = config
+                    return config
+    raise RuntimeError(f"{path}: ApexPhaseSimulator.INSTRUMENT_CONFIG not found")
+
+
+def _load_micro_equivalents(path=_APEX_CONFIG_PATH):
+    """{full_root: micro_root} from the canonical cost table."""
+    mapping = {
+        str(root).upper(): str(cfg["micro_equivalent"]).upper()
+        for root, cfg in _load_apex_instrument_config(path).items()
+        if isinstance(cfg, dict) and cfg.get("micro_equivalent")
+    }
+    if not mapping:
+        raise RuntimeError(f"{path}: INSTRUMENT_CONFIG declares no micro_equivalent")
+    return mapping
+
+
+def _load_strategy_registry_names(path=_STRATEGY_REGISTRY_PATH):
+    """STRATEGY_REGISTRY keys, read statically (strategy modules import pandas/numba)."""
+    import ast
+
+    cache_key = ("registry", path)
+    if cache_key in _static_cache:
+        return _static_cache[cache_key]
+    for node in _parse_file(path).body:
+        target = None
+        if isinstance(node, ast.AnnAssign):
+            target = node.target
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+        if isinstance(target, ast.Name) and target.id == "STRATEGY_REGISTRY" and isinstance(node.value, ast.Dict):
+            keys = node.value.keys
+            if not keys or not all(isinstance(k, ast.Constant) and isinstance(k.value, str) for k in keys):
+                raise RuntimeError(f"{path}: STRATEGY_REGISTRY keys must all be string literals")
+            names = tuple(sorted(k.value for k in keys))
+            _static_cache[cache_key] = names
+            return names
+    raise RuntimeError(f"{path}: STRATEGY_REGISTRY not found")
+
+
+def instrument_root_family(root):
+    """The root plus its full-size/micro counterpart(s); always contains root."""
+    root = str(root).upper()
+    family = {root}
+    for full, micro in _load_micro_equivalents().items():
+        if root in (full, micro):
+            family.update((full, micro))
+    return frozenset(family)
+
+
+def known_scope_values(dimension):
+    """Every value an archetype key can carry in ``dimension`` (exact case)."""
+    if dimension == "root":
+        roots = frozenset(str(r).upper() for r in _load_apex_instrument_config())
+        return roots | frozenset(_load_micro_equivalents().values())
+    if dimension == "scale":
+        return frozenset(ARCHETYPE_SCALES)
+    if dimension == "band":
+        return frozenset(ARCHETYPE_BANDS)
+    if dimension == "entry_mechanic":
+        derived = {entry_mechanic_class(name, None) for name in _load_strategy_registry_names()}
+        return frozenset(ENTRY_MECHANIC_NAMED) | frozenset(derived) | {"type:unknown"}
+    raise ValueError(f"unknown archetype key dimension {dimension!r}")
+
+
+def _parse_override_scope(scope):
+    if not isinstance(scope, str) or ":" not in scope:
+        raise ValueError(f"scoped override {scope!r} must be '<dimension>:<value>'")
+    dimension, value = scope.split(":", 1)
+    if dimension not in ARCHETYPE_KEY_DIMENSIONS or not value or "|" in value:
+        raise ValueError(
+            f"scoped override {scope!r}: dimension must be one of {ARCHETYPE_KEY_DIMENSIONS} "
+            "with a non-empty value"
+        )
+    if value not in known_scope_values(dimension):
+        # A typo'd scope would match no key and invalidate nothing (fail-open).
+        raise ValueError(f"scoped override {scope!r}: {value!r} is not a known {dimension} value")
+    return dimension, value
+
+
+def _override_applies(dimension, value, key_fields):
+    if key_fields is None:
+        # Unparseable key: treat every override as applicable (most invalidating).
+        return True
+    actual = key_fields[ARCHETYPE_KEY_DIMENSIONS.index(dimension)]
+    if dimension == "root":
+        return actual.upper() in instrument_root_family(value)
+    return actual == value
+
+
+def resolve_execution_components(archetype_key, components=None, scoped_overrides=None):
+    """Effective component vector for one archetype key.
+
+    With no applicable override this returns exactly the base vector, so the
+    fingerprint payload is byte-identical to the pre-#2182 derivation.
+    """
+    base = dict(components or EXECUTION_FINGERPRINT_COMPONENTS)
+    overrides = EXECUTION_FINGERPRINT_SCOPED_OVERRIDES if scoped_overrides is None else scoped_overrides
+    if not overrides:
+        return base
+    if not isinstance(overrides, dict):
+        raise ValueError("scoped overrides must be a dict of {component: {scope: version}}")
+    fields = archetype_key.split("|") if isinstance(archetype_key, str) else None
+    if fields is not None and (len(fields) != len(ARCHETYPE_KEY_DIMENSIONS) or not all(fields)):
+        fields = None
+    effective = dict(base)
+    for component, scopes in sorted(overrides.items()):
+        if component not in base:
+            raise ValueError(f"scoped override for unknown component {component!r}")
+        if not isinstance(scopes, dict) or not scopes:
+            raise ValueError(f"scoped overrides for {component!r} must be a non-empty dict")
+        matched = []
+        for scope, version in sorted(scopes.items()):
+            dimension, value = _parse_override_scope(scope)
+            if not isinstance(version, str) or not version or version == base[component]:
+                raise ValueError(
+                    f"scoped override {component}[{scope!r}] must be a non-empty version "
+                    f"different from the base {base[component]!r}"
+                )
+            if _override_applies(dimension, value, fields):
+                matched.append((scope, version))
+        if matched:
+            # The base version stays inside the effective value, so a later base
+            # bump re-keys matched keys too (a scoped override never pins them).
+            effective[component] = base[component] + "+scoped[" + ",".join(
+                f"{scope}={version}" for scope, version in matched) + "]"
+    return effective
+
+
+def derive_execution_fingerprint(archetype_key, components=None, scoped_overrides=None):
     """Stable semantic identity for certificate lifecycle; never a source hash."""
     payload = {
         "fingerprint_schema_version": EXECUTION_FINGERPRINT_SCHEMA_VERSION,
         "key": archetype_key,
         "key_schema_version": ARCHETYPE_KEY_SCHEMA_VERSION,
-        "components": dict(sorted((components or EXECUTION_FINGERPRINT_COMPONENTS).items())),
+        "components": dict(sorted(
+            resolve_execution_components(archetype_key, components, scoped_overrides).items()
+        )),
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return "sha256:" + hashlib.sha256(encoded.encode()).hexdigest()
@@ -192,17 +382,9 @@ def entry_mechanic_class(strategy_type, slippage_tier) -> str:
         stype_l = stype.lower()
         if tier == "aggressive":
             return "limit_scalp"
-        elif stype_l in {"donchian", "orb"}:
+        elif stype_l in ENTRY_MECHANIC_STOP_BREAKOUT_TYPES:
             return "stop_breakout"
-        elif stype_l in {
-            "bb_squeeze",
-            "bb_fade",
-            "condor",
-            "rsi_bounce",
-            "vwap_bands",
-            "grid_scalp",
-            "micro_scalp",
-        }:
+        elif stype_l in ENTRY_MECHANIC_LIMIT_REVERT_TYPES:
             return "limit_revert"
         else:
             return f"type:{stype_l or 'unknown'}"
