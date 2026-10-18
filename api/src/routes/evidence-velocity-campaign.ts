@@ -14,6 +14,46 @@ const validHistoryDate = (value: string | undefined) => {
   return !Number.isNaN(parsed.valueOf()) && parsed.toISOString().slice(0, 10) === value;
 };
 
+/**
+ * #1100 completed-RTH-session witness memo. The DISTINCT scan over live_bars costs
+ * ~3.4 s on prod (a per-day EXISTS probe was ~33 s: weekend/holiday probes walk the
+ * captured_at index), and this endpoint is polled by the dashboard against the
+ * money-path DB. Past session dates are immutable, so the result for one lower-bound
+ * date is reused for a short TTL. Only today's session can appear within the TTL; until
+ * it does, today's post-close input resolves to the prior session — a fail-closed
+ * duplicate signal, never a hidden one. Errors are never cached.
+ */
+export const RTH_SESSION_CACHE_TTL_MS = 10 * 60_000;
+/** Lookback before the oldest evaluated input: covers the 10-day session lookback of
+ *  every session peer (inputs >= oldest - 11 days) with margin. */
+const RTH_SESSION_WITNESS_LOOKBACK_DAYS = 22;
+let rthSessionCache: { key: string; storedAt: number; rows: unknown[] } | null = null;
+/** Test seam: module-scope state otherwise leaks across route tests. */
+export function resetRthSessionCacheForTests() { rthSessionCache = null; }
+
+async function loadRthSessionRows(plans: Array<Record<string, any>>): Promise<unknown[]> {
+  // Same window as the plans query (latest 20 by generated_at): its oldest input bounds the witness.
+  const inputs = plans.map((plan) => new Date(plan.input_as_of).getTime()).filter(Number.isFinite);
+  if (inputs.length === 0) return [];
+  // Key on the UTC date of the lower bound and query from that date's midnight, so a
+  // cached result is exactly what a fresh query for the same key returns (up to new bars).
+  const key = new Date(Math.min(...inputs) - RTH_SESSION_WITNESS_LOOKBACK_DAYS * 86_400_000).toISOString().slice(0, 10);
+  const nowMs = Date.now();
+  if (rthSessionCache && rthSessionCache.key === key && nowMs - rthSessionCache.storedAt >= 0
+    && nowMs - rthSessionCache.storedAt < RTH_SESSION_CACHE_TTL_MS) return rthSessionCache.rows;
+  const lo = `${key}T00:00:00Z`;
+  // NY dates with RTH live_bars — the same existence witness as the #1099 shadow evaluator.
+  // captured_at is a sargable superset filter: a bar is never captured before it starts.
+  const rows = await sql`SELECT DISTINCT (b.bar_start_utc AT TIME ZONE 'America/New_York')::date::text AS session_date
+    FROM live_bars b
+    WHERE b.captured_at >= ${lo}::timestamptz AND b.bar_start_utc >= ${lo}::timestamptz AND b.bar_start_utc <= now()
+      AND (b.bar_start_utc AT TIME ZONE 'America/New_York')::time >= '09:30'
+      AND (b.bar_start_utc AT TIME ZONE 'America/New_York')::time < '16:00'
+    ORDER BY 1` as unknown as unknown[];
+  rthSessionCache = { key, storedAt: nowMs, rows };
+  return rows;
+}
+
 router.get('/api/forward-test/campaign', async (c) => {
   const historyDate = c.req.query('history_date');
   if (historyDate !== undefined && !validHistoryDate(historyDate)) {
@@ -27,7 +67,8 @@ router.get('/api/forward-test/campaign', async (c) => {
     if (snapshots.length !== 1) throw new Error(`expected exactly one current catalog snapshot, found ${snapshots.length}`);
     const snapshot = snapshots[0];
     const [targets, history, plans, actionCounts, dailyMutations, freshness, persistedBlockers, auditRows, capacityRows, reverseCheckRows,
-      canaryConfigRows, canaryLatestEventRows, activationModeRows, activationTransitionRows, activationDrillRows] = await Promise.all([
+      canaryConfigRows, canaryLatestEventRows, activationModeRows, activationTransitionRows, activationDrillRows,
+      sessionPeerPlans] = await Promise.all([
       sql`SELECT t.archetype_key AS key,t.target_id,t.target_identity,t.strategy_type_id,t.instrument_id,t.identity_unavailable,
         st.category AS strategy_category,t.execution_fingerprint,t.fingerprint_schema_version,t.lifecycle_status,t.lane,t.blockers,
         t.candidate_supply,t.edge_validated_supply,
@@ -89,7 +130,7 @@ router.get('/api/forward-test/campaign', async (c) => {
         WHERE e.event_type IN ('reopened','recertified','superseded') AND EXISTS (
           SELECT 1 FROM archetype_catalog_targets t WHERE t.snapshot_id=${snapshot.id} AND t.archetype_key=e.archetype_key
         ) ORDER BY e.created_at DESC,e.id DESC LIMIT 200`,
-      sql`SELECT p.id,p.plan_hash,p.mode,p.generated_at,p.input_as_of,((input_as_of AT TIME ZONE 'America/Denver')::date)::text AS cycle_date,p.body,p.applied_at,
+      sql`SELECT p.id,p.plan_hash,p.mode,p.generated_at,p.input_as_of,p.body,p.applied_at,
         ((SELECT count(*) FROM evidence_velocity_actions a WHERE a.plan_id=p.id AND a.applied_at IS NOT NULL)
           + (SELECT count(*) FROM evidence_velocity_applied_actions a WHERE a.plan_id=p.id))::int AS recorded_write_count
         FROM evidence_velocity_daily_plans p ORDER BY p.generated_at DESC,p.id DESC LIMIT 20`,
@@ -153,13 +194,25 @@ router.get('/api/forward-test/campaign', async (c) => {
         LEFT JOIN campaign_activation_transitions enable_transition ON enable_transition.id=d.enable_transition_id
         LEFT JOIN campaign_activation_transitions rollback_transition ON rollback_transition.id=d.rollback_transition_id
         ORDER BY d.finished_at DESC NULLS LAST,d.id DESC LIMIT 1`,
+      // #1100 exact-session duplicate lookup: every persisted plan whose input could
+      // resolve to the same completed session as an evaluated plan (a session is at
+      // most 10 days before its input), bounded by time and never by a row count.
+      sql`WITH evaluated AS (SELECT input_as_of FROM evidence_velocity_daily_plans ORDER BY generated_at DESC,id DESC LIMIT 20),
+        bounds AS (SELECT min(input_as_of) - interval '11 days' AS lo FROM evaluated)
+        SELECT p.id,p.mode,p.input_as_of,p.applied_at,
+        ((SELECT count(*) FROM evidence_velocity_actions a WHERE a.plan_id=p.id AND a.applied_at IS NOT NULL)
+          + (SELECT count(*) FROM evidence_velocity_applied_actions a WHERE a.plan_id=p.id))::int AS recorded_write_count
+        FROM evidence_velocity_daily_plans p CROSS JOIN bounds
+        WHERE p.input_as_of >= bounds.lo ORDER BY p.input_as_of DESC,p.id DESC`,
     ]) as any[];
+    const rthSessionRows = await loadRthSessionRows(plans);
     return c.json(buildEvidenceVelocityCampaign({ snapshot, targets, fingerprint_history: history, plans, action_counts: actionCounts,
       daily_mutations: dailyMutations, producer_freshness: freshness, persisted_blockers: persistedBlockers,
       audit: auditRows[0], capacity: capacityRows[0], reverse_check: reverseCheckRows[0],
       canary_config: canaryConfigRows[0], canary_latest_events: canaryLatestEventRows,
       activation_modes: activationModeRows, activation_transitions: activationTransitionRows,
-      activation_drill: activationDrillRows[0] }, { limit, offset }));
+      activation_drill: activationDrillRows[0], rth_session_dates: rthSessionRows,
+      session_peer_plans: sessionPeerPlans }, { limit, offset }));
   } catch (error) {
     console.error('Evidence velocity campaign projection error:', error);
     return c.json({ error: 'evidence velocity campaign data-contract failure' }, 500);

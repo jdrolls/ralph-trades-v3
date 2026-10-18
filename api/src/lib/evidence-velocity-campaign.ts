@@ -1,4 +1,5 @@
 /** Pure read-only projection for the #1100 evidence-velocity campaign API. */
+import { isProvenNonSessionDate, nyWallClock, resolveCompletedRthSession, rthSessionDateSet } from './rth-session';
 
 export type CampaignHealth = 'healthy' | 'degraded' | 'blocked';
 export interface CampaignInput {
@@ -6,6 +7,11 @@ export interface CampaignInput {
   targets?: Array<Record<string, any>>;
   fingerprint_history?: Array<Record<string, any>>;
   plans?: Array<Record<string, any>>;
+  /** #1100: NY dates with RTH live_bars — the completed-session existence witness. */
+  rth_session_dates?: ReadonlyArray<unknown>;
+  /** #1100: every persisted plan that can share a completed RTH session with `plans`
+   *  (time-bounded, not row-limited); used for the exact-session duplicate lookup. */
+  session_peer_plans?: Array<Record<string, any>>;
   action_counts?: Array<Record<string, any>>;
   daily_mutations?: Array<Record<string, any>>;
   producer_freshness?: Array<Record<string, any>>;
@@ -224,17 +230,6 @@ function lifecycle(target: Record<string, any>) {
   if (target.latest_event_type === 'reopened' || target.latest_event_lifecycle === 'certifying'
     || target.current_status === 'archetype_unverified' || target.lifecycle_status === 'certified') return 'certifying';
   return target.lifecycle_status;
-}
-
-function mountainCycleDate(value: unknown) {
-  const timestamp = asDate(value);
-  if (!timestamp) return null;
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'America/Denver', year: 'numeric', month: '2-digit', day: '2-digit',
-  }).formatToParts(timestamp);
-  const field = (type: string) => parts.find((part) => part.type === type)?.value;
-  const year = field('year'); const month = field('month'); const day = field('day');
-  return year && month && day ? `${year}-${month}-${day}` : null;
 }
 
 function ageIsFresh(value: unknown, now: Date) {
@@ -497,31 +492,52 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
   const applied_count = mutationActionCounts.reduce((sum, row) => sum + number(row.applied_count), 0);
   const freshness = input.producer_freshness ?? [];
   const producerFresh = !!latestPlan && freshness.length === 3 && freshness.every((row) => row.is_fresh === true && ageIsFresh(row.observed_at, now));
-  const cycleCounts = new Map<string, number>();
+  // #1100: one controller cycle per completed NY RTH session, keyed exactly like the
+  // #1099 shadow evaluator — never by the Mountain calendar date of input_as_of,
+  // which splits one session across midnight and merges distinct sessions.
+  const rthSessions = rthSessionDateSet(input.rth_session_dates ?? []);
+  const isAdvisoryObservation = (plan: Record<string, any>) =>
+    plan.mode === 'observe' && plan.applied_at === null && plan.recorded_write_count === 0;
+  // A plan input on a proven non-session day (weekend/holiday) is a rerun of the prior
+  // session; only DB-proven, unapplied observe plans may be advisory there. Keep
+  // rollback history in the write count: a reverted write is still a write.
+  const classifyCycle = (plan: Record<string, any>): { session: string | null; advisory: boolean } => {
+    const local = nyWallClock(plan.input_as_of);
+    const session = resolveCompletedRthSession(plan.input_as_of, rthSessions);
+    const nonSessionDay = local !== null && isProvenNonSessionDate(local.date, rthSessions, now);
+    return { session, advisory: session !== null && nonSessionDay && isAdvisoryObservation(plan) };
+  };
+  const windowSessions = new Map<number, string>();
   const weekendObservePlanIds: number[] = [];
   const invalidCyclePlanIds: number[] = [];
   for (const plan of plans) {
-    const cycleDate = mountainCycleDate(plan.input_as_of);
-    if (!cycleDate || (plan.cycle_date != null && plan.cycle_date !== cycleDate)) {
-      invalidCyclePlanIds.push(Number(plan.id));
-      continue;
-    }
-    const weekday = new Date(`${cycleDate}T00:00:00Z`).getUTCDay();
-    if (weekday === 0 || weekday === 6) {
-      // The daily chain also records weekend observations. They are not trading
-      // cycles, but only DB-proven, unapplied observe plans may be advisory.
-      // Keep rollback history in the write count: a reverted write is still a write.
-      if (plan.mode === 'observe' && plan.applied_at === null && plan.recorded_write_count === 0) {
-        weekendObservePlanIds.push(Number(plan.id));
-      } else invalidCyclePlanIds.push(Number(plan.id));
-      continue;
-    }
-    cycleCounts.set(cycleDate, (cycleCounts.get(cycleDate) ?? 0) + 1);
+    const local = nyWallClock(plan.input_as_of);
+    const { session, advisory } = classifyCycle(plan);
+    if (!local || !session) { invalidCyclePlanIds.push(Number(plan.id)); continue; }
+    if (advisory) { weekendObservePlanIds.push(Number(plan.id)); continue; }
+    if (isProvenNonSessionDate(local.date, rthSessions, now)) { invalidCyclePlanIds.push(Number(plan.id)); continue; }
+    windowSessions.set(Number(plan.id), session);
+  }
+  // Duplicate lookup by exact session key over every persisted plan that can share a
+  // session with an evaluated one (the route bounds peers by time, not row count), so
+  // an older cycle beyond the display window is still found.
+  const sessionPeers = new Map<number, Record<string, any>>();
+  for (const plan of [...plans, ...(input.session_peer_plans ?? [])]) sessionPeers.set(Number(plan.id), plan);
+  const cycleKeys = new Set(windowSessions.values());
+  const cycleCounts = new Map<string, number>([...cycleKeys].sort().map((key) => [key, 0]));
+  const plansBySession = new Map<string, number[]>();
+  for (const [id, plan] of sessionPeers) {
+    const { session, advisory } = classifyCycle(plan);
+    if (!session || advisory || !cycleKeys.has(session)) continue;
+    cycleCounts.set(session, (cycleCounts.get(session) ?? 0) + 1);
+    plansBySession.set(session, [...(plansBySession.get(session) ?? []), id]);
   }
   const duplicateCycle = [...cycleCounts.values()].some((count) => count > 1);
+  const duplicateSessionPlanIds = Object.fromEntries([...plansBySession]
+    .filter(([, ids]) => ids.length > 1).map(([key, ids]) => [key, ids.sort((a, b) => b - a)]));
   const exactControllerCycles = plans.length > 0 && cycleCounts.size > 0
     && invalidCyclePlanIds.length === 0 && [...cycleCounts.values()].every((count) => count === 1)
-    && cycleCounts.size + weekendObservePlanIds.length === plans.length;
+    && windowSessions.size + weekendObservePlanIds.length === plans.length;
   const audit = input.audit;
   const auditTotal = audit ? Object.values(audit).reduce((sum, value) => sum + Math.max(0, number(value)), 0) : Number.POSITIVE_INFINITY;
   const observedCapacity = input.capacity ?? {};
@@ -585,7 +601,9 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     { id: 'campaign_reverse_check_producer_fresh', blocking: true, ok: reverseCheckProducerLiveness.ok,
       evidence: reverseCheckProducerLiveness.evidence },
     { id: 'controller_exactly_one_plan_per_mountain_cycle', blocking: true, ok: exactControllerCycles, evidence: { cycle_runs: Object.fromEntries(cycleCounts), duplicate_cycle: duplicateCycle,
-      weekend_observe_plan_ids: weekendObservePlanIds, invalid_cycle_plan_ids: invalidCyclePlanIds } },
+      weekend_observe_plan_ids: weekendObservePlanIds, invalid_cycle_plan_ids: invalidCyclePlanIds,
+      cycle_key: 'completed_ny_rth_session', plan_sessions: Object.fromEntries(windowSessions),
+      duplicate_session_plan_ids: duplicateSessionPlanIds } },
     { id: 'ledger_counters_zero', blocking: true, ok: auditTotal === 0, evidence: { counters: audit ?? null, total: auditTotal } },
     { id: 'controller_mutations_per_day_at_most_10', blocking: true, ok: controllerMutationsWithinCap, evidence: { daily_mutations: mutationDays, max: MAX_CONTROLLER_MUTATIONS_PER_DAY } },
     { id: 'planned_applied_agreement', blocking: true, ok: plannedAppliedAgreement, evidence: { plan_id: latestPlan?.id ?? null, mode: latestPlan?.mode ?? null, planned_count, expected_applied_count, applied_count, valid_counts: validMutationCounts } },
