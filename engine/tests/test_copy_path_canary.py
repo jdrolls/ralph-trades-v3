@@ -1846,5 +1846,108 @@ class BrokerExposureTests(unittest.TestCase):
         self.assertIn("no leader fill observed", result.exposure_note)
 
 
+
+
+class RejectFillDb(FillDb):
+    """FillDb plus the #2200 nt_order_events reject feed for the follower leg."""
+
+    def __init__(self, *args: object, reject: str | None, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.reject = reject
+
+    def execute(self, statement: object, params: dict[str, object]) -> FakeResult:
+        sql = str(statement)
+        if "FROM nt_order_events" in sql:
+            self.queries.append(sql)
+            assert params["account"] == self.follower
+            if self.reject is None:
+                return FakeResult([])
+            return FakeResult([FakeRow(native_reason=self.reject, order_state="Rejected")])
+        return super().execute(statement, params)
+
+
+class FollowerRejectedTests(unittest.TestCase):
+    """#2200: an RMS reject on the follower leg is not a copier failure."""
+
+    _execute = ExecutionTests._execute
+    _execute_async = ExecutionTests._execute_async
+
+    RMS = "Rejected at RMS - Product code not permissioned (ZB)"
+
+    def test_classify_verdict_prefers_follower_reject(self) -> None:
+        self.assertEqual(canary.classify_verdict(1, 0, self.RMS), canary.VERDICT_FAIL_FOLLOWER_REJECTED)
+        self.assertEqual(canary.classify_verdict(1, 0, None), canary.VERDICT_FAIL_NO_MIRROR)
+        self.assertEqual(canary.classify_verdict(1, 1, self.RMS), canary.VERDICT_PASS)
+        self.assertEqual(canary.classify_verdict(0, 0, self.RMS), canary.VERDICT_LAYER1)
+
+    def test_rms_reject_reports_follower_rejected_with_native_reason(self) -> None:
+        pair = canary.Pair("SimCT-Bulenox-2", "BX-M103090050562", "bulenox", 34, "ZB", 1000.0, 31.25, 1.0)
+        db = RejectFillDb(1, 0, reject=self.RMS, leader_account=pair.leader, follower_account=pair.follower)
+        outcome = self._execute(db, FakeTrader(), pair=pair, instrument_id="ZB.v.0", symbol="ZB")
+        self.assertEqual(outcome.verdict, canary.VERDICT_FAIL_FOLLOWER_REJECTED)
+        self.assertIn("reason=" + self.RMS, outcome.reason)
+        self.assertIn("known broker reject", outcome.reason)
+        self.assertTrue(outcome.flat_verified)
+        lines = canary._output_lines(outcome, include_json=False)
+        self.assertTrue(any(line.startswith("🚨 ALARM: copy-path-canary FAIL_FOLLOWER_REJECTED") for line in lines))
+        self.assertFalse(any("FAIL_NO_MIRROR" in line for line in lines))
+
+    def test_no_reject_row_stays_fail_no_mirror(self) -> None:
+        outcome = self._execute(RejectFillDb(1, 0, reject=None), FakeTrader())
+        self.assertEqual(outcome.verdict, canary.VERDICT_FAIL_NO_MIRROR)
+
+    def test_unreadable_reject_feed_keeps_fail_no_mirror_and_says_so(self) -> None:
+        outcome = self._execute(FillDb(leader_fills=1, mirror_fills=0), FakeTrader())
+        self.assertEqual(outcome.verdict, canary.VERDICT_FAIL_NO_MIRROR)
+        self.assertIn("follower reject lookup unavailable", outcome.reason)
+
+    def test_blank_native_reason_still_counts_as_reject(self) -> None:
+        class Db:
+            def execute(self, statement, params):
+                return FakeResult([FakeRow(native_reason=None, order_state="Rejected")])
+        reason = canary.follower_reject_reason(Db(), "BX-1", "zb", datetime.now(timezone.utc))
+        self.assertEqual(reason, "order Rejected (no native reason recorded)")
+
+
+class AbortingRejectDb(FillDb):
+    """Models PostgreSQL: a failed statement aborts the transaction until a
+    SAVEPOINT rollback; any later statement then raises InFailedSqlTransaction."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.aborted = False
+        self.savepoint_rollbacks = 0
+
+    @contextlib.contextmanager
+    def begin_nested(self):
+        try:
+            yield
+        except Exception:
+            self.aborted = False
+            self.savepoint_rollbacks += 1
+            raise
+
+    def execute(self, statement: object, params: dict[str, object]) -> FakeResult:
+        if self.aborted:
+            raise RuntimeError("current transaction is aborted")
+        if "FROM nt_order_events" in str(statement):
+            self.aborted = True
+            raise RuntimeError("relation nt_order_events does not exist")
+        return super().execute(statement, params)
+
+
+class RejectLookupSavepointTests(unittest.TestCase):
+    _execute = ExecutionTests._execute
+    _execute_async = ExecutionTests._execute_async
+
+    def test_failed_reject_lookup_rolls_back_to_savepoint(self) -> None:
+        db = AbortingRejectDb(leader_fills=1, mirror_fills=0)
+        outcome = self._execute(db, FakeTrader())
+        self.assertEqual(db.savepoint_rollbacks, 1)
+        self.assertFalse(db.aborted, "session left in an aborted transaction")
+        self.assertEqual(outcome.verdict, canary.VERDICT_FAIL_NO_MIRROR)
+        self.assertIn("follower reject lookup unavailable", outcome.reason)
+        self.assertNotIn("current transaction is aborted", outcome.reason + outcome.tagging_note + outcome.exposure_note)
+
 if __name__ == "__main__":
     unittest.main()

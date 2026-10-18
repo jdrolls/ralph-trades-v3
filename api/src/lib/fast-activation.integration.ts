@@ -99,6 +99,9 @@ async function setup(): Promise<void> {
     CREATE FUNCTION live_strategy_activation_eligibility_for_values(strategy_id integer, ignored jsonb) RETURNS jsonb LANGUAGE sql STABLE AS $$
       SELECT '{"normal_eligible":true}'::jsonb
     $$;
+    CREATE FUNCTION live_strategy_product_permission_denials(winner uuid, sim integer) RETURNS jsonb LANGUAGE sql STABLE AS $$
+      SELECT '[]'::jsonb
+    $$;
     CREATE FUNCTION live_strategy_entry_eligibility(strategy_id integer) RETURNS jsonb LANGUAGE sql STABLE AS $$
       SELECT jsonb_build_object('eligible', true, 'authorization_revision',
         (SELECT max(authorization_revision) FROM live_strategy_execution_authorizations
@@ -189,6 +192,27 @@ async function main(): Promise<void> {
   });
   assert(!stale.committed && stale.detail?.startsWith('preflight_stale'), 'changed master identity fails closed');
   assert(await count('prop_farm_accounts') === 0 && await count('live_strategy_operator_events') === 0, 'stale preflight writes nothing');
+
+  // #2200: a SQL product-entitlement denial is refused by name in both modes and
+  // rolls back the new PFA/assignment. The SQL function itself is covered by
+  // scripts/__tests__/migrate_2026-10-18_2200_permitted_products.test.sh.
+  for (const mode of ['normal', 'operator_direct'] as const) {
+    await setup();
+    await db.unsafe(`CREATE OR REPLACE FUNCTION live_strategy_product_permission_denials(winner uuid, sim integer) RETURNS jsonb LANGUAGE sql STABLE AS $$
+      SELECT '[{"firm":"bulenox","account_name":"BX-M103090050562","product_root":"CL","scope":"firm","source":"observed_reject"}]'::jsonb
+    $$`);
+    const denied = request({
+      ...direct, idempotency_key: `2200-product-${mode}`, mode,
+      ...(mode === 'normal' ? { reason: undefined, direct_confirmation: undefined } : {}),
+      account: { kind: 'new', firm: 'Bulenox', account_name: 'BX-M103090050562', account_size: 50000, drawdown_type: 'eod', status: 'funded' },
+    });
+    const refused = await activatePropFarm(denied, 'operator-a', db as never, { preflight, ...timeoutDependencies() });
+    assert(refused.outcome === 'blocked' && !refused.committed && refused.detail?.startsWith('product_not_permissioned:')
+      && refused.detail.includes('bulenox/BX-M103090050562 cannot trade CL'), `${mode} activation names the product refusal: ${JSON.stringify(refused)}`);
+    assert(await count('prop_farm_accounts') === 0 && await count('live_strategies') === 0
+      && await count('live_strategy_execution_authorizations') === 0 && await count('live_strategy_operator_events') === 0,
+      `${mode} product refusal writes nothing`);
+  }
 
   await setup();
   const eod = request({ ...direct, idempotency_key: 'eod', account: { ...direct.account, drawdown_type: 'eod' },

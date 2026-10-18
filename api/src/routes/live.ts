@@ -27,6 +27,7 @@ import {
 } from '../lib/live-strategy-config';
 import { parseBoundedInt } from '../lib/query-params';
 import { parseFastActivation } from '../lib/fast-activation-contract';
+import { PRODUCT_NOT_PERMISSIONED, productPermissionRefusal } from '../lib/operator-activation-policy';
 import {
   activatePropFarm,
   awaitOptionalTelemetry,
@@ -637,7 +638,8 @@ async function activateAssignment(c: Context) {
                live_strategy_gate_codes(ls.id) AS gate_codes,
                live_strategy_config_fingerprint(ls.id) AS fingerprint,
                live_strategy_configuration_snapshot(ls.id) AS configuration_snapshot,
-               live_strategy_activation_eligibility_for_values(ls.id, jsonb_build_object('is_enabled', TRUE)) AS activation_eligibility
+               live_strategy_activation_eligibility_for_values(ls.id, jsonb_build_object('is_enabled', TRUE)) AS activation_eligibility,
+               live_strategy_product_permission_denials(ls.winner_id, ls.sim_account_id) AS product_denials
         FROM live_strategies ls
         JOIN winners w ON w.id = ls.winner_id
         WHERE ls.id = ${parsedId}
@@ -685,6 +687,12 @@ async function activateAssignment(c: Context) {
       const currentGates = Array.isArray(row.gate_codes) ? row.gate_codes : [];
       const activation = row.activation_eligibility ?? {};
       const prospectiveGates = Array.isArray(activation.gate_codes) ? activation.gate_codes : currentGates;
+      // #2200: entitlement is non-waivable by any mode; refuse it by name.
+      // Mirrors the DB trigger: only live seats are product-gated.
+      const productRefusal = row.role === 'live' ? productPermissionRefusal(row.product_denials) : null;
+      if (productRefusal) {
+        throw Object.assign(new Error(productRefusal), { code: PRODUCT_NOT_PERMISSIONED });
+      }
       const taxonomyRows = await loadGateTaxonomy(q, prospectiveGates);
       const classified = classifyGateCodes(prospectiveGates, taxonomyRows);
       if (classified.unclassified.length > 0) {
@@ -774,7 +782,7 @@ async function activateAssignment(c: Context) {
     if (String(err?.code) === '23505') return assignmentError(c, 409, 'idempotency key was already used', 'idempotency_conflict');
     if (err?.code === 'existing_risk_limit_negative' || err?.code === 'existing_risk_limit_invalid'
         || err?.code === 'eligibility_blocked' || err?.code === 'gate_confirmation_required' || err?.code === 'gate_confirmation_mismatch' || err?.code === 'unsupported_gate' || err?.code === 'unclassified_gate'
-        || err?.code === 'terminal_execution_blocked') return assignmentError(c, 422, err.message, err.code);
+        || err?.code === 'terminal_execution_blocked' || err?.code === PRODUCT_NOT_PERMISSIONED) return assignmentError(c, 422, err.message, err.code);
     const message = pgCheckViolationMessage(err);
     if (message) return c.json({ error: message, code: 'check_violation' }, 422);
     console.error('assignment_activate_failed', err);
@@ -1118,10 +1126,17 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
       const eligible = await q`
         SELECT COALESCE((live_strategy_activation_eligibility_for_values(
                  id, jsonb_build_object('is_enabled', TRUE)
-               )->>'normal_eligible')::boolean, FALSE) AS entry_eligible
+               )->>'normal_eligible')::boolean, FALSE) AS entry_eligible,
+               live_strategy_product_permission_denials(winner_id, sim_account_id) AS product_denials,
+               role
         FROM live_strategies WHERE winner_id = ${winnerId} AND sim_account_id = ${sim_account_id}
         FOR UPDATE
       `;
+      // #2200: name the non-waivable entitlement refusal before the generic one.
+      const productRefusal = eligible[0]?.role === 'live' ? productPermissionRefusal(eligible[0]?.product_denials) : null;
+      if (productRefusal) {
+        throw Object.assign(new Error(productRefusal), { code: PRODUCT_NOT_PERMISSIONED });
+      }
       if (!eligible[0]?.entry_eligible) {
         throw Object.assign(new Error('assignment is not eligible for normal activation'), { code: 'eligibility_blocked' });
       }
@@ -1154,6 +1169,9 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
     }
     if ((err as any)?.code === 'eligibility_blocked') {
       return c.json({ error: (err as any).message, code: 'eligibility_blocked' }, 422);
+    }
+    if ((err as any)?.code === PRODUCT_NOT_PERMISSIONED) {
+      return c.json({ error: (err as any).message, code: PRODUCT_NOT_PERMISSIONED }, 422);
     }
     if ((err as any)?.code === 'already_enabled') {
       return c.json({ error: (err as any).message, code: 'already_enabled' }, 409);
